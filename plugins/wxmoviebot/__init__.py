@@ -46,7 +46,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import Body
+from fastapi import Body, Request
+from fastapi.responses import StreamingResponse
 
 from app import schemas
 
@@ -156,6 +157,8 @@ _RE_AI_RESET = re.compile(r"^(?:清空对话|重置对话|清空上下文|忘掉
 # ---------------------------------------------------------------- 微信桥（WxBridge）管理
 # WxBridge 在微信进程里 60 秒轮询 GET /wxbridge/config，version 变大才应用配置。
 _MAX_BRIDGE_CMDS = 50
+# SSE 长连接：多久没事件就发一次 keepalive（客户端用它判断连接还活着）
+_SSE_KEEPALIVE_SECONDS = 25
 _BRIDGE_KEYS = ("enabled", "autoReply", "whitelist", "groupAtOnly", "atNames", "aiFirst")
 _BRIDGE_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
@@ -197,7 +200,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.2"
+    plugin_version = "1.6.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -234,6 +237,9 @@ class WxMovieBot(_PluginBase):
     _bridge_notify_talker: str = "filehelper"
     # 名片识别：哪些 wxid / 昵称算「媒体相关账号」
     _media_accounts: Tuple[str, ...] = ()
+    # SSE 长连接订阅者（每个在线连接一个 asyncio.Queue）+ 事件循环引用
+    _sse_subscribers: set = set()
+    _sse_loop: Any = None
     # 微信桥（WxBridge）配置快照 + 下发版本
     _bridge: Dict[str, Any] = {}
     _plugin_config: Dict[str, Any] = {}
@@ -299,6 +305,8 @@ class WxMovieBot(_PluginBase):
         )
         # 微信桥：配置项是宿主侧的真身，快照里的 version 才是下发判据
         self._bridge = self._load_bridge(config)
+        # 重载时旧连接本来就断了，清掉订阅者
+        self._sse_subscribers = set()
         # 消息计数放插件数据里，重启后仍然可读
         try:
             self._message_count = int(self.get_data("message_count") or 0)
@@ -863,6 +871,13 @@ class WxMovieBot(_PluginBase):
                 "methods": ["POST"],
                 "auth": "apikey",
                 "summary": "强制让模块重读配置（版本号 +1）",
+            },
+            {
+                "path": "/wxbridge/stream",
+                "endpoint": self.api_wxbridge_stream,
+                "methods": ["GET"],
+                "auth": "apikey",
+                "summary": "SSE 长连接：配置与待发消息实时下推（轮询的升级路径）",
             },
         ]
 
@@ -2397,6 +2412,8 @@ class WxMovieBot(_PluginBase):
             state["version"] = 1
         logger.info(f"{self.plugin_name} 微信桥 version → {state['version']}（{reason}）")
         self._save_bridge()
+        # 立刻推给所有在线 SSE 长连接（没有连接时这步是空操作）
+        self._sse_emit()
         return int(state["version"])
 
     def _bridge_apply(self, changes: Dict[str, Any]) -> Dict[str, Any]:
@@ -2453,6 +2470,106 @@ class WxMovieBot(_PluginBase):
             payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
         payload["commands"] = [dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
         return payload
+
+    # ------------------------------------------------------------------ SSE 长连接
+    #
+    # WxBridge 只能出站，所以由手机侧连进来。轮询 60 秒太慢，换成 SSE：
+    #   GET /wxbridge/stream   -> text/event-stream
+    #     event: snapshot  data: <完整 payload，和 /wxbridge/config 同一个结构>
+    #     : keepalive      （25 秒没事件就发一次，客户端靠它判断连接还活着）
+    #
+    # 推的是**全量快照**而不是增量：客户端按 command.id 去重，逻辑和轮询完全一致，
+    # 断线重连后也能自然对齐状态，不用维护增量游标。
+    #
+    # 连接断了 / MP 重启 -> 手机侧指数退避重连；再连不上就退回定时轮询。
+
+    @staticmethod
+    def _sse_frame(event: str, data: Any) -> str:
+        """按 SSE 规范拼一帧（data 必须是单行 JSON，不能有裸换行）。"""
+        payload = json.dumps(data, ensure_ascii=False)
+        return f"event: {event}\ndata: {payload}\n\n"
+
+    def _sse_emit(self) -> None:
+        """把当前全量快照推给所有在线连接。可以在任意线程调用（事件回调里也会调）。"""
+        subs = getattr(self, "_sse_subscribers", None)
+        if not subs:
+            return
+        try:
+            frame = self._sse_frame("snapshot", self._bridge_payload())
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 拼 SSE 快照失败：{error!r}")
+            return
+
+        loop = getattr(self, "_sse_loop", None)
+        for queue in list(subs):
+            try:
+                # 事件回调可能跑在非事件循环线程里，必须 thread-safe 地投递
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(queue.put_nowait, frame)
+                else:
+                    queue.put_nowait(frame)
+            except Exception:
+                # 队列满/连接已断：丢掉这一帧，等下一轮快照对齐
+                pass
+
+    def api_wxbridge_stream(self, request: Request) -> Any:
+        """
+        SSE 长连接：配置变更与待发消息实时下推。
+
+        用法（手机侧）::
+
+            GET /api/v1/plugin/WxMovieBot/wxbridge/stream?apikey=<token>
+            Accept: text/event-stream
+            -> 事件流，直到断开
+
+        首帧一定是 ``snapshot``（当前全量状态），之后有任何变化（入队、改配置）
+        再推新的 ``snapshot``。
+        """
+        queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=64)
+        try:
+            self._sse_loop = asyncio.get_running_loop()
+        except Exception:  # noqa: BLE001
+            self._sse_loop = None
+
+        async def _stream():
+            if not isinstance(self._sse_subscribers, set):
+                self._sse_subscribers = set()
+            self._sse_subscribers.add(queue)
+            logger.info(f"{self.plugin_name} SSE 连接建立（在线 {len(self._sse_subscribers)}）")
+            try:
+                # 首帧：立刻给全量，客户端不用再拉一次 /config
+                yield self._sse_frame("snapshot", self._bridge_payload())
+                while True:
+                    try:
+                        if await request.is_disconnected():
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        frame = await asyncio.wait_for(
+                            queue.get(), timeout=_SSE_KEEPALIVE_SECONDS
+                        )
+                        yield frame
+                    except asyncio.TimeoutError:
+                        # 注释行，客户端不解析，只用来判活
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} SSE 流异常：{error!r}")
+            finally:
+                self._sse_subscribers.discard(queue)
+                logger.info(f"{self.plugin_name} SSE 连接关闭（在线 {len(self._sse_subscribers)}）")
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ------------------------------------------------------------------ MP 命令通道
     #
