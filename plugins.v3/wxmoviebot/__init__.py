@@ -181,8 +181,10 @@ _AI_FAILED_REPLY = (
     "换个说法再试一次；要直接查片就用「搜索 片名」。"
 )
 
-# 微信里的确定性指令：进 MoviePilot 的 handle_message，不走 AI
-_RE_MP_COMMAND = re.compile(r"^(?:/|订阅|洗版|搜索|下载|继续|上一页|n$)", re.IGNORECASE)
+# 只有斜杠命令交给宿主执行（/sh /redo /p115_checkin …）。
+# 「订阅 N」「下载 N」「继续」「搜索 X」这套原先依赖宿主的搜索缓存 + 原生列表渲染，
+# 列表已按要求移除 -> 交给宿主只会「搜了没人回」，所以这些一律走 AI，由 AI 自己搜并给结论。
+_RE_MP_COMMAND = re.compile(r"^/", re.IGNORECASE)
 # 明确说了「搜/找 X」：剥掉口语前缀后剩下的是片名
 _RE_SEARCH_INTENT = re.compile(
     r"^(?:搜索|找|搜|s|search)\s*(?:一下|下|个|部|点|看看|看)?\s*(.+)$", re.IGNORECASE
@@ -366,7 +368,7 @@ class WxBridgeModule(_ModuleBase):
                 text=content,
             )
 
-        # ---- 其余：AI 优先，失败才回退给 MoviePilot 搜索
+        # ---- 其余：一律 AI 优先
         plugin.note_incoming(talker, content)
         if plugin.ai_first_enabled() and not plugin.is_deterministic_command(content):
             answer = plugin.ask_ai(talker, content)
@@ -374,12 +376,12 @@ class WxBridgeModule(_ModuleBase):
                 # 直接回微信，不再进 MessageChain
                 self._reply(talker, answer)
                 return None
-            if not plugin.looks_like_title(content):
-                self._reply(talker, plugin.ai_failed_reply())
-                return None
-            logger.info(f"WxBridge AI 未命中且像片名，交给 MoviePilot 搜索：{content!r}")
+            # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
+            logger.info(f"WxBridge AI 未命中，直接回失败提示：{content!r}")
+            self._reply(talker, plugin.ai_failed_reply())
+            return None
 
-        # 交给 MoviePilot：搜索/翻页/订阅都会走原生渲染
+        # 走到这里只剩 `/斜杠命令`：交给 MoviePilot 执行（结果以文本通知回来）
         return CommingMessage(
             channel=self.CHANNEL,
             userid=talker,
@@ -403,89 +405,7 @@ class WxBridgeModule(_ModuleBase):
             return
         plugin.enqueue_for_wechat(talker, text)
 
-    @checkMessage(MessageChannel.VoceChat)
-    def post_medias_message(self, message: Notification, medias: List[Any]) -> Optional[bool]:
-        """
-        媒体选择列表 —— 这条路最值钱的地方：MoviePilot 帮你排好序号、年份、类型、评分，
-        我们只负责渲染成微信能读的纯文本。
-        """
-        plugin = self._plugin
-        if plugin is None or not self._enabled():
-            return None
-        talker = self._target_of(plugin, message)
-        if not talker:
-            return None
 
-        lines: List[str] = []
-        if message.title:
-            lines.append(str(message.title).strip())
-        for index, media in enumerate(list(medias or [])[:_MAX_LIST_ITEMS], start=1):
-            title = str(getattr(media, "title", "") or "未知").strip()
-            year = str(getattr(media, "year", "") or "").strip()
-            seg = f"{index}. {title}" + (f"（{year}）" if year else "")
-            meta: List[str] = []
-            media_type = getattr(media, "type", None)
-            type_text = getattr(media_type, "value", "") if media_type is not None else ""
-            if type_text:
-                meta.append(str(type_text))
-            vote = getattr(media, "vote", None)
-            if vote:
-                meta.append(f"评分 {vote}")
-            if meta:
-                seg += "｜" + " / ".join(meta)
-            lines.append(seg)
-        if message.text:
-            lines.append("")
-            lines.append(str(message.text).strip())
-        lines.append("")
-        lines.append("发序号订阅，比如「订阅 1」")
-
-        plugin.enqueue_for_wechat(talker, "\n".join(lines))
-        return True
-
-    @checkMessage(MessageChannel.VoceChat)
-    def post_torrents_message(self, message: Notification, torrents: List[Any]) -> Optional[bool]:
-        """种子选择列表 → 微信文本（站点 / 大小 / 做种 / 免费）。"""
-        plugin = self._plugin
-        if plugin is None or not self._enabled():
-            return None
-        talker = self._target_of(plugin, message)
-        if not talker:
-            return None
-
-        lines: List[str] = []
-        if message.title:
-            lines.append(str(message.title).strip())
-        for index, context in enumerate(list(torrents or [])[:_MAX_LIST_ITEMS], start=1):
-            info = getattr(context, "torrent_info", None)
-            if info is None:
-                continue
-            parts: List[str] = []
-            site = str(getattr(info, "site_name", "") or "").strip()
-            if site:
-                parts.append(f"【{site}】")
-            desc = " ".join(
-                str(getattr(info, key, "") or "").strip()
-                for key in ("season_episode", "resource_type", "resource_team", "title")
-            ).strip()
-            parts.append(desc or "资源")
-            size = str(getattr(info, "size", "") or "").strip()
-            if size:
-                parts.append(size)
-            if getattr(info, "free", False):
-                parts.append("免费")
-            seeders = getattr(info, "seeders", None)
-            if seeders:
-                parts.append(f"{seeders}↑")
-            lines.append(f"{index}. " + " ".join(part for part in parts if part))
-        if message.text:
-            lines.append("")
-            lines.append(str(message.text).strip())
-        lines.append("")
-        lines.append("发「下载 序号」下载")
-
-        plugin.enqueue_for_wechat(talker, "\n".join(lines))
-        return True
 
     # ------------------------------------------------------------------ 命令菜单
 
@@ -598,7 +518,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.1.1"
+    plugin_version = "2.2.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -681,7 +601,6 @@ class WxMovieBot(_PluginBase):
 
         if self._enabled:
             self.register_module()
-            self._install_hooks()
         else:
             self.unregister_module()
 
@@ -1377,47 +1296,6 @@ class WxMovieBot(_PluginBase):
     #         而 post_medias_message / post_torrents_message 不发事件 ——
     #         这两个只能 hook 住 ChainBase 上的方法，把参数转给我们渲染。
 
-    def _install_hooks(self) -> None:
-        """在 ChainBase 上挂钩子，把媒体/种子列表转给本插件渲染。幂等。"""
-        hooks = {}
-        try:
-            from app.chain import ChainBase
-
-            # **不要**因为标记存在就跳过：ChainBase 是宿主类，标记会在插件 reload 后存活，
-            # 而旧 hook 里捕获的是上一个插件实例（_module 已置 None）——
-            # 结果就是「标记在、hook 是死的」，媒体/种子列表一条都出不来。
-            plugin = self
-
-            for name, method in (
-                ("post_medias_message", "post_medias_message"),
-                ("post_torrents_message", "post_torrents_message"),
-            ):
-                original = getattr(ChainBase, name, None)
-                if not callable(original):
-                    continue
-
-                def make(original=original, method=method):
-                    def wrapper(self_chain, message, items, *args, **kwargs):
-                        try:
-                            module = plugin._module
-                            if module is not None and plugin._enabled:
-                                getattr(module, method)(message, items)
-                        except Exception as hook_error:  # noqa: BLE001
-                            logger.warning(
-                                f"{plugin.plugin_name} hook {method} 失败：{hook_error!r}"
-                            )
-                        return original(self_chain, message, items, *args, **kwargs)
-
-                    return wrapper
-
-                setattr(ChainBase, name, make())
-                hooks[name] = True
-
-            ChainBase._wxbridge_hooked = True
-            self._hooks_ok = True
-            logger.info(f"{self.plugin_name} 宿主 hook 已安装：{list(hooks)}")
-        except Exception as error:  # noqa: BLE001
-            logger.error(f"{self.plugin_name} 安装宿主 hook 失败：{error!r}")
 
     @_register_trigger("NoticeMessage")
     def on_notice(self, event: Any = None) -> None:
@@ -1428,7 +1306,7 @@ class WxMovieBot(_PluginBase):
         之前一定会 ``send_event(EventType.NoticeMessage)``，命令反馈、搜索失败提示、
         「无法识别输入内容」全靠它。重写时漏了这条监听，所以入站能进来、回复却一条都不出。
 
-        媒体/种子列表不走这里（它们不发事件），由 `_install_hooks` 接手。
+        媒体/种子列表已移除，本监听是唯一的出站口。
         """
         try:
             if not self._enabled:
@@ -1472,7 +1350,7 @@ class WxMovieBot(_PluginBase):
         `MessageChain.handle_message` —— 命令/搜索/订阅全部由宿主执行。
 
         回复不从这里返回：`post_message` 会广播 `EventType.NoticeMessage`，
-        媒体/种子列表由 `_install_hooks` 挂钩子转过来，两条都进待发队列，
+        文本通知入队后，
         由 WxBridge 的 SSE 长连接取走。
         """
         data = payload or {}

@@ -274,12 +274,7 @@ def test_looks_like_title():
     assert not f("")
 
 
-def test_deterministic_commands():
-    f = WxMovieBotRef.is_deterministic_command
-    for cmd in ("/sh", "订阅 1", "搜索 星际", "下载 2", "继续", "n"):
-        assert f(cmd), cmd
-    for text in ("今天天气不错", "记住数字5231", "有没有诺兰的片子"):
-        assert not f(text), text
+
 
 
 # ---------------------------------------------------------------- AI
@@ -447,12 +442,13 @@ def test_parser_ai_success_replies_directly():
     assert plugin._bridge_payload()["commands"][0]["content"] == "AI 的回答"
 
 
-def test_parser_ai_failure_with_title_goes_to_search():
+def test_parser_ai_failure_replies_hint_instead_of_search():
+    """原生列表移除后，AI 答不上即便像片名也直接回提示（不再交宿主搜索）。"""
     plugin, module = _module()
     plugin._ai_first = True
     plugin.ask_ai = lambda t, c: None
-    msg = _parse(module, _payload(content="星际穿越"))
-    assert msg is not None and msg.text == "星际穿越"
+    assert _parse(module, _payload(content="星际穿越")) is None
+    assert "没答上来" in plugin._bridge_payload()["commands"][0]["content"]
 
 
 def test_parser_ai_failure_without_title_replies_hint():
@@ -488,15 +484,7 @@ class _FakeMedia:
         self.type = types.SimpleNamespace(value="电影")
 
 
-def test_post_medias_message_renders_list():
-    plugin, module = _module()
-    notif = _load_plugin().schemas.Notification(userid="filehelper", title="星际穿越")
-    medias = [_FakeMedia("星际穿越", "2014", 8.5), _FakeMedia("走进星际穿越", "2015")]
-    assert module.post_medias_message(notif, medias) is True
-    text = plugin._bridge_payload()["commands"][0]["content"]
-    assert "1. 星际穿越（2014）｜电影 / 评分 8.5" in text
-    assert "2. 走进星际穿越（2015）" in text
-    assert "订阅 1" in text
+
 
 
 def test_post_message_uses_notify_fallback_talker():
@@ -574,3 +562,16 @@ def test_ask_ai_can_fall_back_to_client_history():
     plugin._ai_stream = fake_stream
     plugin.ask_ai("wxid_abc", "问题")
     assert "user" not in captured
+
+
+def test_only_slash_commands_go_to_host():
+    """移除原生列表后，只有 /斜杠命令交给宿主；搜索/订阅/翻页都走 AI。
+
+    交给宿主的那套（订阅 N、下载 N、继续、搜索 X）依赖它的搜索缓存和
+    post_medias_message 渲染，列表删了就等于「搜了没人回」。
+    """
+    f = WxMovieBotRef.is_deterministic_command
+    assert f("/sh 星际")
+    assert f("/redo")
+    for text in ("搜索 星际穿越", "订阅 1", "下载 2", "继续", "n", "星际穿越"):
+        assert not f(text), text
