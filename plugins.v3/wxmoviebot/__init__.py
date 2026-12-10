@@ -20,11 +20,15 @@
   不碰宿主 ORM 和内部会话。
 - 不做多轮状态机（那套 ``MediaInteractionChain`` 要配通知渠道和按钮回调，微信侧给不了），
   改为「搜索结果按会话缓存 → 回复序号订阅」，一条消息一轮，微信里读起来也干净。
-- 端点同步返回，不排队、不起后台线程；搜索本身是宿主同步方法，超时由 WxBridge 侧 15s 兜底。
+- 端点同步返回，不排队、不起后台线程；搜索本身是宿主同步方法，超时由 WxBridge 侧兜底。
+- 搜索结果整份缓存（宿主一次就返回全部），只在展示时分页，所以「继续」不重复打宿主接口，
+  序号在全量列表里连续编号，「订阅 9」在第 2 页也能用。
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -56,11 +60,28 @@ _RE_SUB_TEXT = re.compile(r"^(?:订阅|dy|sub)\s+(.+)$", re.IGNORECASE)
 _RE_SEARCH = re.compile(r"^(?:搜索|找|搜|s|search)\s*(.+)$", re.IGNORECASE)
 _RE_YEAR = re.compile(r"^(.*?)[\s（(]+((?:19|20)\d{2})[)）]?$")
 
+# 翻页
+_RE_NEXT_PAGE = re.compile(r"^(?:继续|更多|下一页|下页|more|next|n)$", re.IGNORECASE)
+_RE_PREV_PAGE = re.compile(r"^(?:上一页|上页|prev|back)$", re.IGNORECASE)
+_RE_GOTO_PAGE = re.compile(r"^(?:第\s*)?(\d{1,2})\s*页$", re.IGNORECASE)
+
+# 取消订阅：「取消订阅 1」按最近订阅序号，「取消订阅 #78」按宿主订阅 ID
+_RE_CANCEL = re.compile(r"^(?:取消订阅|退订|unsub|unsubscribe)\s*(.+)$", re.IGNORECASE)
+
+# 「订阅 N」/「取消订阅 N」里 N 的最大值，防手抖打一串数字
+_MAX_INDEX = 50
+# 搜索缓存里最多留多少条（宿主的搜索本身有上限，这里只是兜底裁剪）
+_MAX_CACHE_ITEMS = 50
+# 每个会话记最近多少条订阅，供「取消订阅 N」用
+_MAX_REMEMBERED = 20
+
 HELP_TEXT = (
     "微信影视助手\n"
     "· 搜索 片名 —— 搜电影/剧集\n"
-    "· 订阅 1 —— 订阅上次搜索的第 1 条\n"
+    "· 继续 —— 看下一页结果\n"
+    "· 订阅 1 —— 订阅第 1 条（序号跨页连续）\n"
     "· 订阅 片名 2014 —— 直接按片名+年份订阅\n"
+    "· 取消订阅 1 —— 取消刚订阅的那条\n"
     "· 状态 —— 看插件状态\n"
     "· 帮助 —— 看这份说明"
 )
@@ -73,7 +94,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -83,6 +104,7 @@ class WxMovieBot(_PluginBase):
     # ---- 运行时状态（init_plugin 重建，stop_service 释放）----
     _enabled: bool = False
     _search_limit: int = 6
+    _fetch_limit: int = 20
     _allow_subscribe: bool = True
     _message_count: int = 0
 
@@ -96,6 +118,12 @@ class WxMovieBot(_PluginBase):
             self._search_limit = max(1, min(15, int(config.get("search_limit") or 6)))
         except (TypeError, ValueError):
             self._search_limit = 6
+        try:
+            self._fetch_limit = max(
+                self._search_limit, min(50, int(config.get("fetch_limit") or 20))
+            )
+        except (TypeError, ValueError):
+            self._fetch_limit = 20
         self._allow_subscribe = bool(config.get("allow_subscribe", True))
         # 消息计数放插件数据里，重启后仍然可读
         try:
@@ -104,7 +132,8 @@ class WxMovieBot(_PluginBase):
             self._message_count = 0
         logger.info(
             f"{self.plugin_name} 初始化：enabled={self._enabled} "
-            f"limit={self._search_limit} allow_subscribe={self._allow_subscribe}"
+            f"limit={self._search_limit} fetch={self._fetch_limit} "
+            f"allow_subscribe={self._allow_subscribe}"
         )
 
     def get_state(self) -> bool:
@@ -163,13 +192,13 @@ class WxMovieBot(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VSlider",
                                         "props": {
                                             "model": "search_limit",
-                                            "label": "搜索结果条数",
+                                            "label": "每页显示条数",
                                             "min": 1,
                                             "max": 15,
                                             "step": 1,
@@ -177,7 +206,24 @@ class WxMovieBot(_PluginBase):
                                         },
                                     }
                                 ],
-                            }
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSlider",
+                                        "props": {
+                                            "model": "fetch_limit",
+                                            "label": "一次缓存的最大结果数（决定「继续」能看到多少）",
+                                            "min": 1,
+                                            "max": 50,
+                                            "step": 1,
+                                            "thumb-label": True,
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                     {
@@ -198,6 +244,7 @@ class WxMovieBot(_PluginBase):
             "enabled": False,
             "allow_subscribe": True,
             "search_limit": 6,
+            "fetch_limit": 20,
         }
 
     def get_page(self) -> List[dict]:
@@ -293,8 +340,8 @@ class WxMovieBot(_PluginBase):
         try:
             reply = self._dispatch(talker, content)
         except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读回复，不能让微信端空等
-            logger.error(f"{self.plugin_name} 处理消息失败：content={content!r} error={error}")
-            reply = f"处理失败：{error}"
+            logger.error(f"{self.plugin_name} 处理消息失败：content={content!r} error={error!r}")
+            reply = f"处理失败：{self._friendly_error(error)}"
 
         logger.info(f"{self.plugin_name} [{talker}] {content!r} -> {reply[:60]!r}")
         return {"reply": reply or ""}
@@ -311,13 +358,27 @@ class WxMovieBot(_PluginBase):
         if lowered in ("状态", "status", "stat", "情况"):
             return self._status()
 
+        if _RE_NEXT_PAGE.match(content):
+            return self._turn_page(talker, 1)
+
+        if _RE_PREV_PAGE.match(content):
+            return self._turn_page(talker, -1)
+
+        match = _RE_GOTO_PAGE.match(content)
+        if match:
+            return self._goto_page(talker, int(match.group(1)))
+
+        match = _RE_CANCEL.match(content)
+        if match:
+            return self._cancel(talker, match.group(1).strip())
+
         match = _RE_SUB_INDEX.match(content)
         if match:
             return self._subscribe_by_index(talker, int(match.group(1)))
 
         match = _RE_SUB_TEXT.match(content)
         if match:
-            return self._subscribe_by_text(match.group(1).strip())
+            return self._subscribe_by_text(talker, match.group(1).strip())
 
         match = _RE_SEARCH.match(content)
         if match:
@@ -326,10 +387,10 @@ class WxMovieBot(_PluginBase):
         # 没有指令前缀：当成直接搜索，微信里少打几个字
         return self._search(talker, content)
 
-    # ------------------------------------------------------------------ 具体动作
+    # ------------------------------------------------------------------ 搜索 / 翻页
 
     def _search(self, talker: str, keyword: str) -> str:
-        """搜索媒体，并把结果按会话缓存起来支持「订阅 N」。"""
+        """搜索媒体，整份结果按会话缓存，展示第 1 页。"""
         keyword = (keyword or "").strip()
         if not keyword:
             return HELP_TEXT
@@ -337,55 +398,128 @@ class WxMovieBot(_PluginBase):
         try:
             from app.chain.media.search import MediaSearchOwner
 
-            _, medias = MediaSearchOwner().search(keyword, limit=self._search_limit)
+            _, medias = MediaSearchOwner().search(keyword, limit=self._fetch_limit)
         except Exception as error:  # noqa: BLE001
-            logger.error(f"{self.plugin_name} 搜索失败：{keyword!r} error={error}")
-            return f"搜索「{keyword}」失败：{error}"
+            logger.error(f"{self.plugin_name} 搜索失败：{keyword!r} error={error!r}")
+            return f"搜索「{keyword}」失败：{self._friendly_error(error)}"
 
         if not medias:
             return f"没搜到「{keyword}」。换个更短的片名，或者加上年份再试。"
 
-        cache: List[Dict[str, Any]] = []
-        lines = [f"「{keyword}」找到 {len(medias)} 个："]
-        for index, media in enumerate(medias[: self._search_limit], start=1):
-            title = getattr(media, "title", None) or "未知"
-            year = getattr(media, "year", None) or ""
-            type_text = self._type_text(getattr(media, "type", None))
-            lines.append(f"{index}. {title}（{year}）{type_text}".replace("（）", ""))
-            cache.append(
+        items: List[Dict[str, Any]] = []
+        for media in list(medias)[: self._fetch_limit]:
+            items.append(
                 {
-                    "title": title,
-                    "year": str(year),
+                    "title": getattr(media, "title", None) or "未知",
+                    "year": str(getattr(media, "year", None) or ""),
+                    "type_text": self._type_text(getattr(media, "type", None)),
                     "media_source": self._str_of(getattr(media, "media_source", None)),
                     "media_id": self._str_of(getattr(media, "media_id", None)),
                 }
             )
 
+        cache = {
+            "keyword": keyword,
+            "items": items,
+            "page": 1,
+            "page_size": self._search_limit,
+        }
         self.save_data(f"search_{self._cache_key(talker)}", cache)
+        return self._render_page(cache, 1)
+
+    def _turn_page(self, talker: str, delta: int) -> str:
+        """「继续」/「上一页」：只翻本地缓存，不再打宿主接口。"""
+        cache = self._load_cache(talker)
+        if not cache:
+            return "还没有搜索记录，先发「搜索 片名」"
+        page = int(cache.get("page") or 1) + delta
+        return self._render_page(cache, page, persist=True, talker=talker)
+
+    def _goto_page(self, talker: str, page: int) -> str:
+        """「2 页」：直接跳到某一页。"""
+        cache = self._load_cache(talker)
+        if not cache:
+            return "还没有搜索记录，先发「搜索 片名」"
+        return self._render_page(cache, page, persist=True, talker=talker)
+
+    def _render_page(
+        self,
+        cache: Dict[str, Any],
+        page: int,
+        persist: bool = False,
+        talker: str = "",
+    ) -> str:
+        """渲染某一页；页码自动夹在 [1, pages] 内。"""
+        items = cache.get("items") or []
+        if not items:
+            return "搜索结果为空，重新发「搜索 片名」"
+
+        size = int(cache.get("page_size") or self._search_limit or 6)
+        size = max(1, size)
+        total = len(items)
+        pages = (total + size - 1) // size
+        page = max(1, min(int(page or 1), pages))
+
+        if persist and talker:
+            cache["page"] = page
+            self.save_data(f"search_{self._cache_key(talker)}", cache)
+
+        keyword = cache.get("keyword") or ""
+        lines = [f"「{keyword}」第 {page}/{pages} 页（共 {total} 个）："]
+        start = (page - 1) * size
+        for offset, item in enumerate(items[start : start + size]):
+            index = start + offset + 1
+            title = item.get("title") or "未知"
+            year = item.get("year") or ""
+            type_text = item.get("type_text") or ""
+            line = f"{index}. {title}"
+            if year:
+                line += f"（{year}）"
+            if type_text:
+                line += type_text
+            lines.append(line)
+
+        hints: List[str] = []
+        if page < pages:
+            hints.append("「继续」看下一页")
+        if page > 1:
+            hints.append("「上一页」往回翻")
         if self._allow_subscribe:
-            lines.append("回复「订阅 序号」即可订阅")
+            hints.append("「订阅 序号」订阅")
+        if hints:
+            lines.append("｜".join(hints))
         return "\n".join(lines)
 
+    def _load_cache(self, talker: str) -> Optional[Dict[str, Any]]:
+        """读会话的搜索缓存，兼容 v1.0.0 的纯列表格式。"""
+        raw = self.get_data(f"search_{self._cache_key(talker)}")
+        return self._normalize_cache(raw, page_size=self._search_limit)
+
+    # ------------------------------------------------------------------ 订阅
+
     def _subscribe_by_index(self, talker: str, index: int) -> str:
-        """按上次搜索结果的序号订阅。"""
+        """按上次搜索结果的序号订阅（序号在全量列表里连续，跨页可用）。"""
         if not self._allow_subscribe:
             return "本插件未开放微信订阅"
 
-        cache = self.get_data(f"search_{self._cache_key(talker)}") or []
-        if not isinstance(cache, list) or not cache:
+        cache = self._load_cache(talker)
+        if not cache or not cache.get("items"):
             return "还没有搜索记录，先发「搜索 片名」"
-        if index < 1 or index > len(cache):
-            return f"序号超出范围（1-{len(cache)}）"
 
-        item = cache[index - 1]
+        items = cache["items"]
+        if index < 1 or index > len(items):
+            return f"序号超出范围（1-{len(items)}）"
+
+        item = items[index - 1]
         return self._do_subscribe(
+            talker=talker,
             title=item.get("title") or "",
             year=item.get("year") or "",
             media_source=item.get("media_source") or None,
             media_id=item.get("media_id") or None,
         )
 
-    def _subscribe_by_text(self, text: str) -> str:
+    def _subscribe_by_text(self, talker: str, text: str) -> str:
         """直接按「片名 年份」订阅。"""
         if not self._allow_subscribe:
             return "本插件未开放微信订阅"
@@ -394,10 +528,11 @@ class WxMovieBot(_PluginBase):
         match = _RE_YEAR.match(text)
         if match:
             title, year = match.group(1).strip(), match.group(2)
-        return self._do_subscribe(title=title, year=year)
+        return self._do_subscribe(talker=talker, title=title, year=year)
 
     def _do_subscribe(
         self,
+        talker: str,
         title: str,
         year: str = "",
         media_source: Optional[str] = None,
@@ -425,24 +560,266 @@ class WxMovieBot(_PluginBase):
                 exist_ok=True,
             )
         except Exception as error:  # noqa: BLE001
-            logger.error(f"{self.plugin_name} 订阅失败：{title!r} error={error}")
-            return f"订阅「{title}」失败：{error}"
+            logger.error(f"{self.plugin_name} 订阅失败：{title!r} error={error!r}")
+            return f"订阅「{title}」失败：{self._friendly_error(error)}"
 
         if sid:
+            self._remember_subscription(talker, int(sid), title, str(year or ""))
             return f"已订阅「{title}」{('（' + year + '）') if year else ''}，订阅 ID {sid}"
-        return f"订阅「{title}」未成功：{message or '未知原因'}"
+        return f"订阅「{title}」未成功：{self._friendly_text(message) or '未知原因'}"
+
+    # ------------------------------------------------------------------ 取消订阅
+
+    def _cancel(self, talker: str, argument: str) -> str:
+        """「取消订阅 1」按最近订阅序号；「取消订阅 #78」按宿主订阅 ID。"""
+        argument = (argument or "").strip()
+        if not argument:
+            return "用法：取消订阅 1（按最近订阅序号）或 取消订阅 #78（按订阅 ID）"
+
+        if argument.startswith("#") or argument.lower().startswith("id"):
+            digits = re.sub(r"[^0-9]", "", argument)
+            if not digits:
+                return "取消订阅 ID 要写数字，例如 取消订阅 #78"
+            return self._do_cancel(int(digits))
+
+        if argument.isdigit():
+            index = int(argument)
+            remembered = self._load_remembered(talker)
+            if not remembered:
+                return "没有本插件创建的订阅记录。可以直接发「取消订阅 #订阅ID」"
+            if index < 1 or index > len(remembered):
+                return f"序号超出范围（1-{len(remembered)}），最近一条是「{remembered[0].get('title')}」"
+            entry = remembered[index - 1]
+            return self._do_cancel(int(entry.get("sid") or 0), str(entry.get("title") or ""))
+
+        # 「取消订阅 片名」：在最近订阅里按标题找
+        remembered = self._load_remembered(talker)
+        for entry in remembered:
+            if argument in str(entry.get("title") or ""):
+                return self._do_cancel(int(entry.get("sid") or 0), str(entry.get("title") or ""))
+        return f"最近订阅里没找到「{argument}」。可以直接发「取消订阅 #订阅ID」"
+
+    def _do_cancel(self, sid: int, title: str = "") -> str:
+        """先走宿主订阅链，再用只读接口核对，没删干净就走宿主 HTTP API。"""
+        if not sid:
+            return "取消订阅需要一个有效的订阅 ID"
+        label = f"「{title}」" if title else ""
+
+        chain_error = ""
+        try:
+            from app.chain.subscribe import SubscribeChain
+
+            chain = SubscribeChain()
+            deleter = getattr(chain, "delete", None)
+            if callable(deleter):
+                deleter(sid)
+            else:
+                chain_error = "宿主订阅链没有 delete 方法"
+        except Exception as error:  # noqa: BLE001
+            chain_error = self._friendly_error(error)
+            logger.warning(f"{self.plugin_name} 订阅链取消失败 sid={sid} error={error!r}")
+
+        # 核对：宿主列表里还在不在
+        exists = self._sid_exists(sid)
+        if exists is False:
+            self._forget_subscription(sid)
+            return f"已取消订阅{label}（ID {sid}）"
+
+        # 查不到状态或还在：走宿主 HTTP API 兜底（DELETE /api/v1/subscribe/{sid}）
+        if exists is None or exists:
+            if self._delete_via_api(sid):
+                self._forget_subscription(sid)
+                return f"已取消订阅{label}（ID {sid}）"
+
+        reason = f"（{chain_error}）" if chain_error else ""
+        return f"取消订阅 ID {sid} 未成功{reason}，可能已被删除或接口不匹配"
+
+    def _remember_subscription(self, talker: str, sid: int, title: str, year: str) -> None:
+        """记一条本插件创建的订阅，供「取消订阅 N」定位。"""
+        cache_key = self._cache_key(talker)
+        entries = self._load_remembered(talker)
+        entries = [e for e in entries if int(e.get("sid") or 0) != sid]
+        entries.insert(0, {"sid": sid, "title": title, "year": year})
+        self.save_data(f"mysub_{cache_key}", entries[:_MAX_REMEMBERED])
+        # 记下出现过哪些会话，取消成功后好把该 sid 从各会话的记录里抹掉
+        known = self.get_data("mysub_talkers")
+        known = known if isinstance(known, list) else []
+        if cache_key not in known:
+            known = (known + [cache_key])[-200:]
+            self.save_data("mysub_talkers", known)
+
+    def _load_remembered(self, talker: str) -> List[Dict[str, Any]]:
+        """读本会话最近的订阅记录（只用于定位，不作为数据源）。"""
+        raw = self.get_data(f"mysub_{self._cache_key(talker)}")
+        if not isinstance(raw, list):
+            return []
+        entries: List[Dict[str, Any]] = []
+        for entry in raw:
+            if isinstance(entry, dict) and entry.get("sid"):
+                entries.append(entry)
+        return entries
+
+    def _forget_subscription(self, sid: int) -> None:
+        """取消成功后从所有会话的最近订阅记录里抹掉，避免重复取消。"""
+        known = self.get_data("mysub_talkers")
+        for cache_key in (known if isinstance(known, list) else []):
+            key = f"mysub_{cache_key}"
+            raw = self.get_data(key)
+            if not isinstance(raw, list):
+                continue
+            filtered = [
+                entry
+                for entry in raw
+                if not (isinstance(entry, dict) and int(entry.get("sid") or 0) == sid)
+            ]
+            if len(filtered) != len(raw):
+                self.save_data(key, filtered)
+
+    # ------------------------------------------------------------------ 宿主只读查询
+
+    def _subscribe_count(self) -> Tuple[Optional[int], str]:
+        """订阅总数：先问宿主 DB 只读接口，再兜底问宿主自己的 HTTP API。"""
+        count = self._count_via_oper()
+        if count is not None:
+            return count, "SubscribeOper"
+        count = self._count_via_api()
+        if count is not None:
+            return count, "HTTP API"
+        return None, ""
+
+    def _count_via_oper(self) -> Optional[int]:
+        """``app.db.oper.subscribe.SubscribeOper`` 的只读计数（不碰 ORM Model）。"""
+        try:
+            from app.db.oper.subscribe import SubscribeOper
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 导入 SubscribeOper 失败：{error!r}")
+            return None
+
+        try:
+            oper = SubscribeOper()
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 实例化 SubscribeOper 失败：{error!r}")
+            return None
+
+        # 计数方法优先，其次退化成「取列表数长度」
+        for name in ("count", "async_count", "get_count"):
+            value = self._call_oper(oper, name)
+            if isinstance(value, int):
+                return value
+        for name in ("list", "async_list", "all", "get_all"):
+            value = self._call_oper(oper, name)
+            if isinstance(value, (list, tuple)):
+                return len(value)
+        return None
+
+    @staticmethod
+    def _call_oper(oper: Any, name: str) -> Any:
+        """调 oper 上的一个方法；协程就丢到没有事件循环的线程里跑一次。"""
+        fn = getattr(oper, name, None)
+        if not callable(fn):
+            return None
+        try:
+            value = fn()
+        except TypeError:
+            # 需要参数的 list(page=...) 之类，跳过
+            return None
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{name} 调用失败：{error!r}")
+            return None
+        if inspect.isawaitable(value):
+            return WxMovieBot._run_awaitable(value)
+        return value
+
+    @staticmethod
+    def _run_awaitable(awaitable: Any) -> Any:
+        """在同步上下文里跑一次协程；已有事件循环就放弃（不阻塞主循环）。"""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                return asyncio.run(awaitable)
+            except Exception as error:  # noqa: BLE001 - 宿主连接池可能绑在别的 loop
+                logger.debug(f"同步等待协程失败：{error!r}")
+                return None
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        return None
+
+    def _host_api(self, method: str, path: str, timeout: int = 8) -> Any:
+        """调宿主自己的 HTTP API（只读查询/兜底删除）。拿不到就返回 None。"""
+        try:
+            from app.core.config import settings
+
+            token = getattr(settings, "API_TOKEN", None)
+            if not token:
+                return None
+            port = getattr(settings, "PORT", None) or 3001
+            url = f"http://127.0.0.1:{port}/api/v1{path}"
+
+            import requests
+
+            response = requests.request(
+                method,
+                url,
+                headers={"X-API-KEY": token},
+                timeout=timeout,
+            )
+            if response.status_code >= 400:
+                logger.debug(
+                    f"{self.plugin_name} 宿主 API {method} {path} -> {response.status_code}"
+                )
+                return None
+            return response.json()
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 宿主 API {method} {path} 失败：{error!r}")
+            return None
+
+    def _subscribe_list_via_api(self) -> Optional[List[Dict[str, Any]]]:
+        payload = self._host_api("GET", "/subscribe/")
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data")
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return None
+
+    def _count_via_api(self) -> Optional[int]:
+        items = self._subscribe_list_via_api()
+        return None if items is None else len(items)
+
+    def _sid_exists(self, sid: int) -> Optional[bool]:
+        """订阅还在不在：True/False；宿主接口不可用时 None。"""
+        items = self._subscribe_list_via_api()
+        if items is None:
+            return None
+        return any(int(item.get("id") or 0) == sid for item in items)
+
+    def _delete_via_api(self, sid: int) -> bool:
+        payload = self._host_api("DELETE", f"/subscribe/{sid}")
+        return isinstance(payload, dict) and bool(payload.get("success"))
+
+    # ------------------------------------------------------------------ 状态
 
     def _status(self) -> str:
-        """轻量状态：不碰宿主 ORM，避免版本差异。"""
-        return "\n".join(
-            [
-                f"插件：{self.plugin_name} v{self.plugin_version}",
-                f"状态：{'启用' if self._enabled else '停用'}",
-                f"已处理消息：{self._message_count} 条",
-                f"搜索条数上限：{self._search_limit}",
-                f"微信订阅：{'允许' if self._allow_subscribe else '关闭'}",
-            ]
-        )
+        """状态：插件自身 + 订阅总数（只读接口），拿不到的项如实标注。"""
+        lines = [
+            f"插件：{self.plugin_name} v{self.plugin_version}",
+            f"状态：{'启用' if self._enabled else '停用'}",
+            f"已处理消息：{self._message_count} 条",
+            f"每页 {self._search_limit} 条，缓存上限 {self._fetch_limit} 条",
+            f"微信订阅：{'允许' if self._allow_subscribe else '关闭'}",
+        ]
+
+        count, source = self._subscribe_count()
+        if count is None:
+            lines.append("订阅总数：宿主接口不可用（不影响搜索/订阅）")
+        else:
+            lines.append(f"订阅总数：{count} 个（{source}）")
+
+        # 「最近下载」需要 DownloadHistory/DownloadChain 的只读接口，宿主各版本差异大，
+        # 且插件拿不到稳定的「最近」语义，这里不做，免得版本一升级整个状态页报错。
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ 小工具
 
@@ -450,6 +827,23 @@ class WxMovieBot(_PluginBase):
     def _cache_key(talker: str) -> str:
         """会话 id 可能带特殊字符，做个稳定短键。"""
         return re.sub(r"[^0-9A-Za-z_@.-]", "_", talker)[:80] or "default"
+
+    @staticmethod
+    def _normalize_cache(raw: Any, page_size: int = 6) -> Optional[Dict[str, Any]]:
+        """把缓存统一成 {keyword, items, page, page_size}；兼容 v1.0.0 的纯列表。"""
+        if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+            cache = dict(raw)
+            cache["items"] = [item for item in raw["items"] if isinstance(item, dict)]
+            cache.setdefault("keyword", "")
+            cache.setdefault("page", 1)
+            cache.setdefault("page_size", page_size)
+            return cache
+        if isinstance(raw, list):
+            items = [item for item in raw if isinstance(item, dict)]
+            if not items:
+                return None
+            return {"keyword": "", "items": items, "page": 1, "page_size": page_size}
+        return None
 
     @staticmethod
     def _str_of(value: Any) -> str:
@@ -472,3 +866,34 @@ class WxMovieBot(_PluginBase):
         if "音乐" in text:
             return "音乐"
         return text or "未知"
+
+    @staticmethod
+    def _friendly_error(error: BaseException) -> str:
+        """把宿主抛出来的原始异常翻成微信里能看懂的一句话。"""
+        name = type(error).__name__
+        text = str(error).strip()
+        lowered = text.lower()
+
+        if isinstance(error, TimeoutError) or "timeout" in lowered or "timed out" in lowered:
+            return "宿主响应超时，稍后再试一次"
+        if isinstance(error, ImportError) or "no module named" in lowered:
+            return f"宿主版本不匹配，缺少模块（{text[:80] or name}）"
+        if isinstance(error, ConnectionError) or "connection" in name.lower():
+            return "宿主网络接口不可达，检查 MoviePilot 是否正常"
+        if isinstance(error, (KeyError, AttributeError, TypeError)):
+            detail = text or name
+            return f"宿主返回的数据结构和预期不符（{detail[:80]}）"
+        if isinstance(error, ValueError):
+            return f"参数不对（{text[:80] or name}）"
+        if not text:
+            return f"未知错误（{name}）"
+        return f"{name}: {text[:160]}"
+
+    @classmethod
+    def _friendly_text(cls, message: Any) -> str:
+        """宿主返回的 message 可能是异常对象、字符串或 None。"""
+        if message is None:
+            return ""
+        if isinstance(message, BaseException):
+            return cls._friendly_error(message)
+        return str(message)[:160]
