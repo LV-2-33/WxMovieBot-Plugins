@@ -164,7 +164,7 @@ WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...
    「定时摘要间隔（小时）」>0 时，用**宿主的调度器**（`get_service()` + `trigger: interval`）定时推
    「插件状态 + 订阅总数」，插件自己不建线程。
 
-实测（线上 v1.2.0，2026-12-10）：
+实测（线上 v1.2.2，2026-12-10）：
 
 ```
 状态
@@ -180,7 +180,23 @@ POST /notify {"title":"WxMovieBot 推送自测","text":"…","talker":"filehelpe
 
 POST /notify {"title":"x"}
 → {"success":false,"sent":[],"errors":{"input":"text 不能为空"}}
+
+# Webhook 真发到一个本地监听器，收到的原始字节（中文原样）：
+POST /notify {"title":"订阅摘要","text":"《星际穿越》已入库，共 12 个订阅",
+              "talker":"filehelper","webhook":"http://192.168.1.10:18080/notify","host":false}
+→ {"success":true,"sent":["Webhook"],"errors":{}}
+  监听端收到：
+  CT=application/json; charset=utf-8
+  {"title": "订阅摘要", "text": "《星际穿越》已入库，共 12 个订阅",
+   "talker": "filehelper", "plugin": "微信影视助手", "ts": 1796886857}
+
+# 协议不对直接拒，不发请求
+POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false}
+→ {"success":false,"sent":[],"errors":{"Webhook":"Webhook 地址要以 http:// 或 https:// 开头"}}
 ```
+
+`推送 内容`、订阅/取消事件推送、定时摘要这三条要打开「启用通知推送」才有；
+总开关的开关状态在网页端插件配置里改（`GET /api/v1/plugin/WxMovieBot` 只读，改不了配置）。
 
 坑：`post_message` 的 `mtype` 枚举各版本位置不同（V3 在 `app.sdk.plugin.MessageType`，旧版在
 `app.schemas.types.NotificationType`），插件先带 `mtype` 试一次，报错就不带 `mtype` 再试一次，
