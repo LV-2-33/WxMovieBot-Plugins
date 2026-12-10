@@ -1,0 +1,15 @@
+{
+  "WxMovieBot": {
+    "name": "微信影视助手",
+    "description": "接收微信桥（WxBridge）推送的微信消息，在 MoviePilot 里搜索/订阅影视，并把结果回给微信。",
+    "labels": "工具,微信,搜索,订阅",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "YG",
+    "level": 1,
+    "system_version": ">=3.2.0",
+    "history": {
+      "v1.0.0": "首次发布：微信消息 → 搜索 / 按序号订阅 / 状态查询，同步返回回复文本。"
+    }
+  }
+}
