@@ -63,6 +63,45 @@ except ImportError:  # pragma: no cover - 兼容极早期 V3 快照
         logger = logging.getLogger("wxmoviebot")
 
 
+# 事件系统：官方 V3 用 app.sdk.events，旧宿主在 app.core.event；都缺就退化成空注册。
+try:  # pragma: no cover - 依赖宿主
+    from app.sdk.events import Event as _Event
+    from app.sdk.events import eventmanager as _eventmanager
+except ImportError:  # pragma: no cover
+    try:
+        from app.core.event import Event as _Event
+        from app.core.event import eventmanager as _eventmanager
+    except ImportError:
+        _Event = None  # type: ignore[assignment]
+        _eventmanager = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - 依赖宿主
+    from app.schemas.types import EventType as _EventType
+except ImportError:  # pragma: no cover
+    _EventType = None  # type: ignore[assignment]
+
+
+def _register_trigger(event_name: str):
+    """
+    官方写法 ``@eventmanager.register(EventType.X)`` 的安全版。
+
+    宿主缺事件模块、或该版本没有这个 EventType 时，退化成空装饰器，
+    绝不让一行装饰器把整个插件加载搞挂。
+    """
+
+    def decorator(func):
+        try:
+            if _eventmanager is not None and _EventType is not None:
+                member = getattr(_EventType, event_name, None)
+                if member is not None:
+                    return _eventmanager.register(member)(func)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"WxMovieBot 注册事件 {event_name} 失败：{error!r}")
+        return func
+
+    return decorator
+
+
 # 指令正则：允许「订阅 1」「dy 1」「订阅 片名 2014」这些写法
 _RE_SUB_INDEX = re.compile(r"^(?:订阅|dy|sub)\s*(\d{1,2})$", re.IGNORECASE)
 _RE_SUB_TEXT = re.compile(r"^(?:订阅|dy|sub)\s+(.+)$", re.IGNORECASE)
@@ -107,7 +146,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.2"
+    plugin_version = "1.3.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -127,6 +166,7 @@ class WxMovieBot(_PluginBase):
     _notify_talker: str = ""
     _notify_on_subscribe: bool = False
     _notify_on_cancel: bool = False
+    _notify_on_transfer: bool = True
     _notify_interval: int = 0
 
     # ------------------------------------------------------------------ 生命周期
@@ -153,6 +193,7 @@ class WxMovieBot(_PluginBase):
         self._notify_talker = str(config.get("notify_talker") or "").strip()
         self._notify_on_subscribe = bool(config.get("notify_on_subscribe", False))
         self._notify_on_cancel = bool(config.get("notify_on_cancel", False))
+        self._notify_on_transfer = bool(config.get("notify_on_transfer", True))
         try:
             self._notify_interval = max(0, min(168, int(config.get("notify_interval") or 0)))
         except (TypeError, ValueError):
@@ -306,6 +347,19 @@ class WxMovieBot(_PluginBase):
                                     }
                                 ],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "notify_on_transfer",
+                                            "label": "整理入库后推一条",
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                     {
@@ -401,6 +455,7 @@ class WxMovieBot(_PluginBase):
             "notify_talker": "",
             "notify_on_subscribe": False,
             "notify_on_cancel": False,
+            "notify_on_transfer": True,
             "notify_interval": 0,
         }
 
@@ -469,6 +524,7 @@ class WxMovieBot(_PluginBase):
                     "host": self._notify_host,
                     "webhook": bool(self._notify_webhook_url),
                     "interval": self._notify_interval,
+                    "on_transfer": self._notify_on_transfer,
                 },
             },
         )
@@ -929,6 +985,15 @@ class WxMovieBot(_PluginBase):
         if self._notify_webhook_url:
             channels.append("Webhook")
         text = "开启 → " + ("、".join(channels) if channels else "无可用渠道")
+        events: List[str] = []
+        if self._notify_on_transfer:
+            events.append("入库")
+        if self._notify_on_subscribe:
+            events.append("订阅")
+        if self._notify_on_cancel:
+            events.append("取消")
+        if events:
+            text += "，事件：" + "/".join(events)
         if self._notify_interval:
             text += f"，每 {self._notify_interval} 小时摘要"
         return text
@@ -1005,16 +1070,17 @@ class WxMovieBot(_PluginBase):
     def _plugin_message_type() -> Any:
         """拿宿主「插件消息」的枚举；V3 在 app.sdk.plugin，旧版在 app.schemas.types。"""
         candidates = []
-        try:
-            from app.sdk.plugin import MessageType
-
-            candidates.append(MessageType)
-        except Exception:  # noqa: BLE001
-            pass
+        # 官方通知插件都用 app.schemas.types.NotificationType（Plugin = "插件消息"）
         try:
             from app.schemas.types import NotificationType
 
             candidates.append(NotificationType)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from app.sdk.plugin import MessageType
+
+            candidates.append(MessageType)
         except Exception:  # noqa: BLE001
             pass
         for enum in candidates:
@@ -1119,6 +1185,86 @@ class WxMovieBot(_PluginBase):
             self._notify(f"{self.plugin_name} 定时摘要", self._summary_text())
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 定时摘要推送失败：{error!r}")
+
+    # ------------------------------------------------------------------ 事件：整理入库
+
+    @_register_trigger("TransferComplete")
+    def on_transfer_complete(self, event: Any = None) -> None:
+        """
+        官方事件 ``EventType.TransferComplete``（整理入库完成）→ 推一条通知。
+
+        事件数据结构（MoviePilot 主仓 ``app/chain/transfer.py``）::
+
+            event.event_data = {"mediainfo": MediaInfo, "transferinfo": TransferInfo, ...}
+
+        这里只读不写，字段全靠 getattr 兜底：宿主换版本顶多少显示几行，不会抛。
+        """
+        try:
+            if not self._notify_enabled or not self._notify_on_transfer:
+                return
+            data = getattr(event, "event_data", None)
+            if not isinstance(data, dict):
+                return
+            title, text = self._transfer_message(data)
+            if not text:
+                return
+            results = self._notify(title, text)
+            failed = {name: reason for name, (ok, reason) in results.items() if not ok}
+            if failed:
+                logger.warning(f"{self.plugin_name} 入库通知部分失败：{failed}")
+        except Exception as error:  # noqa: BLE001 - 事件回调绝不能把宿主带崩
+            logger.warning(f"{self.plugin_name} 处理入库事件失败：{error!r}")
+
+    @classmethod
+    def _transfer_message(cls, data: Dict[str, Any]) -> Tuple[str, str]:
+        """把 TransferComplete 的 event_data 拼成（标题, 正文）；没有可读信息就返回空正文。"""
+        media = data.get("mediainfo")
+        transfer = data.get("transferinfo")
+
+        title = str(getattr(media, "title", "") or "").strip()
+        year = str(getattr(media, "year", "") or "").strip()
+        type_text = cls._type_text(getattr(media, "type", None))
+        vote = getattr(media, "vote", None)
+
+        if not title:
+            # 有些版本 mediainfo 缺失，退到下载标题
+            title = str(
+                data.get("download_title") or getattr(transfer, "title", "") or ""
+            ).strip()
+        if not title:
+            return "", ""
+
+        lines: List[str] = []
+        headline = f"「{title}」"
+        if year:
+            headline += f"（{year}）"
+        if type_text and type_text != "未知":
+            headline += type_text
+        lines.append(f"{headline} 已整理入库")
+        if vote:
+            lines.append(f"评分：{vote}")
+
+        file_count = cls._transfer_file_count(transfer)
+        if file_count:
+            lines.append(f"本次入库：{file_count} 个文件")
+
+        target = str(getattr(transfer, "target_path", "") or "").strip()
+        if target:
+            lines.append(f"目录：{target}")
+
+        lines.append(f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+        return f"{cls.plugin_name} · 入库通知", "\n".join(lines)
+
+    @staticmethod
+    def _transfer_file_count(transfer: Any) -> int:
+        """不同版本分别用 file_list_new / target_diritems，取得到的那个。"""
+        if transfer is None:
+            return 0
+        for attr in ("file_list_new", "target_diritems", "file_list"):
+            value = getattr(transfer, attr, None)
+            if isinstance(value, (list, tuple, set)):
+                return len(value)
+        return 0
 
     # ------------------------------------------------------------------ 宿主只读查询
 
