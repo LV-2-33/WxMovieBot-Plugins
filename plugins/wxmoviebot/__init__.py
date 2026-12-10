@@ -562,7 +562,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.6"
+    plugin_version = "2.0.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -639,6 +639,7 @@ class WxMovieBot(_PluginBase):
 
         if self._enabled:
             self.register_module()
+            self._install_hooks()
         else:
             self.unregister_module()
 
@@ -1302,11 +1303,120 @@ class WxMovieBot(_PluginBase):
             },
         )
 
+    # ------------------------------------------------------------------ 宿主 hook
+    #
+    # `_running_snapshot()` 只认 MP 启动时按 (ModuleType, MessageChannel) 扫出来的 `_specs`，
+    # 插件目录里的模块类进不去（`snapshotHasUs: False` 已实测）。
+    # 所以不走 `run_module`，改为：
+    #   入站：插件自己的 /wxbridge/inbox 直接调模块的 message_parser
+    #   出站：post_message 本身会发 EventType.NoticeMessage（监听即可），
+    #         而 post_medias_message / post_torrents_message 不发事件 ——
+    #         这两个只能 hook 住 ChainBase 上的方法，把参数转给我们渲染。
+
+    def _install_hooks(self) -> None:
+        """在 ChainBase 上挂钩子，把媒体/种子列表转给本插件渲染。幂等。"""
+        hooks = {}
+        try:
+            from app.chain import ChainBase
+
+            if getattr(ChainBase, "_wxbridge_hooked", False):
+                logger.info(f"{self.plugin_name} 宿主 hook 已存在，跳过")
+                return
+
+            plugin = self
+
+            for name, method in (
+                ("post_medias_message", "post_medias_message"),
+                ("post_torrents_message", "post_torrents_message"),
+            ):
+                original = getattr(ChainBase, name, None)
+                if not callable(original):
+                    continue
+
+                def make(original=original, method=method):
+                    def wrapper(self_chain, message, items, *args, **kwargs):
+                        try:
+                            module = plugin._module
+                            if module is not None and plugin._enabled:
+                                getattr(module, method)(message, items)
+                        except Exception as hook_error:  # noqa: BLE001
+                            logger.warning(
+                                f"{plugin.plugin_name} hook {method} 失败：{hook_error!r}"
+                            )
+                        return original(self_chain, message, items, *args, **kwargs)
+
+                    return wrapper
+
+                setattr(ChainBase, name, make())
+                hooks[name] = True
+
+            ChainBase._wxbridge_hooked = True
+            logger.info(f"{self.plugin_name} 宿主 hook 已安装：{list(hooks)}")
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 安装宿主 hook 失败：{error!r}")
+
+    def api_wxbridge_inbox(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """
+        微信桥入口（插件自己的，不走 MoviePilot 的 /api/v1/message/）。
+
+        为什么绕开宿主的消息入口：V3 的消息入口 → `MessageChain.process` →
+        `run_module("message_parser")` → `_running_snapshot()`，而那个快照只认
+        启动时扫出来的 `_specs`，插件目录里的模块永远进不去。
+        所以在这里直接调模块的 `message_parser`，拿到 CommingMessage 再交给
+        `MessageChain.handle_message` —— 命令/搜索/订阅全部由宿主执行。
+
+        回复不从这里返回：`post_message` 会广播 `EventType.NoticeMessage`，
+        媒体/种子列表由 `_install_hooks` 挂钩子转过来，两条都进待发队列，
+        由 WxBridge 的 SSE 长连接取走。
+        """
+        data = payload or {}
+        if isinstance(data.get("data"), dict):
+            data = data["data"]
+        if not self._enabled:
+            return {"reply": ""}
+        if self._module is None:
+            logger.warning(f"{self.plugin_name} 收到微信消息但模块未注入")
+            return {"reply": ""}
+
+        try:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            message = self._module.message_parser(
+                body=raw,
+                form={},
+                args={"source": SOURCE_TAG, "channel_token": self._channel_secret},
+            )
+        except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读回复
+            logger.error(f"{self.plugin_name} 解析微信消息失败：{error!r}")
+            return {"reply": ""}
+
+        if message is None:
+            # AI 已经直接回过、或者消息被过滤掉了
+            return {"reply": ""}
+
+        try:
+            from app.chain.message import MessageChain
+
+            MessageChain().handle_message(
+                channel=message.channel,
+                userid=message.userid,
+                username=message.username or message.userid,
+                text=message.text,
+            )
+            logger.info(
+                f"{self.plugin_name} 入站已交给 MessageChain："
+                f"{message.userid} ← {str(message.text)[:40]!r}"
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 交给 MessageChain 失败：{error!r}")
+        return {"reply": ""}
+
     # ------------------------------------------------------------------ 端点
 
     def get_api(self) -> List[Dict[str, Any]]:
         """WxBridge 用的 HTTP 契约（这一层保持不变，模块侧才重写了）。"""
         return [
+            {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
+             "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/config", "endpoint": self.api_wxbridge_config_get,
              "methods": ["GET"], "auth": "apikey", "summary": "拉配置与待发队列"},
             {"path": "/wxbridge/report", "endpoint": self.api_wxbridge_report,
