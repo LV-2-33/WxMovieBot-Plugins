@@ -1377,6 +1377,30 @@ class WxMovieBot(_PluginBase):
             out["runningCount"] = len(running)
             out["ourInRunning"] = "WxBridgeModule" in running
 
+            # _running_snapshot 才是真正的遍历源
+            try:
+                import inspect
+
+                out["snapshotSource"] = inspect.getsource(manager._running_snapshot)[:1200]
+                snapshot = manager._running_snapshot()
+                names = [type(m).__name__ for m in (snapshot or [])]
+                out["snapshotNames"] = names[:30]
+                out["snapshotHasUs"] = "WxBridgeModule" in names
+            except Exception as snap_error:  # noqa: BLE001
+                out["snapshotSource"] = f"ERROR {snap_error!r}"
+
+            # ObjectUtils.check_method 到底卡什么
+            try:
+                import inspect
+
+                from app.utils.object import ObjectUtils
+
+                out["checkMethodSource"] = inspect.getsource(ObjectUtils.check_method)[:800]
+                ours = getattr(self._module, "message_parser", None)
+                out["checkOurMethod"] = ObjectUtils.check_method(ours) if ours else "no-method"
+            except Exception as check_error:  # noqa: BLE001
+                out["checkMethodSource"] = f"ERROR {check_error!r}"
+
             # manager 内部到底按什么索引 —— 把属性名和类型全打出来
             try:
                 attrs = {}
