@@ -6,9 +6,12 @@
 WxMovieBot/                     ← 仓库根（推 GitHub 时就是它）
 ├── package.v3.json             V3 插件索引
 ├── package.json                V2 索引（空，本仓只有 V3 插件）
+├── plugins/
+│   └── wxmoviebot/
+│       └── __init__.py         ★ MoviePilot 安装器实际读取的目录（硬编码）
 ├── plugins.v3/
 │   └── wxmoviebot/
-│       └── __init__.py         插件主类 WxMovieBot
+│       └── __init__.py         市场索引目录（package.v3.json 指向这里）
 ├── icons/Moviepilot_A.png
 └── tests/v3/wxmoviebot/test_plugin.py
 ```
@@ -518,3 +521,25 @@ WxBridge 侧日志：`/data/user/0/com.tencent.mm/cache/wxbridge.log` 里能看�
   且「最近」的语义（最近入库 / 最近下载完成）在宿主里不统一，宁可空着也不放一个会随版本报错的字段。
 - **订阅走宿主订阅链**，会和你在网页上加的订阅一样进入下载流程，受站点、规则、下载器配置影响。
 - 不碰宿主 ORM、不建表、不起后台线程，所以停用/重载不会有残留。
+
+
+## ⚠️ 两个插件目录必须同步
+
+`MoviePilot` 的插件安装器（`app/helper/plugin.py` 的 `PluginHelper.install`）里路径是**硬编码**的：
+
+```python
+file_api = f"https://api.github.com/repos/{user_repo}/contents/plugins/{_p}"
+```
+
+也就是说它**只读 `plugins/{插件id}/`**，不会去 `plugins.v2/` 或 `plugins.v3/` 找。
+`package.v3.json` 里的索引只是给市场列表看的，真正落盘用的是 `plugins/`。
+
+所以本仓库两份内容必须保持一致：
+
+```bash
+# 改完 plugins.v3/wxmoviebot/__init__.py 之后
+cp -a plugins.v3/wxmoviebot/__init__.py plugins/wxmoviebot/__init__.py
+```
+
+漏了这步的症状：市场里显示新版本、`install` 也返回成功，但跑起来还是旧版本
+（因为 `install` 发现 `get_plugin_ids()` 里已有该 id 就只走 `install_reg` 统计，不下载）。
