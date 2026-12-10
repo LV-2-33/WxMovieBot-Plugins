@@ -3,7 +3,7 @@
     "name": "微信影视助手",
     "description": "把微信桥（WxBridge）接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "2.0.0",
+    "version": "2.0.2",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
