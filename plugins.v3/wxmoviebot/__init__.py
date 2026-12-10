@@ -598,7 +598,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.1.0"
+    plugin_version = "2.1.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -611,7 +611,7 @@ class WxMovieBot(_PluginBase):
     # AI
     _ai_first: bool = True
     _ai_timeout: int = 45
-    _ai_history: int = 12
+    _ai_history: int = 6
     _ai_model: str = _AI_MODEL_DEFAULT
     _ai_base_url: str = ""
     _ai_token: str = ""
@@ -632,6 +632,9 @@ class WxMovieBot(_PluginBase):
     _parser_hits: int = 0
     _self_test: str = ""
     _ai_error: str = ""
+    # 是否用 MoviePilot 的服务端会话（payload.user / x-session-id）。
+    # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
+    _ai_server_session: bool = True
     _hooks_ok: bool = False
 
     # ------------------------------------------------------------------ 生命周期
@@ -648,12 +651,13 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             self._ai_timeout = 45
         try:
-            self._ai_history = max(0, min(50, int(cfg.get("ai_history") or 12)))
+            self._ai_history = max(0, min(50, int(cfg.get("ai_history") or 6)))
         except (TypeError, ValueError):
             self._ai_history = 12
         self._ai_model = str(cfg.get("ai_model") or _AI_MODEL_DEFAULT).strip()
         self._ai_base_url = str(cfg.get("ai_base_url") or "").strip()
         self._ai_token = str(cfg.get("ai_token") or "").strip()
+        self._ai_server_session = self._as_bool(cfg.get("ai_server_session"), True)
         # 通知落点
         self._notify_enabled = self._as_bool(cfg.get("notify_enabled"), False)
         self._notify_talker = str(cfg.get("notify_talker") or "filehelper").strip() or "filehelper"
@@ -906,7 +910,20 @@ class WxMovieBot(_PluginBase):
             f"（上限 {self._ai_history} 轮）"
         )
 
-        payload = {"model": self._ai_model, "messages": messages, "stream": True}
+        payload: Dict[str, Any] = {
+            "model": self._ai_model,
+            "messages": messages,
+            "stream": True,
+        }
+        if self._ai_server_session:
+            # 关键：MoviePilot 的 /openai/v1/chat/completions 用
+            #   session_key = payload.user or x-session-id or uuid4()
+            # 并据此决定 use_server_session / cleanup_session。
+            # 不传 user 时每轮都是 uuid4 的新会话，而且请求一结束就 clear_session
+            # —— 这就是「每次都是新开对话」的真正原因。
+            # 传上 talker 之后，同一个微信会话固定映射到同一个 Agent session，
+            # 上下文（含工具调用记录）由宿主自己维护。
+            payload["user"] = talker
         started = time.monotonic()
         try:
             status, lines = self._ai_stream(
@@ -1261,6 +1278,7 @@ class WxMovieBot(_PluginBase):
             "aiCredential": bool(self._ai_credential()),
             "aiCredentialLen": len(self._ai_credential() or ""),
             "aiEndpoint": self._ai_endpoint(),
+            "aiServerSession": self._ai_server_session,
             "aiTimeout": self._ai_timeout,
             "aiHistory": self._ai_history,
             "notifyToWechat": self._notify_enabled,
@@ -1734,6 +1752,10 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "notify_enabled", "label": "MoviePilot 通知推微信"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "ai_server_session",
+                                "label": "AI 使用服务端会话（续接上下文）"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
@@ -1793,11 +1815,12 @@ class WxMovieBot(_PluginBase):
             "enabled": False,
             "ai_first": True,
             "ai_timeout": 45,
-            "ai_history": 12,
+            "ai_history": 6,
             "ai_model": _AI_MODEL_DEFAULT,
             "ai_base_url": "",
             "ai_token": "",
             "notify_enabled": False,
+            "ai_server_session": True,
             "notify_talker": "filehelper",
             "bridge_enabled": True,
             "bridge_auto_reply": True,

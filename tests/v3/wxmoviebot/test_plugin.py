@@ -541,3 +541,36 @@ def test_notice_becomes_wechat_command():
 
     plugin.on_notice(_Ev2())
     assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_ask_ai_carries_user_for_server_session():
+    """payload 必须带 user —— MoviePilot 用它做 session_key 续接服务端会话。
+
+    不带 user 时宿主走 session_key = uuid4()，且 cleanup_session=True，
+    请求结束就清会话 —— 表现就是「每次都是新开对话」。
+    """
+    plugin = _plugin()
+    captured = {}
+
+    def fake_stream(url, token, payload, timeout):
+        captured.update(payload)
+        return 200, ['data: {"choices":[{"delta":{"content":"答"}}]}']
+
+    plugin._ai_stream = fake_stream
+    assert plugin.ask_ai("wxid_abc", "问题") == "答"
+    assert captured.get("user") == "wxid_abc"
+    assert captured.get("stream") is True
+
+
+def test_ask_ai_can_fall_back_to_client_history():
+    """关掉服务端会话时，不带 user（退回自己拼历史）。"""
+    plugin = _plugin(ai_server_session=False)
+    captured = {}
+
+    def fake_stream(url, token, payload, timeout):
+        captured.update(payload)
+        return 200, ['data: {"choices":[{"delta":{"content":"答"}}]}']
+
+    plugin._ai_stream = fake_stream
+    plugin.ask_ai("wxid_abc", "问题")
+    assert "user" not in captured
