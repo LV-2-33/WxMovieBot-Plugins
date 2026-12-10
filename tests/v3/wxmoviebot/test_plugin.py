@@ -111,7 +111,7 @@ def test_meta_and_lifecycle():
     """元数据完整、init_plugin 可重复执行、停用后 get_state 为 False。"""
     plugin_mod = _load_plugin()
     plugin = plugin_mod.WxMovieBot()
-    assert plugin.plugin_name and plugin.plugin_version == "1.1.0"
+    assert plugin.plugin_name and plugin.plugin_version == "1.1.1"
     assert plugin.get_state() is False
     plugin.init_plugin({"enabled": True, "search_limit": 3})
     plugin.init_plugin({"enabled": True, "search_limit": 99})
