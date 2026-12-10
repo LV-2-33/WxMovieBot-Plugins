@@ -147,6 +147,21 @@ _AI_SYSTEM_PROMPT = (
 )
 # 宿主 Agent 没真正跑起来时的占位回答：当成「AI 无效」处理，回退关键词逻辑
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
+# AI 没答上来时回什么。**绝不能**默默把原句当片名去搜 —— 用户会以为 AI 变傻了。
+_AI_FAILED_REPLY = (
+    "AI 这次没答上来（超时或服务繁忙）。\n"
+    "换个说法再试一次；要直接查片就用「搜索 片名」。"
+)
+# 什么输入在 AI 失败后才值得回退成关键词搜索：短、没有疑问/动词、像片名
+_RE_TITLE_LIKE = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9·\-\s:：]+$")
+# 「搜一下 X」「搜个 X」这类明确要搜的：剥掉口语前缀后剩下的是片名
+_RE_SEARCH_INTENT = re.compile(
+    r"^(?:搜索|找|搜|s|search)\s*(?:一下|下|个|部|点|看看|看)?\s*(.+)$", re.IGNORECASE
+)
+_TITLE_STOPWORDS = (
+    "？", "?", "吗", "呢", "怎么", "为什么", "什么", "哪", "记住", "你", "我",
+    "请", "帮", "能不能", "可以", "一下", "觉得", "推荐", "介绍", "说说",
+)
 # 微信单条消息太长体验差，AI 回答截到这里
 _AI_TEXT_LIMIT = 800
 # 「搜一下/搜个/搜部」后面跟的是自然语言 → 交给 AI；「搜索 星际穿越」是确定性命令
@@ -200,7 +215,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -224,7 +239,7 @@ class WxMovieBot(_PluginBase):
     _notify_interval: int = 0
     # AI 优先
     _ai_first: bool = True
-    _ai_timeout: int = 20
+    _ai_timeout: int = 35
     _ai_history: int = 6
     _ai_model: str = _AI_MODEL_DEFAULT
     _ai_base_url: str = ""
@@ -1152,7 +1167,33 @@ class WxMovieBot(_PluginBase):
             reply = self._ai_answer(talker, text)
             if reply:
                 return reply
+            # AI 没答上来（超时/繁忙/空回答）。
+            # 只有「确实像片名」的输入才回退成关键词搜索，否则明说失败 ——
+            # 之前是无条件 _dispatch，结果「记住数字5231」被当片名搜，回了句
+            # 「没搜到「记住数字5231」」，看起来像 AI 只会搜片。
+            if self._looks_like_title(text):
+                return self._dispatch(talker, text)
+            logger.info(f"{self.plugin_name} AI 未给出回答且不像片名，回失败提示：{text[:40]!r}")
+            return _AI_FAILED_REPLY
         return self._dispatch(talker, text)
+
+    @staticmethod
+    def _looks_like_title(text: str) -> bool:
+        """这句输入像不像「片名」（决定 AI 失败后要不要回退成搜索）。"""
+        t = (text or "").strip()
+        if not t:
+            return False
+        # 明确说了「搜/找/搜一下 X」→ 这就是搜索意图，跟片名长度无关
+        intent = _RE_SEARCH_INTENT.match(t)
+        if intent and intent.group(1).strip():
+            return True
+        if len(t) > 20:
+            return False
+        lowered = t.lower()
+        for word in _TITLE_STOPWORDS:
+            if word in lowered:
+                return False
+        return bool(_RE_TITLE_LIKE.match(t))
 
     def _is_command(self, content: str) -> bool:
         """

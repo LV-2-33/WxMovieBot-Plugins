@@ -913,7 +913,8 @@ def test_ai_empty_reply_falls_back_to_keyword():
     plugin = _ai_plugin()
     plugin._ai_answer = lambda *args, **kwargs: None
     plugin._dispatch = lambda talker, content: "关键词结果"
-    assert plugin._answer("a", "星际穿越好看吗") == "关键词结果"
+    # 输入换成「像片名」的：AI 失败后这种情况仍然要回退搜索
+    assert plugin._answer("a", "星际穿越") == "关键词结果"
 
 
 def test_ai_switch_off_goes_straight_to_dispatch():
@@ -963,8 +964,8 @@ def test_ai_timeout_falls_back_and_inbox_stays_alive():
 
     plugin._ai_stream = boom
     plugin._dispatch = lambda talker, content: "回退结果"
-    assert plugin._answer("a", "你好") == "回退结果"
-    assert plugin.api_inbox({"talker": "a", "content": "你好"}) == {"reply": "回退结果"}
+    assert plugin._answer("a", "星际穿越") == "回退结果"
+    assert plugin.api_inbox({"talker": "a", "content": "星际穿越"}) == {"reply": "回退结果"}
 
 
 def test_ai_http_error_falls_back():
@@ -972,7 +973,7 @@ def test_ai_http_error_falls_back():
     plugin = _ai_plugin()
     plugin._ai_stream = lambda *args, **kwargs: (500, [])
     plugin._dispatch = lambda *args, **kwargs: "回退"
-    assert plugin._answer("a", "你好") == "回退"
+    assert plugin._answer("a", "星际穿越") == "回退"
 
 
 def test_ai_placeholder_reply_is_rejected():
@@ -983,7 +984,7 @@ def test_ai_placeholder_reply_is_rejected():
         ['data: {"choices":[{"delta":{"content":"未获得有效回复。"}}]}'],
     )
     plugin._dispatch = lambda *args, **kwargs: "回退"
-    assert plugin._answer("a", "你好") == "回退"
+    assert plugin._answer("a", "星际穿越") == "回退"
 
 
 def _install_fake_requests(lines, captured):
@@ -1582,3 +1583,55 @@ def test_mp_command_menu_renders_by_category():
     assert "共 3 条" in menu
     assert "【其他】" in menu and "【管理】" in menu
     assert "/restart 重启系统" in menu
+
+
+# ---------------------------------------------------------------- AI 失败后的回退策略
+
+def test_ai_failure_does_not_treat_sentence_as_title():
+    """AI 超时后，「记住数字5231」这种不能被当片名搜。
+
+    回归背景：v1.6.0 之前 _answer() 无条件回退 _dispatch，AI 一超时
+    （Agent 要 9~20s，而 timeout 是 20s，经常踩线）就把原句丢进搜索，
+    用户收到「没搜到「记住数字5231」」，看起来像 AI 只会搜片。
+    """
+    plugin = _plugin()
+    plugin._ai_first = True
+    plugin._ai_answer = lambda talker, text: None          # 模拟超时
+    plugin._dispatch = lambda talker, text: "不应该走到搜索"
+    out = plugin.api_inbox({"talker": "filehelper", "content": "记住数字5231", "msgId": 1})
+    assert "不应该走到搜索" not in out["reply"]
+    assert "没答上来" in out["reply"]
+
+
+def test_ai_failure_still_falls_back_for_real_titles():
+    """确实像片名的输入，AI 失败后仍然回退搜索（不能把搜索功能弄丢）。"""
+    for title in ("星际穿越", "奥本海默", "Interstellar", "无耻混蛋 2009"):
+        plugin = _plugin()
+        plugin._ai_first = True
+        plugin._ai_answer = lambda talker, text: None
+        plugin._dispatch = lambda talker, text: f"搜索→{text}"
+        out = plugin.api_inbox({"talker": "filehelper", "content": title, "msgId": 2})
+        assert out["reply"] == f"搜索→{title}", title
+
+
+def test_ai_success_wins_over_fallback():
+    """AI 有回答时直接用，不碰搜索。"""
+    plugin = _plugin()
+    plugin._ai_first = True
+    plugin._ai_answer = lambda talker, text: "AI 的回答"
+    plugin._dispatch = lambda talker, text: "不应该走到搜索"
+    out = plugin.api_inbox({"talker": "filehelper", "content": "今天心情不错", "msgId": 3})
+    assert out["reply"] == "AI 的回答"
+
+
+def test_title_like_heuristic():
+    """片名判定的边界。"""
+    f = WxMovieBotRef._looks_like_title
+    assert f("星际穿越")
+    assert f("Interstellar")
+    assert f("无耻混蛋 2009")
+    assert not f("记住数字5231")      # 含「记住」
+    assert not f("你觉得星际穿越怎么样")   # 含疑问词且过长
+    assert not f("帮我搜一下星际穿越")     # 含「帮」「一下」
+    assert not f("")
+    assert not f("这是一句特别特别长的用户输入超过二十个字符的句子")
