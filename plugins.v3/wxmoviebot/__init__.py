@@ -107,7 +107,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -1045,9 +1045,19 @@ class WxMovieBot(_PluginBase):
             "ts": int(time.time()),
         }
         try:
+            import json as _json
+
             import requests
 
-            response = requests.post(url, json=payload, timeout=8)
+            # 自己序列化并显式声明 UTF-8：requests 的 json= 会把中文转成 \uXXXX，
+            # 虽然合法，但接收端记日志/做字符串匹配时很难看
+            body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            response = requests.post(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                timeout=8,
+            )
             if response.status_code >= 400:
                 return False, f"Webhook 返回 HTTP {response.status_code}"
             return True, ""
