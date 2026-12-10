@@ -20,6 +20,22 @@ def _install_host_stubs() -> None:
             return default
 
         fastapi.Body = _body
+        # 插件还用到 Request（SSE 端点签名）和 StreamingResponse（SSE 响应体），
+        # 宿主里这两个都是 FastAPI 标准件，这里只补最小桩
+        fastapi.Request = type("Request", (), {})
+
+        responses = types.ModuleType("fastapi.responses")
+
+        class _StreamingResponse:  # noqa: D401 - 桩
+            def __init__(self, content=None, media_type=None, headers=None):
+                self.body_iterator = content
+                self.media_type = media_type
+                self.headers = headers or {}
+
+        responses.StreamingResponse = _StreamingResponse
+        fastapi.responses = responses
+        sys.modules["fastapi.responses"] = responses
+
         sys.modules["fastapi"] = fastapi
 
     if "app" in sys.modules:
