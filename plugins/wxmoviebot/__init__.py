@@ -183,7 +183,7 @@ class WxBridgeModule(_ModuleBase):
 
     # 借用的渠道位（要改就和 CHANNEL_NAME / init_setting 一起改）
     CHANNEL = MessageChannel.VoceChat
-    CHANNEL_NAME = "VoceChat"
+    CHANNEL_NAME = "微信桥"      # 独特名字：避免和宿主内建 VoceChat 模块重名被去重
     SETTING_KEY = ("MESSAGER", "vocechat")
 
     def __init__(self, plugin: Any = None) -> None:
@@ -196,9 +196,15 @@ class WxBridgeModule(_ModuleBase):
         """无参初始化（不破基类契约；参数一律从插件配置读）。"""
         logger.info("WxBridge 渠道模块已初始化")
 
-    def init_setting(self) -> Tuple[str, Any]:
-        """声明自己是「消息渠道」，并占住 borrowed 的开关位。"""
-        return self.SETTING_KEY
+    def init_setting(self):
+        """
+        返回 ``None`` = 没有独立开关，模块总是启用。
+
+        这里**不能**返回 ``("MESSAGER", "vocechat")``：那个语义是「只有系统设置
+        MESSAGER == vocechat 时才运行」，用户没配 VoceChat 就整个模块不参与
+        ``run_module("message_parser")`` 遍历，入站消息永远进不来。
+        """
+        return None
 
     @classmethod
     def get_name(cls) -> str:
