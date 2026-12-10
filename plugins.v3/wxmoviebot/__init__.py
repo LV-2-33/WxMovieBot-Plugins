@@ -191,7 +191,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
