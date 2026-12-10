@@ -746,15 +746,47 @@ class WxMovieBot(_PluginBase):
             close()
         return None
 
-    def _host_api(self, method: str, path: str, timeout: int = 8) -> Any:
-        """调宿主自己的 HTTP API（只读查询/兜底删除）。拿不到就返回 None。"""
+    @staticmethod
+    def _host_credential() -> Tuple[str, int]:
+        """拿宿主自己的 API_TOKEN 和监听端口；配置对象读不到就退到环境变量。"""
+        token, port = "", 3001
         try:
             from app.core.config import settings
 
-            token = getattr(settings, "API_TOKEN", None)
+            token = str(getattr(settings, "API_TOKEN", "") or "")
+            port = int(getattr(settings, "PORT", 0) or 0) or 3001
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{WxMovieBot.plugin_name} 读 settings 失败：{error!r}")
+        if not token:
+            import os
+
+            token = os.environ.get("API_TOKEN", "") or os.environ.get("MP_API_TOKEN", "")
+        if not token:
+            # 最后一条：宿主自己的配置文件（容器里 /config/app.env 也可能挂着令牌）
+            try:
+                import os
+
+                for candidate in ("/config/app.env", "/app/app.env"):
+                    if not os.path.exists(candidate):
+                        continue
+                    with open(candidate, "r", encoding="utf-8", errors="ignore") as handle:
+                        for line in handle:
+                            if line.strip().startswith("API_TOKEN="):
+                                token = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                break
+                    if token:
+                        break
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"{WxMovieBot.plugin_name} 读 app.env 失败：{error!r}")
+        return token, port
+
+    def _host_api(self, method: str, path: str, timeout: int = 8) -> Any:
+        """调宿主自己的 HTTP API（只读查询/兜底删除）。拿不到就返回 None。"""
+        try:
+            token, port = self._host_credential()
             if not token:
+                logger.debug(f"{self.plugin_name} 拿不到宿主 API_TOKEN，跳过 HTTP 兜底")
                 return None
-            port = getattr(settings, "PORT", None) or 3001
             url = f"http://127.0.0.1:{port}/api/v1{path}"
 
             import requests
