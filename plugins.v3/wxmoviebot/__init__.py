@@ -215,7 +215,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.2"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -240,7 +240,7 @@ class WxMovieBot(_PluginBase):
     # AI 优先
     _ai_first: bool = True
     _ai_timeout: int = 35
-    _ai_history: int = 6
+    _ai_history: int = 12
     _ai_model: str = _AI_MODEL_DEFAULT
     _ai_base_url: str = ""
     _ai_token: str = ""
@@ -298,9 +298,9 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             self._ai_timeout = 20
         try:
-            self._ai_history = max(0, min(30, int(config.get("ai_history", 6))))
+            self._ai_history = max(0, min(50, int(config.get("ai_history", 12))))
         except (TypeError, ValueError):
-            self._ai_history = 6
+            self._ai_history = 12
         self._ai_model = (
             str(config.get("ai_model") or "").strip() or _AI_MODEL_DEFAULT
         )
@@ -888,6 +888,13 @@ class WxMovieBot(_PluginBase):
                 "summary": "强制让模块重读配置（版本号 +1）",
             },
             {
+                "path": "/wxbridge/ai",
+                "endpoint": self.api_wxbridge_ai,
+                "methods": ["GET"],
+                "auth": "apikey",
+                "summary": "查看某会话的 AI 上下文轮数（排查「每次都是新开对话」）",
+            },
+            {
                 "path": "/wxbridge/stream",
                 "endpoint": self.api_wxbridge_stream,
                 "methods": ["GET"],
@@ -1110,6 +1117,32 @@ class WxMovieBot(_PluginBase):
             logger.error(f"{self.plugin_name} 读微信桥状态失败：{error!r}")
             return {"success": False, "message": self._friendly_error(error), "data": {}}
 
+    def api_wxbridge_ai(self, talker: str = "") -> Dict[str, Any]:
+        """
+        查看某个会话的 AI 上下文（排查「每次都是新开对话」用）。
+
+        ``GET /wxbridge/ai?talker=<会话id>``  ->  ``{rounds, limit, messages}``
+
+        ``rounds=0`` 就说明真的没存上（或者被「清空对话」清了），
+        正常连续对话应该逐轮递增。
+        """
+        try:
+            target = str(talker or "").strip()
+            if not target:
+                return {"success": False, "message": "需要 talker 参数", "data": {}}
+            history = self._ai_messages(target)
+            return {
+                "success": True,
+                "data": {
+                    "talker": target,
+                    "rounds": len(history) // 2,
+                    "limit": self._ai_history,
+                    "messages": history[-8:],
+                },
+            }
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
     def api_wxbridge_send(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """主动发微信消息：塞进待发队列，等 WxBridge 下一轮拉到。"""
         try:
@@ -1276,8 +1309,8 @@ class WxMovieBot(_PluginBase):
         if self._ai_history <= 0:
             return
         history = self._ai_messages(talker)
-        history.append({"role": "user", "content": (question or "")[:500]})
-        history.append({"role": "assistant", "content": (answer or "")[:1500]})
+        history.append({"role": "user", "content": (question or "")[:800]})
+        history.append({"role": "assistant", "content": (answer or "")[:2400]})
         self.save_data(
             f"aihist_{self._cache_key(talker)}", history[-2 * self._ai_history :]
         )
@@ -1302,9 +1335,15 @@ class WxMovieBot(_PluginBase):
             logger.debug(f"{self.plugin_name} AI 不可用（{reason}），走关键词")
             return None
 
+        history = self._ai_messages(talker)
         messages: List[Dict[str, str]] = [{"role": "system", "content": _AI_SYSTEM_PROMPT}]
-        messages.extend(self._ai_messages(talker))
+        messages.extend(history)
         messages.append({"role": "user", "content": content})
+        # 关键可观测点：这次到底带没带上下文。带 0 轮 = 新开对话（数据没存上/被清了）
+        logger.info(
+            f"{self.plugin_name} AI 请求：talker={talker} 带 {len(history) // 2} 轮上下文"
+            f"（上限 {self._ai_history} 轮，本次共 {len(messages)} 条 message）"
+        )
 
         payload = {
             "model": self._ai_model,
@@ -1339,6 +1378,10 @@ class WxMovieBot(_PluginBase):
             f"{self.plugin_name} AI 回答 {len(text)} 字 / {elapsed:.1f}s（{len(lines)} 行 SSE）"
         )
         self._remember_ai_turn(talker, content, text)
+        logger.info(
+            f"{self.plugin_name} AI 已存上下文：talker={talker} "
+            f"现在共 {len(self._ai_messages(talker)) // 2} 轮"
+        )
         return text
 
     def _ai_stream(
