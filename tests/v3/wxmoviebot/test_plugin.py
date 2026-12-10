@@ -1433,3 +1433,27 @@ def test_self_sent_card_is_silent():
     assert plugin.api_inbox(
         {"talker": "a", "type": 42, "content": REAL_CARD_XML, "cardUser": "wxid_x", "isSelf": 1}
     ) == {"reply": ""}
+
+
+def test_wxbridge_config_omits_empty_at_names_and_defaults_group_at_only():
+    """atNames 空时不下发该键（别把设备上配好的群昵称冲掉）；groupAtOnly 默认 True。
+
+    回归背景：v1.4.0 首发时默认 groupAtOnly=False、atNames="" 会全量下发，
+    结果是 WxBridge 每 60 秒把设备上的 `atNames=あ / groupAtOnly=true` 覆盖成假/空，
+    群里「@ 我」直接失效、所有群消息都往机器人推。
+    """
+    # 1) 没配过任何桥设置：groupAtOnly 必须是 True（与 WxBridge 侧语义一致）
+    plugin = _plugin()
+    data = plugin.api_wxbridge_config_get()["data"]
+    assert data["groupAtOnly"] is True
+    # atNames 为空 -> 这个键根本不出现，WxBridge 端 `d.has("atNames")` 为假就不会覆盖
+    assert "atNames" not in data
+
+    # 2) 明确配了昵称才下发
+    plugin2 = _plugin(bridge_at_names="あ,文件助手")
+    data2 = plugin2.api_wxbridge_config_get()["data"]
+    assert data2["atNames"] == "あ,文件助手"
+
+    # 3) 显式关掉群过滤也要能生效
+    plugin3 = _plugin(bridge_group_at_only=False)
+    assert plugin3.api_wxbridge_config_get()["data"]["groupAtOnly"] is False

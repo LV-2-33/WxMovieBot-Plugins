@@ -161,7 +161,7 @@ _BRIDGE_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
     "autoReply": True,
     "whitelist": "",
-    "groupAtOnly": False,
+    "groupAtOnly": True,
     "atNames": "",
     "aiFirst": True,
 }
@@ -2308,14 +2308,20 @@ class WxMovieBot(_PluginBase):
     @classmethod
     def _bridge_from_config(cls, config: Dict[str, Any]) -> Dict[str, Any]:
         """插件设置项 → WxBridge 的 properties 键。"""
-        return {
+        state = {
             "enabled": cls._as_bool(config.get("bridge_enabled"), True),
             "autoReply": cls._as_bool(config.get("bridge_auto_reply"), True),
             "whitelist": str(config.get("bridge_whitelist") or "").strip(),
-            "groupAtOnly": cls._as_bool(config.get("bridge_group_at_only"), False),
-            "atNames": str(config.get("bridge_at_names") or "").strip(),
+            "groupAtOnly": cls._as_bool(config.get("bridge_group_at_only"), True),
             "aiFirst": cls._as_bool(config.get("ai_first", config.get("aiFirst")), True),
         }
+        # atNames 空 = 「不干预」：不下发这个键，模块保留它自己配的群昵称。
+        # 否则每次轮询都会把设备上填好的 atNames（比如「あ」）清成空串，
+        # 群里「@ 我」就再也匹配不上了。
+        at_names = str(config.get("bridge_at_names") or "").strip()
+        if at_names:
+            state["atNames"] = at_names
+        return state
 
     def _bridge_state(self) -> Dict[str, Any]:
         """保证 ``self._bridge`` 是个可用的 dict（插件刚实例化时也能用）。"""
@@ -2404,6 +2410,10 @@ class WxMovieBot(_PluginBase):
         state = self._bridge_state()
         payload: Dict[str, Any] = {"version": int(state.get("version") or 0)}
         for key in _BRIDGE_KEYS:
+            # atNames 空 = 「不干预」：不下发这个键，WxBridge 端 `d.has("atNames")`
+            # 为假就不覆盖，设备上配好的群昵称（比如「あ」）才不会被每 60 秒清一次。
+            if key == "atNames" and not state.get("atNames"):
+                continue
             payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
         payload["commands"] = [dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
         return payload
