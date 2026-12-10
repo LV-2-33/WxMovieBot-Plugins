@@ -91,6 +91,13 @@ def _plugin(**config):
     return plugin
 
 
+def _plugin_class():
+    return _load_plugin().WxMovieBot
+
+
+WxMovieBotRef = _plugin_class()
+
+
 def _fake_items(count):
     """造 count 条搜索结果缓存条目。"""
     return [
@@ -738,3 +745,117 @@ def test_version_matches_package_index():
     root = pathlib.Path(__file__).resolve().parents[3]
     pkg = json.loads((root / "package.v3.json").read_text())["WxMovieBot"]
     assert plugin_mod.WxMovieBot.plugin_version == pkg["version"]
+
+
+# ---------------------------------------------------------------- 入库事件通知
+
+
+class _FakeMedia:
+    """模拟宿主 MediaInfo，只带本插件会读的字段。"""
+
+    def __init__(self, title="星际穿越", year="2014", type_="电影", vote=8.5):
+        self.title = title
+        self.year = year
+        self.type = type_
+        self.vote = vote
+
+
+class _FakeTransfer:
+    def __init__(self, files=3, target="/media/movies/星际穿越 (2014)"):
+        self.file_list_new = [f"f{i}.mkv" for i in range(files)]
+        self.target_path = target
+
+
+class _FakeEvent:
+    def __init__(self, event_data):
+        self.event_data = event_data
+
+
+def test_transfer_message_builds_readable_text():
+    """入库事件拼出来的正文包含片名/年份/类型/文件数/目录。"""
+    plugin = _plugin()
+    title, text = plugin._transfer_message(
+        {"mediainfo": _FakeMedia(), "transferinfo": _FakeTransfer(3)}
+    )
+    assert "入库通知" in title
+    assert "「星际穿越」（2014）电影 已整理入库" in text
+    assert "评分：8.5" in text
+    assert "本次入库：3 个文件" in text
+    assert "目录：/media/movies/星际穿越 (2014)" in text
+
+
+def test_transfer_message_degrades_without_fields():
+    """字段缺失时不能崩：没有 mediainfo 退到 download_title，啥都没有就返回空。"""
+    plugin = _plugin()
+    title, text = plugin._transfer_message({"download_title": "Some.Show.S01.1080p"})
+    assert "Some.Show.S01.1080p" in text
+    assert "本次入库" not in text  # 没有 transferinfo 就不提文件数
+
+    assert plugin._transfer_message({}) == ("", "")
+    assert plugin._transfer_message({"mediainfo": object()}) == ("", "")
+
+
+def test_transfer_file_count_variants():
+    """不同版本的字段名都能取到文件数。"""
+    class A:
+        target_diritems = [1, 2]
+
+    class B:
+        file_list = ("a",)
+
+    assert WxMovieBotRef._transfer_file_count(A()) == 2
+    assert WxMovieBotRef._transfer_file_count(B()) == 1
+    assert WxMovieBotRef._transfer_file_count(None) == 0
+    assert WxMovieBotRef._transfer_file_count(object()) == 0
+
+
+def test_transfer_handler_gating_and_safety():
+    """事件回调按开关走；推送异常不能抛出宿主事件总线。"""
+    plugin = _plugin(notify_enabled=False, notify_on_transfer=True)
+    calls = []
+    plugin._notify = lambda *a, **k: calls.append(a) or {}
+    plugin.on_transfer_complete(_FakeEvent({"mediainfo": _FakeMedia()}))
+    assert calls == []  # 总开关关着
+
+    plugin = _plugin(notify_enabled=True, notify_on_transfer=False)
+    plugin._notify = lambda *a, **k: calls.append(a) or {}
+    plugin.on_transfer_complete(_FakeEvent({"mediainfo": _FakeMedia()}))
+    assert calls == []  # 入库通知关着
+
+    plugin = _plugin(notify_enabled=True, notify_on_transfer=True)
+    plugin._notify = lambda *a, **k: calls.append(a) or {}
+    plugin.on_transfer_complete(_FakeEvent({"mediainfo": _FakeMedia()}))
+    assert len(calls) == 1
+
+    # 事件数据是垃圾 / 推送内部炸掉，都不能往事件总线抛
+    plugin.on_transfer_complete(None)
+    plugin.on_transfer_complete(_FakeEvent("not-a-dict"))
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+
+    plugin._notify = boom
+    plugin.on_transfer_complete(_FakeEvent({"mediainfo": _FakeMedia()}))  # 不抛
+
+
+def test_event_trigger_helper_never_breaks_import():
+    """没有宿主事件模块时，装饰器退化成空壳而不是让插件加载失败。"""
+    plugin_mod = _load_plugin()
+    decorator = plugin_mod._register_trigger("TransferComplete")
+
+    def fn(self, event=None):
+        return 1
+
+    wrapped = decorator(fn)
+    assert callable(wrapped)
+    assert wrapped(None) == 1  # 原函数行为不变
+
+
+def test_status_summary_lists_events():
+    """状态摘要把事件开关也列出来。"""
+    plugin = _plugin(notify_enabled=True, notify_host=True)
+    plugin._notify_on_transfer = True
+    plugin._notify_on_subscribe = False
+    summary = plugin._notify_summary()
+    assert "事件：入库" in summary
+    assert "订阅" not in summary
