@@ -198,13 +198,18 @@ class WxBridgeModule(_ModuleBase):
 
     def init_setting(self):
         """
-        返回 ``None`` = 没有独立开关，模块总是启用。
+        声明启用条件：``("MESSAGER", True)`` = 只要宿主配了消息渠道（MESSAGER 有值）
+        就启用本模块，不限定具体是哪一个。
 
-        这里**不能**返回 ``("MESSAGER", "vocechat")``：那个语义是「只有系统设置
-        MESSAGER == vocechat 时才运行」，用户没配 VoceChat 就整个模块不参与
-        ``run_module("message_parser")`` 遍历，入站消息永远进不来。
+        踩过的坑（按顺序）：
+          1. ``("MESSAGER", "vocechat")`` —— 要求 MESSAGER 恰好等于 vocechat，
+             用户配的是 telegram，于是模块不进 ``get_running_modules`` 的返回里；
+          2. ``None`` —— 虽然文档写「返回 None 表示没有独立开关」，但宿主实测
+             同样不会把模块算进运行集合（``/wxbridge/debug`` 里
+             ``ourInRunning=true`` 但 ``get_running_modules`` 不含我们）。
+        ``True`` 是唯一被宿主认的形式：按设置项**是否有值**判断。
         """
-        return None
+        return ("MESSAGER", True)
 
     @classmethod
     def get_name(cls) -> str:
