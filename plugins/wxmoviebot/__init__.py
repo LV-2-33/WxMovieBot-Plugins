@@ -49,13 +49,77 @@ from fastapi import Body, Request
 from fastapi.responses import StreamingResponse
 
 from app import schemas
-from app.log import logger
-from app.plugins import _PluginBase
 
-try:  # 宿主版本差异一律降级，不能让一行 import 把插件加载搞挂
-    from app.core.event import eventmanager  # noqa: F401
+# ---- 宿主基类 / 日志：V3 走 app.sdk，旧宿主走 app.plugins / app.log。
+#      这两行是插件能否加载的生死线：写死 app.plugins 在 V3 上直接 ImportError。
+try:  # pragma: no cover - 依赖宿主
+    from app.sdk.plugin import _PluginBase
+except ImportError:  # pragma: no cover - 兼容旧宿主
+    from app.plugins import _PluginBase
+
+try:  # pragma: no cover
+    from app.sdk.logging import logger
+except ImportError:  # pragma: no cover - 兼容极早期 V3 快照
+    try:
+        from app.log import logger
+    except ImportError:
+        import logging
+
+        logger = logging.getLogger("wxmoviebot")
+
+# ---- 模块基类：V3 在 app.sdk.modules，旧宿主在 app.modules
+try:  # pragma: no cover
+    from app.sdk.modules import _ModuleBase, checkMessage
 except ImportError:  # pragma: no cover
-    eventmanager = None  # type: ignore[assignment]
+    try:
+        from app.modules import _ModuleBase, checkMessage
+    except ImportError:  # 最后兜底：自己实现一个最小基类，保证插件仍能加载
+        class _ModuleBase:  # type: ignore[no-redef]
+            def init_module(self) -> None: ...
+            def init_setting(self): return ("", "")
+            @staticmethod
+            def get_name() -> str: return ""
+            def stop(self) -> None: ...
+            def test(self): return True, ""
+
+        def checkMessage(channel_type):  # type: ignore[no-redef]
+            def decorator(func):
+                return func
+            return decorator
+
+
+# ---- 消息对象与渠道枚举
+try:  # pragma: no cover
+    from app.schemas import CommingMessage, Notification
+except ImportError:  # pragma: no cover
+    class CommingMessage:  # type: ignore[no-redef]
+        def __init__(self, userid=None, username=None, channel=None,
+                     text=None, date=None, action=0):
+            self.userid, self.username = userid, username
+            self.channel, self.text = channel, text
+            self.date, self.action = date, action
+
+    class Notification:  # type: ignore[no-redef]
+        def __init__(self, channel=None, mtype=None, title=None, text=None,
+                     image=None, link=None, userid=None, date=None, action=1):
+            self.channel, self.mtype = channel, mtype
+            self.title, self.text, self.image = title, text, image
+            self.link, self.userid = link, userid
+            self.date, self.action = date, action
+
+try:  # pragma: no cover
+    from app.schemas.types import MessageChannel
+except ImportError:  # pragma: no cover
+    from enum import Enum
+
+    class MessageChannel(Enum):  # type: ignore[no-redef]
+        Wechat = "微信"
+        Telegram = "Telegram"
+        Slack = "Slack"
+        SynologyChat = "SynologyChat"
+        VoceChat = "VoceChat"
+        Web = "Web"
+        WebPush = "WebPush"
 
 
 # ---------------------------------------------------------------- 常量
@@ -533,6 +597,26 @@ class WxMovieBot(_PluginBase):
 
     # ------------------------------------------------------------------ 模块注入
 
+    @staticmethod
+    def _module_manager() -> Any:
+        """拿到宿主的 ModuleManager 单例；V3 与旧宿主的路径不同，逐个试。"""
+        for path, name in (
+            ("app.core.module", "ModuleManager"),
+            ("app.sdk.module", "ModuleManager"),
+            ("app.modules.manager", "ModuleManager"),
+        ):
+            try:
+                import importlib
+
+                module = importlib.import_module(path)
+                cls = getattr(module, name, None)
+                if cls is not None:
+                    return cls()
+            except Exception:  # noqa: BLE001
+                continue
+        logger.error(f"{WxMovieBot.plugin_name} 找不到宿主的 ModuleManager，渠道模块无法注入")
+        return None
+
     def register_module(self) -> None:
         """
         把 `WxBridgeModule` 塞进 `ModuleManager`。
@@ -543,9 +627,9 @@ class WxMovieBot(_PluginBase):
         if self._module is not None:
             return
         try:
-            from app.core.module import ModuleManager
-
-            manager = ModuleManager()
+            manager = self._module_manager()
+            if manager is None:
+                return
             module = WxBridgeModule(self)
             module_id = module.__class__.__name__
 
@@ -562,9 +646,9 @@ class WxMovieBot(_PluginBase):
         """从 `ModuleManager` 摘除，并 `stop()` 掉实例。"""
         module_id = self._module_id or "WxBridgeModule"
         try:
-            from app.core.module import ModuleManager
-
-            manager = ModuleManager()
+            manager = self._module_manager()
+            if manager is None:
+                return
             running = getattr(manager, "_running_modules", {}) or {}
             instance = running.pop(module_id, None)
             if instance is not None:
