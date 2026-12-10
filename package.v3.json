@@ -1,14 +1,15 @@
 {
   "WxMovieBot": {
     "name": "微信影视助手",
-    "description": "接收微信桥（WxBridge）推送的微信消息，在 MoviePilot 里搜索/订阅影视，并把结果回给微信。",
+    "description": "把微信桥（WxBridge）接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "1.6.2",
+    "version": "2.0.0",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v2.0.0": "**架构重写**：从「自建 HTTP 通道」改成「MoviePilot 内建模块（_ModuleBase）」。新增 wxbridge_module.py，借 VoceChat 渠道位注入 ModuleManager，入站走 MoviePilot 自己的 POST /api/v1/message/?source=wxbridge，出站走 post_message / post_medias_message / post_torrents_message。白拿：原生媒体列表（序号/年份/类型/评分）、原生种子列表（站点/大小/做种/免费）、订阅 N / 洗版 N / 搜索 X / 下载 N / 数字选序号 / 自动下载、全部系统通知、通知类型开关、命令菜单（register_commands）。插件只保留四件事：配置页、模块注入摘除、WxBridge 的 HTTP 契约（config/report/status/send/reload/stream/ai）、AI 优先判定（MoviePilot 的 chat 判定太窄，「记住数字5231」会被它当片名搜）。删掉自建的 /inbox、_dispatch、_search、订阅/翻页/取消、通知推送等约 2300 行重复实现。渠道令牌改成插件独立生成（不再用宿主 API_TOKEN）。测试重写为 33 个覆盖新架构的用例。",
       "v1.6.2": "AI 上下文容量与可观测性。默认 aiHistory 6 -> 12 轮（上限放宽到 50），问答截断放宽到 800/2400 字 —— 原来聊过 6 轮早期内容就掉出窗口，用户看起来就是「每次都是新开对话」。新增 GET /wxbridge/ai?talker=xxx 查看某会话现有几轮上下文，以及每次请求/存盘各打一条「带 N 轮 / 现在共 M 轮」日志。",
       "v1.6.1": "修 AI 失败时的回退策略与超时。问题：MP 的 Agent 层实测 9~20 秒波动，而 aiTimeout 是 20 秒，三四成请求正好踩线超时；超时后 _answer() 无条件回退到关键词搜索，把「记住数字5231」当片名去搜，回「没搜到「记住数字5231」」——用户看起来就是 AI 变傻了只会搜片。改法：aiTimeout 默认 35；AI 没答上来时只有「像片名」或「明确说了搜/找」的输入才回退搜索，其余明说失败；新增 _looks_like_title 判定。WxBridge 读超时随之 40s→60s。",
       "v1.6.0": "新增 SSE 长连接 GET /wxbridge/stream（text/event-stream）：手机侧主动连上来，配置变更和待发消息秒级下推，替代原来 60 秒一次的轮询。推的是全量快照（客户端按 command.id 去重），断线重连后状态自然对齐，不用维护增量游标；25 秒无事件发 keepalive 注释帧判活。轮询通道保留做兜底：SSE 连不上时照旧按 syncInterval 拉。",
