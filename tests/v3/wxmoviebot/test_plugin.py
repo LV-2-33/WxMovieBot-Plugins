@@ -111,7 +111,7 @@ def test_meta_and_lifecycle():
     """元数据完整、init_plugin 可重复执行、停用后 get_state 为 False。"""
     plugin_mod = _load_plugin()
     plugin = plugin_mod.WxMovieBot()
-    assert plugin.plugin_name and plugin.plugin_version == "1.1.1"
+    assert plugin.plugin_name and plugin.plugin_version == "1.2.0"
     assert plugin.get_state() is False
     plugin.init_plugin({"enabled": True, "search_limit": 3})
     plugin.init_plugin({"enabled": True, "search_limit": 99})
@@ -477,3 +477,205 @@ def test_cancel_uses_chain_then_verifies():
                 sys.modules.pop(key, None)
             else:
                 sys.modules[key] = value
+
+
+# ---------------------------------------------------------------- 通知推送
+
+
+def test_push_disabled_says_how_to_enable():
+    """推送没开时，「推送 内容」要告诉用户去配置里开，而不是静默成功。"""
+    plugin = _plugin()
+    reply = plugin._push_command("a", "测试")
+    assert "没开" in reply and "启用通知推送" in reply
+
+
+def test_push_via_host_channel():
+    """开启后走宿主通知渠道，post_message 被调用且带上标题正文。"""
+    plugin = _plugin(notify_enabled=True, notify_host=True)
+    seen = {}
+    plugin.post_message = lambda **kwargs: seen.update(kwargs)
+
+    reply = plugin._push_command("a", "hello")
+    assert "宿主通知渠道 成功" in reply
+    assert seen["title"].endswith("测试推送")
+    assert seen["text"] == "hello"
+
+
+def test_push_falls_back_without_message_type():
+    """宿主 post_message 不认 mtype 时要能退一步再试，不能直接判失败。"""
+    plugin = _plugin(notify_enabled=True, notify_host=True)
+
+    # 装一个宿主 MessageType 桩，让第一次尝试真的带上 mtype
+    sdk_plugin = types.ModuleType("app.sdk.plugin")
+
+    class MessageType:
+        Plugin = "Plugin"
+
+    sdk_plugin.MessageType = MessageType
+    sdk_plugin._PluginBase = sys.modules["app.plugins"]._PluginBase
+    saved = sys.modules.get("app.sdk.plugin")
+    sys.modules["app.sdk.plugin"] = sdk_plugin
+    try:
+        class Poster:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(sorted(kwargs))
+                if "mtype" in kwargs:
+                    raise TypeError("post_message() got an unexpected keyword 'mtype'")
+
+        poster = Poster()
+        plugin.post_message = poster
+        reply = plugin._push_command("a", "x")
+        assert "成功" in reply
+        assert len(poster.calls) == 2  # 先带 mtype 失败，再不带 mtype 成功
+    finally:
+        if saved is None:
+            sys.modules.pop("app.sdk.plugin", None)
+        else:
+            sys.modules["app.sdk.plugin"] = saved
+
+
+def test_push_host_failure_reported():
+    """宿主渠道抛错时把原因带回来。"""
+    plugin = _plugin(notify_enabled=True, notify_host=True)
+
+    def boom(**kwargs):
+        raise ConnectionError("refused")
+
+    plugin.post_message = boom
+    reply = plugin._push_command("a", "x")
+    assert "推送失败" in reply
+    assert "不可达" in reply
+
+
+def test_push_webhook_payload_shape():
+    """Webhook 走 POST JSON，字段固定；成功/失败都要能回报。"""
+    plugin = _plugin(
+        notify_enabled=True,
+        notify_host=False,
+        notify_webhook_url="http://127.0.0.1:1/notify",
+        notify_talker="filehelper",
+    )
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+    fake_requests = types.ModuleType("requests")
+
+    def fake_post(url, json=None, timeout=None):
+        captured.update({"url": url, "json": json, "timeout": timeout})
+        return FakeResp()
+
+    fake_requests.post = fake_post
+    saved = sys.modules.get("requests")
+    sys.modules["requests"] = fake_requests
+    try:
+        results = plugin._notify("标题", "正文", talker="")
+        assert results["Webhook"] == (True, "")
+        assert captured["url"] == "http://127.0.0.1:1/notify"
+        assert captured["json"]["title"] == "标题"
+        assert captured["json"]["text"] == "正文"
+        assert captured["json"]["talker"] == "filehelper"  # 未指定时用默认会话
+        assert isinstance(captured["json"]["ts"], int)
+
+        # HTTP 4xx/5xx 算失败
+        class Bad:
+            status_code = 502
+
+        fake_requests.post = lambda url, json=None, timeout=None: Bad()
+        results = plugin._notify("标题", "正文")
+        assert results["Webhook"][0] is False
+        assert "502" in results["Webhook"][1]
+    finally:
+        if saved is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = saved
+
+
+def test_notify_with_no_channel_is_explicit():
+    """开了推送但一个渠道都没配，要明确说没渠道，不能假装成功。"""
+    plugin = _plugin(notify_enabled=True, notify_host=False)
+    results = plugin._notify("t", "x")
+    assert results["未配置"][0] is False
+
+
+def test_api_notify_endpoint(monkeypatch=None):
+    """/notify 端点：text 必填，返回 sent/errors 结构，force 绕过总开关。"""
+    plugin = _plugin(notify_enabled=False, notify_host=True)
+    seen = {}
+    plugin.post_message = lambda **kwargs: seen.update(kwargs)
+
+    # 总开关关着，但外部明确要求推送 → 仍然发
+    result = plugin.api_notify({"title": "外部", "text": "内容"})
+    assert result["success"] is True
+    assert result["sent"] == ["宿主通知渠道"]
+    assert seen["text"] == "内容"
+
+    # 空正文拒绝
+    bad = plugin.api_notify({"title": "外部"})
+    assert bad["success"] is False
+    assert "text" in bad["errors"]["input"]
+
+
+def test_event_push_respects_switches():
+    """事件推送按开关走：默认不推，开了才推，且不影响主流程。"""
+    plugin = _plugin(notify_enabled=True, notify_on_subscribe=False)
+    calls = []
+    plugin._notify = lambda title, text, talker="": calls.append(title) or {}
+    plugin._notify_event("subscribe", "t", "x")
+    assert calls == []
+
+    plugin._notify_on_subscribe = True
+    plugin._notify_event("subscribe", "t", "x")
+    assert calls == ["t"]
+
+    # 推送内部炸了也不能把订阅流程带崩
+    def boom(*args, **kwargs):
+        raise RuntimeError("notify down")
+
+    plugin._notify = boom
+    plugin._notify_event("subscribe", "t", "x")  # 不抛
+
+
+def test_get_service_gating():
+    """定时摘要只在「启用+推送开+间隔>0」时注册，且用宿主调度器。"""
+    plugin = _plugin(notify_enabled=False, notify_interval=6)
+    assert plugin.get_service() == []
+
+    plugin = _plugin(notify_enabled=True, notify_interval=0)
+    assert plugin.get_service() == []
+
+    plugin = _plugin(notify_enabled=True, notify_interval=6)
+    services = plugin.get_service()
+    assert len(services) == 1
+    service = services[0]
+    assert service["trigger"] == "interval"
+    assert service["kwargs"] == {"hours": 6}
+    assert callable(service["func"])
+
+
+def test_notify_summary_and_status_line():
+    """状态页的推送摘要能反映渠道与间隔。"""
+    plugin = _plugin()
+    assert "关闭" in plugin._notify_summary()
+
+    plugin = _plugin(notify_enabled=True, notify_host=True, notify_interval=12)
+    plugin._notify_webhook_url = "http://x"
+    summary = plugin._notify_summary()
+    assert "宿主渠道" in summary and "Webhook" in summary and "12 小时" in summary
+
+    plugin._subscribe_count = lambda: (3, "SubscribeOper")
+    assert "通知推送：" in plugin._status()
+
+
+def test_summary_text_degrades_without_host_api():
+    """定时摘要正文在拿不到订阅总数时也要能拼出来。"""
+    plugin = _plugin()
+    plugin._subscribe_count = lambda: (None, "")
+    text = plugin._summary_text()
+    assert "订阅总数：宿主接口不可用" in text
+    assert "时间：" in text
