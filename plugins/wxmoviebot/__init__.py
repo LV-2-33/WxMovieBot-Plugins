@@ -234,9 +234,14 @@ class WxBridgeModule(_ModuleBase):
         """
         plugin = self._plugin
         if plugin is None:
+            logger.warning("WxBridge message_parser 被调用但插件未注入，丢弃")
             return None
 
         query = args or {}
+        logger.info(
+            f"WxBridge message_parser 收到请求：source={query.get('source')!r} "
+            f"has_token={bool(query.get('channel_token'))} keys={list(query)[:6]}"
+        )
         if str(query.get("source") or "") != SOURCE_TAG:
             # 不是发给我们的请求，交给别的模块
             return None
@@ -544,6 +549,7 @@ class WxMovieBot(_PluginBase):
     # 模块实例
     _module: Optional[WxBridgeModule] = None
     _module_id: str = ""
+    _manager: Any = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -641,7 +647,12 @@ class WxMovieBot(_PluginBase):
 
             manager._modules[module_id] = module.__class__   # noqa: SLF001 - 无公开 API
             manager._running_modules[module_id] = module     # noqa: SLF001
+            self._manager = manager
             self._module = module
+            logger.info(
+                f"{self.plugin_name} 注入目标 manager={type(manager).__name__}@"
+                f"{id(manager)} running={list(getattr(manager, '_running_modules', {}))[:8]}"
+            )
             self._module_id = module_id
             logger.info(f"{self.plugin_name} 渠道模块已注入：{module_id}（渠道位 {module.get_name()}）")
         except Exception as error:  # noqa: BLE001 - 注入失败不能影响插件加载
@@ -1133,6 +1144,9 @@ class WxMovieBot(_PluginBase):
             "notifyToWechat": self._notify_enabled,
             "stats": state.get("stats") or {},
             "lastIncoming": self.get_data("last_incoming") or {},
+            "managerId": id(self._manager) if self._manager is not None else 0,
+            "runningKeys": list(getattr(self._manager, "_running_modules", {}) or {})[:12]
+            if self._manager is not None else [],
         }
 
     # ------------------------------------------------------------------ SSE
