@@ -108,6 +108,11 @@ except ImportError:  # pragma: no cover
             self.date, self.action = date, action
 
 try:  # pragma: no cover
+    from app.schemas.types import MessageChannel, ModuleType
+except ImportError:  # pragma: no cover
+    ModuleType = None  # type: ignore[assignment]
+
+try:  # pragma: no cover
     from app.schemas.types import MessageChannel
 except ImportError:  # pragma: no cover
     from enum import Enum
@@ -196,6 +201,27 @@ class WxBridgeModule(_ModuleBase):
         """无参初始化（不破基类契约；参数一律从插件配置读）。"""
         logger.info("WxBridge 渠道模块已初始化")
 
+    @staticmethod
+    def get_type():
+        """
+        模块类型。V3 的 `_specs` 会按 (type, subtype) 给模块分类 ——
+        漏了这个方法，模块就不算「消息通知类」，宿主不会把它算进运行集合。
+        """
+        try:
+            return ModuleType.Notification
+        except Exception:  # noqa: BLE001
+            return "Notification"
+
+    @staticmethod
+    def get_subtype():
+        """模块子类型（渠道位），和 CHANNEL 保持一致。"""
+        return WxBridgeModule.CHANNEL
+
+    @staticmethod
+    def get_priority() -> int:
+        """同一接口下的优先级，数字越小越靠前。"""
+        return 0
+
     def init_setting(self):
         """
         声明启用条件：``("MESSAGER", True)`` = 只要宿主配了消息渠道（MESSAGER 有值）
@@ -225,7 +251,14 @@ class WxBridgeModule(_ModuleBase):
 
     # ------------------------------------------------------------------ 入站
 
-    def message_parser(self, body: Any, form: Any, args: Any) -> Optional[CommingMessage]:
+    def message_parser(self, source: Any = None, body: Any = None,
+                       form: Any = None, args: Any = None) -> Optional[CommingMessage]:
+        """
+        签名与 ``QQModule`` 对齐：第一个关键字参数是 ``source``。
+
+        宿主调用是 ``run_module("message_parser", body=..., form=..., args=...)``，
+        所以 ``source`` 用默认值即可；旧宿主按位置传也兼容。
+        """
         """
         MoviePilot 消息入口（``POST /api/v1/message/?source=wxbridge``）会把请求体丢给所有模块，
         谁的 ``message_parser`` 先返回非 None 就用谁的。
@@ -529,7 +562,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.5"
+    plugin_version = "2.0.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

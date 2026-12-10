@@ -224,7 +224,9 @@ def _parse(module, payload, source="wxbridge", token=None):
     if token is None:
         token = plugin.channel_secret()
     query["channel_token"] = token
-    return module.message_parser(json.dumps(payload).encode("utf-8"), {}, query)
+    # 和宿主真实调用一致：run_module("message_parser", body=, form=, args=)
+    return module.message_parser(
+        body=json.dumps(payload).encode("utf-8"), form={}, args=query)
 
 
 # ---------------------------------------------------------------- 元信息

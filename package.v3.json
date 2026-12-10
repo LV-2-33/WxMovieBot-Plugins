@@ -3,12 +3,13 @@
     "name": "微信影视助手",
     "description": "把微信桥（WxBridge）接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "2.0.5",
+    "version": "2.0.6",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v2.0.6": "按 AnjoyLi/qqmsg 的 QQModule 补两处关键差异：① 缺 get_type()/get_subtype()/get_priority() —— V3 的 _specs 是按 (type, subtype) 给模块分类的，漏了就不算「消息通知类」，宿主不会把它算进运行集合；② message_parser 签名应是 (source, body, form, args)，我们是三参数。两处都补齐后重新验证。",
       "v2.0.5": "修配置页空白：MoviePilot 的表单字段键是 label 不是 title（对照官方插件 Commands 的 get_form），我全部写成了 title，所以开关和输入框全都没有标签文字。11 处已改。",
       "v2.0.4": "修状态页把 MoviePilot 前端搞崩的问题：get_page 用了 VTable + 原生 tr/td，宿主组件不认，Vue 渲染抛异常导致整页文字消失。改成 VRow + VCol + VAlert 一行一条。"
     }
