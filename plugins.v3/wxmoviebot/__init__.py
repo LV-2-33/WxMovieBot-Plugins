@@ -598,7 +598,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.9"
+    plugin_version = "2.1.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -610,7 +610,7 @@ class WxMovieBot(_PluginBase):
     _mp_commands: List[str] = []
     # AI
     _ai_first: bool = True
-    _ai_timeout: int = 35
+    _ai_timeout: int = 45
     _ai_history: int = 12
     _ai_model: str = _AI_MODEL_DEFAULT
     _ai_base_url: str = ""
@@ -632,6 +632,7 @@ class WxMovieBot(_PluginBase):
     _parser_hits: int = 0
     _self_test: str = ""
     _ai_error: str = ""
+    _hooks_ok: bool = False
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -643,9 +644,9 @@ class WxMovieBot(_PluginBase):
         # AI
         self._ai_first = self._as_bool(cfg.get("ai_first"), True)
         try:
-            self._ai_timeout = max(5, min(120, int(cfg.get("ai_timeout") or 35)))
+            self._ai_timeout = max(5, min(180, int(cfg.get("ai_timeout") or 45)))
         except (TypeError, ValueError):
-            self._ai_timeout = 35
+            self._ai_timeout = 45
         try:
             self._ai_history = max(0, min(50, int(cfg.get("ai_history") or 12)))
         except (TypeError, ValueError):
@@ -1045,11 +1046,11 @@ class WxMovieBot(_PluginBase):
             "Content-Type": "application/json; charset=utf-8",
             "Accept": "text/event-stream",
         }
-        deadline = time.monotonic() + max(1.0, float(timeout or 35))
+        deadline = time.monotonic() + max(1.0, float(timeout or 45))
 
         import requests
 
-        pair = (min(5.0, max(1.0, float(timeout or 35))), max(1.0, float(timeout or 35)))
+        pair = (min(5.0, max(1.0, float(timeout or 45))), max(1.0, float(timeout or 45)))
         response = requests.post(url, data=body, headers=headers, timeout=pair, stream=True)
         status = int(getattr(response, "status_code", 0) or 0)
         if status >= 400:
@@ -1266,7 +1267,7 @@ class WxMovieBot(_PluginBase):
             "stats": state.get("stats") or {},
             "lastIncoming": self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
-            "hooksInstalled": bool(getattr(type(self), "_hooks_ok", False)),
+            "hooksInstalled": bool(getattr(self, "_hooks_ok", False)),
             "lastAiError": self._ai_error,
             "selfTest": self._self_test,
             "parserHits": int(getattr(self, "_parser_hits", 0)),
@@ -1364,10 +1365,9 @@ class WxMovieBot(_PluginBase):
         try:
             from app.chain import ChainBase
 
-            if getattr(ChainBase, "_wxbridge_hooked", False):
-                logger.info(f"{self.plugin_name} 宿主 hook 已存在，跳过")
-                return
-
+            # **不要**因为标记存在就跳过：ChainBase 是宿主类，标记会在插件 reload 后存活，
+            # 而旧 hook 里捕获的是上一个插件实例（_module 已置 None）——
+            # 结果就是「标记在、hook 是死的」，媒体/种子列表一条都出不来。
             plugin = self
 
             for name, method in (
@@ -1396,7 +1396,7 @@ class WxMovieBot(_PluginBase):
                 hooks[name] = True
 
             ChainBase._wxbridge_hooked = True
-            type(self)._hooks_ok = True
+            self._hooks_ok = True
             logger.info(f"{self.plugin_name} 宿主 hook 已安装：{list(hooks)}")
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 安装宿主 hook 失败：{error!r}")
@@ -1792,7 +1792,7 @@ class WxMovieBot(_PluginBase):
         ], {
             "enabled": False,
             "ai_first": True,
-            "ai_timeout": 35,
+            "ai_timeout": 45,
             "ai_history": 12,
             "ai_model": _AI_MODEL_DEFAULT,
             "ai_base_url": "",
