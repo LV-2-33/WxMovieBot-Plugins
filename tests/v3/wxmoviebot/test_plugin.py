@@ -1457,3 +1457,112 @@ def test_wxbridge_config_omits_empty_at_names_and_defaults_group_at_only():
     # 3) 显式关掉群过滤也要能生效
     plugin3 = _plugin(bridge_group_at_only=False)
     assert plugin3.api_wxbridge_config_get()["data"]["groupAtOnly"] is False
+
+
+# ---------------------------------------------------------------- MP 命令通道
+
+def test_mp_command_channel_recognises_host_commands():
+    """宿主命令表命中的 /xxx 才接管；自家 /wx 和普通文本都不接管。"""
+    plugin = _plugin()
+    # 打桩命令表，避免测试联网
+    plugin._mp_cmd_cache = {"/sh": {"command": "/sh", "description": "搜索指定资源"},
+                            "/redo": {"command": "/redo", "description": "手动整理"}}
+    plugin._mp_cmd_at = 9e18  # 永不过期
+
+    assert plugin._mp_command_of("/sh 星际穿越") == "/sh"
+    assert plugin._mp_command_of("  /redo  ") == "/redo"
+    assert plugin._mp_command_of("/unknown") is None      # 不在表里
+    assert plugin._mp_command_of("搜索 星际穿越") is None   # 不是斜杠命令
+    assert plugin._mp_command_of("") is None
+
+
+def test_mp_command_channel_wechat_talker_detection():
+    """只有像微信会话的 userid 才把通知转给微信。"""
+    cls = WxMovieBotRef
+    assert cls._looks_like_wechat("wxid_8m8uymiefzxe21")
+    assert cls._looks_like_wechat("48354422284@chatroom")
+    assert cls._looks_like_wechat("filehelper")
+    assert cls._looks_like_wechat("gh_abcd1234")
+    assert not cls._looks_like_wechat("")
+    assert not cls._looks_like_wechat(None)
+    assert not cls._looks_like_wechat("anjoy")          # 通知渠道的人名
+    assert not cls._looks_like_wechat("1234567890")     # 纯数字（QQ/员工号）
+
+
+def test_mp_command_channel_inbox_routes_host_command():
+    """命中宿主命令时走 _run_mp_command，而不是我们自己的搜索。"""
+    plugin = _plugin()
+    plugin._mp_cmd_cache = {"/sh": {"command": "/sh", "description": "搜索指定资源"}}
+    plugin._mp_cmd_at = 9e18
+
+    called = {}
+    plugin._run_mp_command = lambda talker, nick, text: (
+        called.update({"talker": talker, "nick": nick, "text": text}) or "已交给 MoviePilot 执行：/sh"
+    )
+    plugin._answer = lambda talker, content: "不该走到这里"
+
+    out = plugin.api_inbox({"talker": "filehelper", "content": "/sh 星际", "sender": "阿三"})
+    assert out["reply"].startswith("已交给 MoviePilot")
+    assert called == {"talker": "filehelper", "nick": "阿三", "text": "/sh 星际"}
+
+
+def test_mp_command_channel_falls_back_when_host_declines():
+    """宿主不接管（返回 None）时回退到自己的 AI/关键词逻辑。"""
+    plugin = _plugin()
+    plugin._mp_cmd_cache = {"/sh": {"command": "/sh"}}
+    plugin._mp_cmd_at = 9e18
+    plugin._run_mp_command = lambda *a, **k: None
+    plugin._answer = lambda talker, content: "回退结果"
+    out = plugin.api_inbox({"talker": "filehelper", "content": "/sh 星际"})
+    assert out["reply"] == "回退结果"
+
+
+def test_mp_command_channel_notice_becomes_bridge_command():
+    """NoticeMessage -> 微信待发队列；userid 为微信会话才转。"""
+    plugin = _plugin()
+    plugin._enabled = True
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc123", "title": "整理完成", "text": "共 3 个文件"}
+
+    plugin.on_notice(_Ev())
+    pending = plugin._bridge_state()["cmds"]
+    assert len(pending) == 1
+    assert pending[0]["talker"] == "wxid_abc123"
+    assert "整理完成" in pending[0]["content"]
+
+    # 非微信 userid 的通知不转
+    class _Ev2:
+        event_data = {"userid": "anjoy", "title": "无关通知"}
+
+    plugin.on_notice(_Ev2())
+    assert len(plugin._bridge_state()["cmds"]) == 1
+
+    # userid 为空：兜底开关没开就不转；开了就发到 bridge_notify_talker
+    class _Ev3:
+        event_data = {"userid": None, "title": "系统通知", "text": "磁盘满"}
+
+    plugin.on_notice(_Ev3())
+    assert len(plugin._bridge_state()["cmds"]) == 1
+
+    plugin._bridge_notify_enabled = True
+    plugin.on_notice(_Ev3())
+    pending = plugin._bridge_state()["cmds"]
+    assert len(pending) == 2
+    assert pending[1]["talker"] == "filehelper"
+    assert "磁盘满" in pending[1]["content"]
+
+
+def test_mp_command_menu_renders_by_category():
+    """命令菜单按类目分组渲染，微信里能直接看。"""
+    plugin = _plugin()
+    plugin._mp_cmd_cache = {
+        "/sh": {"command": "/sh", "description": "搜索指定资源", "category": "其他"},
+        "/redo": {"command": "/redo", "description": "手动整理", "category": "其他"},
+        "/restart": {"command": "/restart", "description": "重启系统", "category": "管理"},
+    }
+    plugin._mp_cmd_at = 9e18
+    menu = plugin.mp_command_menu()
+    assert "共 3 条" in menu
+    assert "【其他】" in menu and "【管理】" in menu
+    assert "/restart 重启系统" in menu

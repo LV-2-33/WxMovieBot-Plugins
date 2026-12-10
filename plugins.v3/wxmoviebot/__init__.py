@@ -166,6 +166,12 @@ _BRIDGE_DEFAULTS: Dict[str, Any] = {
     "aiFirst": True,
 }
 
+# MoviePilot 命令通道：微信里发 /xxx 直接交给宿主的命令链执行
+_MP_CMD_TTL_SECONDS = 300          # 命令表缓存
+_RE_WECHAT_TALKER = re.compile(
+    r"^(?:wxid_[0-9a-zA-Z_-]+|gh_[0-9a-zA-Z_-]+|\d+@chatroom|filehelper|weixin)$"
+)
+
 # 名片消息（WxBridge type=42）：判据是 type，正文 XML 只用来兜底取字段
 _MAX_CARD_HISTORY = 20
 
@@ -191,7 +197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.4.1"
+    plugin_version = "1.5.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -221,6 +227,11 @@ class WxMovieBot(_PluginBase):
     _ai_base_url: str = ""
     _ai_token: str = ""
     _bridge_bot_url: str = ""
+    # 宿主命令通道：/xxx 交给 MessageChain 执行
+    _mp_commands_enabled: bool = True
+    # 宿主通知 → 微信（userid 为空时发到这个兜底会话）
+    _bridge_notify_enabled: bool = False
+    _bridge_notify_talker: str = "filehelper"
     # 名片识别：哪些 wxid / 昵称算「媒体相关账号」
     _media_accounts: Tuple[str, ...] = ()
     # 微信桥（WxBridge）配置快照 + 下发版本
@@ -276,6 +287,13 @@ class WxMovieBot(_PluginBase):
         # 默认空 = 用宿主自己的 API_TOKEN 打 127.0.0.1（插件就跑在 MP 进程里）
         self._ai_token = str(config.get("ai_token") or "").strip()
         self._bridge_bot_url = str(config.get("bridge_bot_url") or "").strip()
+        self._mp_commands_enabled = self._as_bool(config.get("mp_commands"), True)
+        self._bridge_notify_enabled = self._as_bool(
+            config.get("bridge_notify_enabled"), False
+        )
+        self._bridge_notify_talker = (
+            str(config.get("bridge_notify_talker") or "filehelper").strip() or "filehelper"
+        )
         self._media_accounts = self._split_accounts(
             config.get("media_accounts") or config.get("bridge_media_accounts") or ""
         )
@@ -907,6 +925,8 @@ class WxMovieBot(_PluginBase):
         data = payload or {}
         talker = str(data.get("talker") or "").strip()
         content = str(data.get("content") or "").strip()
+        # 群里发消息的人（WxBridge 会带 sender）；私聊没有就退回 talker
+        nickname = str(data.get("sender") or data.get("cardNick") or "").strip() or talker
 
         if not self._enabled:
             # 插件停用时静默，避免 WxBridge 每次都要等超时
@@ -935,7 +955,12 @@ class WxMovieBot(_PluginBase):
                 # 链接/文件/小程序这类 XML 正文也当不了片名，别丢进搜索
                 reply = "这条消息是图片/链接/卡片，我看不出具体内容。\n发文字给我就行（比如「搜索 片名」）。"
             else:
-                reply = self._answer(talker, content)
+                # 宿主（MoviePilot）自己的斜杠命令优先：/sh /redo /p115_checkin …
+                # 命中就交给 MessageChain，执行结果会通过 NoticeMessage 回流微信。
+                handled = None
+                if self._mp_commands_enabled and self._mp_command_of(content):
+                    handled = self._run_mp_command(talker, nickname, content)
+                reply = handled if handled else self._answer(talker, content)
         except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读回复，不能让微信端空等
             logger.error(f"{self.plugin_name} 处理消息失败：content={content!r} error={error!r}")
             reply = f"处理失败：{self._friendly_error(error)}"
@@ -1499,6 +1524,9 @@ class WxMovieBot(_PluginBase):
         slash = raw.startswith("/")
         command = raw[1:].strip() if slash else raw
         lowered = command.lower()
+
+        if lowered in ("/cmds", "mp命令", "宿主命令"):
+            return self.mp_command_menu()
 
         if lowered in ("帮助", "help", "?", "？", "菜单"):
             return HELP_TEXT
@@ -2417,6 +2445,165 @@ class WxMovieBot(_PluginBase):
             payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
         payload["commands"] = [dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
         return payload
+
+    # ------------------------------------------------------------------ MP 命令通道
+    #
+    # WxBridge 不是 MoviePilot 的「通知渠道」（MessageChannel 是固定枚举，插件注册不了新的），
+    # 但它可以**借用 MessageChain**：把微信消息喂给宿主自己的消息链，命令、序号选择、
+    # 自然语言搜索全都不用我们重写。命令执行是「触发式」的（EventType.CommandExcute 广播），
+    # 结果通过 NoticeMessage 回来 —— 那个我们监听，塞进待发队列，WxBridge 轮询拉走发出去。
+    #
+    # 于是形成闭环：
+    #   微信 /p115_checkin
+    #     -> /inbox -> MessageChain.handle_message(MessageChannel.Wechat, ...)
+    #     -> EventType.CommandExcute -> 命令插件执行
+    #     -> post_message -> EventType.NoticeMessage -> _bridge_enqueue
+    #     -> WxBridge 60 秒内拉到 -> 发回微信
+
+    @staticmethod
+    def _looks_like_wechat(talker: Any) -> bool:
+        """这个 userid 像不像一个微信会话（用来判断通知该不该转给微信）。"""
+        text = str(talker or "").strip()
+        return bool(text) and bool(_RE_WECHAT_TALKER.match(text))
+
+    def _mp_api_url(self, path: str) -> str:
+        """宿主 API 地址：插件就跑在 MP 进程里，走 127.0.0.1。"""
+        _, port = self._host_credential()
+        return f"http://127.0.0.1:{port}/api/v1{path}"
+
+    def _mp_commands(self) -> Dict[str, Dict[str, Any]]:
+        """宿主的命令表 ``{"/sh": {...}}``，缓存 5 分钟；拿不到就空表（退化成普通文本）。"""
+        now = time.time()
+        cache = getattr(self, "_mp_cmd_cache", None)
+        stamp = getattr(self, "_mp_cmd_at", 0.0)
+        if isinstance(cache, dict) and now - stamp < _MP_CMD_TTL_SECONDS:
+            return cache
+
+        cmds: Dict[str, Dict[str, Any]] = {}
+        try:
+            token, _ = self._host_credential()
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            resp = RequestUtils(headers=headers).get_res(
+                self._mp_api_url("/message/agent/commands")
+            )
+            payload = resp.json() if resp is not None else {}
+            for item in (payload or {}).get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                key = str(item.get("command") or "").strip()
+                if key.startswith("/"):
+                    cmds[key] = item
+        except Exception as error:  # noqa: BLE001 - 拿不到命令表不能影响正常收发
+            logger.debug(f"{self.plugin_name} 拉宿主命令表失败：{error!r}")
+
+        self._mp_cmd_cache = cmds
+        self._mp_cmd_at = now
+        return cmds
+
+    def _mp_command_of(self, text: str) -> Optional[str]:
+        """这条消息是不是宿主的斜杠命令；是就返回命中的 ``/xxx``，否则 None。"""
+        raw = (text or "").strip()
+        if not raw.startswith("/"):
+            return None
+        head = raw.split()[0]
+        if head in self._mp_commands():
+            return head
+        return None
+
+    def _run_mp_command(self, talker: str, nickname: str, text: str) -> Optional[str]:
+        """
+        把一条命令交给宿主的执行链（``MessageChain`` → ``EventType.CommandExcute``）。
+
+        注意：命令是**触发式**的，这里只能确认"已提交"；真正的执行结果会以
+        ``NoticeMessage`` 的形式回来，由 ``on_notice`` 转进微信待发队列。
+        """
+        try:
+            from app.chain.message import MessageChain
+            from app.schemas.types import MessageChannel
+        except Exception as error:  # noqa: BLE001 - 宿主版本差异，退化成不接管
+            logger.warning(f"{self.plugin_name} 宿主没有 MessageChain，命令不走宿主：{error!r}")
+            return None
+
+        try:
+            MessageChain().handle_message(
+                channel=MessageChannel.Wechat,
+                userid=talker,
+                username=nickname or talker,
+                text=text,
+            )
+        except Exception as error:  # noqa: BLE001 - 命令链异常不能让微信端空等
+            logger.error(f"{self.plugin_name} 宿主命令执行失败：text={text!r} error={error!r}")
+            return None
+
+        desc = (self._mp_commands().get(text.split()[0]) or {}).get("description") or ""
+        logger.info(f"{self.plugin_name} [{talker}] 已提交宿主命令 {text!r}（{desc}）")
+        return f"已交给 MoviePilot 执行：{text}" + (f"（{desc}）" if desc else "")
+
+    def mp_command_menu(self) -> str:
+        """把宿主命令按类目渲染成微信能看的文本（微信没有菜单 UI）。"""
+        cmds = self._mp_commands()
+        if not cmds:
+            return "MoviePilot 命令表拿不到（宿主 API 未就绪）。"
+        grouped: Dict[str, List[str]] = {}
+        for key, item in cmds.items():
+            category = str(item.get("category") or "其他").strip() or "其他"
+            desc = str(item.get("description") or "").strip()
+            grouped.setdefault(category, []).append(f"{key} {desc}".strip())
+        lines = [f"MoviePilot 命令（共 {len(cmds)} 条）"]
+        for category in sorted(grouped):
+            lines.append("")
+            lines.append(f"【{category}】")
+            lines.extend(f"  {row}" for row in sorted(grouped[category]))
+        lines.append("")
+        lines.append("直接发命令即可，执行结果会回到这里。")
+        return "\n".join(lines)
+
+    @_register_trigger("NoticeMessage")
+    def on_notice(self, event: Any = None) -> None:
+        """
+        宿主通知 → 微信待发队列。
+
+        这是「命令结果回流」的唯一通道：``MessageChain`` 内部所有 ``post_message``
+        都会发 ``EventType.NoticeMessage``，我们在这里接住。
+
+        只转两类：
+          * ``userid`` 本身就是微信会话（命令回复天然带 talker）
+          * ``userid`` 为空时，发到配置的兜底会话（``bridge_notify_talker``，默认 filehelper）
+        """
+        try:
+            if not self._enabled:
+                return
+            data = getattr(event, "event_data", None)
+            if not isinstance(data, dict):
+                return
+
+            userid = data.get("userid")
+            title = str(data.get("title") or "").strip()
+            text = str(data.get("text") or "").strip()
+            image = str(data.get("image") or "").strip()
+            if not title and not text:
+                return
+
+            if self._looks_like_wechat(userid):
+                talker = str(userid).strip()
+            elif not userid and self._bridge_notify_enabled and self._bridge_notify_talker:
+                talker = self._bridge_notify_talker
+            else:
+                return
+
+            content = "\n".join(part for part in (title, text) if part)
+            if image:
+                content = f"{content}\n{image}" if content else image
+            if not content:
+                return
+
+            result = self._bridge_enqueue(talker, content)
+            logger.info(
+                f"{self.plugin_name} 通知转微信：{talker} <- {content[:50]!r} "
+                f"(id={result.get('id')}, pending={result.get('pending')})"
+            )
+        except Exception as error:  # noqa: BLE001 - 事件回调绝不能把宿主带崩
+            logger.warning(f"{self.plugin_name} 通知转微信失败：{error!r}")
 
     def _bridge_enqueue(self, talker: str, content: str) -> Dict[str, Any]:
         """塞一条待发消息进队列（超过 50 条丢最老的），并让版本号 +1。"""
