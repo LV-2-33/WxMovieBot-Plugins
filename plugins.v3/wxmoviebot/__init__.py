@@ -14,6 +14,14 @@
                               ▼
                         {"reply": "…"} ──WxBridge──▶ 微信会话
 
+    通知推送（主动、单向，不经 WxBridge）：
+
+        订阅成功 / 取消订阅 / 定时摘要 / 外部 POST /notify
+                              │
+                              ▼
+                    _notify() ──▶ 宿主通知渠道 post_message()   （微信/Telegram/Bark…）
+                              └──▶ 自建 Webhook POST JSON      （可对接任意推送服务）
+
 设计取向：
 
 - 只用 V3 稳定入口（``app.sdk`` / ``app.chain.media.search`` / ``app.chain.subscribe``），
@@ -30,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Body
@@ -68,6 +77,9 @@ _RE_GOTO_PAGE = re.compile(r"^(?:第\s*)?(\d{1,2})\s*页$", re.IGNORECASE)
 # 取消订阅：「取消订阅 1」按最近订阅序号，「取消订阅 #78」按宿主订阅 ID
 _RE_CANCEL = re.compile(r"^(?:取消订阅|退订|unsub|unsubscribe)\s*(.+)$", re.IGNORECASE)
 
+# 通知推送：「推送 内容」发一条测试通知，「推送」空参发默认测试文本
+_RE_PUSH = re.compile(r"^(?:推送|通知|push|notify)\s*(.*)$", re.IGNORECASE)
+
 # 「订阅 N」/「取消订阅 N」里 N 的最大值，防手抖打一串数字
 _MAX_INDEX = 50
 # 搜索缓存里最多留多少条（宿主的搜索本身有上限，这里只是兜底裁剪）
@@ -82,6 +94,7 @@ HELP_TEXT = (
     "· 订阅 1 —— 订阅第 1 条（序号跨页连续）\n"
     "· 订阅 片名 2014 —— 直接按片名+年份订阅\n"
     "· 取消订阅 1 —— 取消刚订阅的那条\n"
+    "· 推送 内容 —— 试一下通知推送通不通\n"
     "· 状态 —— 看插件状态\n"
     "· 帮助 —— 看这份说明"
 )
@@ -94,7 +107,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -107,6 +120,14 @@ class WxMovieBot(_PluginBase):
     _fetch_limit: int = 20
     _allow_subscribe: bool = True
     _message_count: int = 0
+    # 通知推送
+    _notify_enabled: bool = False
+    _notify_host: bool = True
+    _notify_webhook_url: str = ""
+    _notify_talker: str = ""
+    _notify_on_subscribe: bool = False
+    _notify_on_cancel: bool = False
+    _notify_interval: int = 0
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -125,6 +146,17 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             self._fetch_limit = 20
         self._allow_subscribe = bool(config.get("allow_subscribe", True))
+        # 通知推送：全部字段都给默认值，老配置升级上来不会因为缺键报错
+        self._notify_enabled = bool(config.get("notify_enabled", False))
+        self._notify_host = bool(config.get("notify_host", True))
+        self._notify_webhook_url = str(config.get("notify_webhook_url") or "").strip()
+        self._notify_talker = str(config.get("notify_talker") or "").strip()
+        self._notify_on_subscribe = bool(config.get("notify_on_subscribe", False))
+        self._notify_on_cancel = bool(config.get("notify_on_cancel", False))
+        try:
+            self._notify_interval = max(0, min(168, int(config.get("notify_interval") or 0)))
+        except (TypeError, ValueError):
+            self._notify_interval = 0
         # 消息计数放插件数据里，重启后仍然可读
         try:
             self._message_count = int(self.get_data("message_count") or 0)
@@ -133,7 +165,9 @@ class WxMovieBot(_PluginBase):
         logger.info(
             f"{self.plugin_name} 初始化：enabled={self._enabled} "
             f"limit={self._search_limit} fetch={self._fetch_limit} "
-            f"allow_subscribe={self._allow_subscribe}"
+            f"allow_subscribe={self._allow_subscribe} "
+            f"notify={self._notify_enabled}(host={self._notify_host},"
+            f"webhook={'有' if self._notify_webhook_url else '无'})"
         )
 
     def get_state(self) -> bool:
@@ -227,6 +261,122 @@ class WxMovieBot(_PluginBase):
                         ],
                     },
                     {
+                        "component": "VDivider",
+                        "props": {"text": "通知推送（主动发，不需要微信先说话）"},
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "notify_enabled",
+                                            "label": "启用通知推送",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "notify_host",
+                                            "label": "走 MoviePilot 通知渠道",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "notify_on_subscribe",
+                                            "label": "订阅成功也推一条",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "notify_webhook_url",
+                                            "label": "Webhook 地址（可选，POST JSON）",
+                                            "placeholder": "http://192.168.1.10:8000/notify",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "notify_talker",
+                                            "label": "Webhook 默认会话（可选）",
+                                            "placeholder": "filehelper",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "notify_on_cancel",
+                                            "label": "取消订阅也推一条",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 8},
+                                "content": [
+                                    {
+                                        "component": "VSlider",
+                                        "props": {
+                                            "model": "notify_interval",
+                                            "label": "定时摘要间隔（小时，0 = 关闭）",
+                                            "min": 0,
+                                            "max": 168,
+                                            "step": 1,
+                                            "thumb-label": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
                         "component": "VAlert",
                         "props": {
                             "type": "info",
@@ -245,6 +395,13 @@ class WxMovieBot(_PluginBase):
             "allow_subscribe": True,
             "search_limit": 6,
             "fetch_limit": 20,
+            "notify_enabled": False,
+            "notify_host": True,
+            "notify_webhook_url": "",
+            "notify_talker": "",
+            "notify_on_subscribe": False,
+            "notify_on_cancel": False,
+            "notify_interval": 0,
         }
 
     def get_page(self) -> List[dict]:
@@ -283,6 +440,13 @@ class WxMovieBot(_PluginBase):
                 "summary": "接收微信桥推送的消息并返回回复文本",
             },
             {
+                "path": "/notify",
+                "endpoint": self.api_notify,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "外部主动推送：把 title/text 发到已配置的通知渠道",
+            },
+            {
                 "path": "/ping",
                 "endpoint": self.api_ping,
                 "methods": ["GET"],
@@ -300,6 +464,12 @@ class WxMovieBot(_PluginBase):
                 "version": self.plugin_version,
                 "enabled": self._enabled,
                 "handled": self._message_count,
+                "notify": {
+                    "enabled": self._notify_enabled,
+                    "host": self._notify_host,
+                    "webhook": bool(self._notify_webhook_url),
+                    "interval": self._notify_interval,
+                },
             },
         )
 
@@ -346,6 +516,32 @@ class WxMovieBot(_PluginBase):
         logger.info(f"{self.plugin_name} [{talker}] {content!r} -> {reply[:60]!r}")
         return {"reply": reply or ""}
 
+    def api_notify(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """
+        外部主动推送入口（WxBridge 之外的服务、脚本、定时任务都能用）。
+
+        入参::
+
+            {"title": "标题", "text": "正文", "talker": "可选，透传给 webhook"}
+
+        返回::
+
+            {"success": true, "sent": ["host"], "errors": {"webhook": "原因"}}
+        """
+        data = payload or {}
+        title = str(data.get("title") or "微信影视助手").strip()
+        text = str(data.get("text") or "").strip()
+        talker = str(data.get("talker") or "").strip()
+
+        if not text:
+            return {"success": False, "sent": [], "errors": {"input": "text 不能为空"}}
+
+        results = self._notify(title, text, talker=talker, force=True)
+        sent = [name for name, (ok, _) in results.items() if ok]
+        errors = {name: reason for name, (ok, reason) in results.items() if not ok}
+        logger.info(f"{self.plugin_name} 外部推送 title={title!r} sent={sent} errors={errors}")
+        return {"success": bool(sent), "sent": sent, "errors": errors}
+
     # ------------------------------------------------------------------ 指令分发
 
     def _dispatch(self, talker: str, content: str) -> str:
@@ -371,6 +567,10 @@ class WxMovieBot(_PluginBase):
         match = _RE_CANCEL.match(content)
         if match:
             return self._cancel(talker, match.group(1).strip())
+
+        match = _RE_PUSH.match(content)
+        if match:
+            return self._push_command(talker, match.group(1).strip())
 
         match = _RE_SUB_INDEX.match(content)
         if match:
@@ -565,6 +765,12 @@ class WxMovieBot(_PluginBase):
 
         if sid:
             self._remember_subscription(talker, int(sid), title, str(year or ""))
+            self._notify_event(
+                "subscribe",
+                "已添加订阅",
+                f"「{title}」{('（' + year + '）') if year else ''}\n订阅 ID {sid}",
+                talker=talker,
+            )
             return f"已订阅「{title}」{('（' + year + '）') if year else ''}，订阅 ID {sid}"
         return f"订阅「{title}」未成功：{self._friendly_text(message) or '未知原因'}"
 
@@ -629,12 +835,14 @@ class WxMovieBot(_PluginBase):
         exists = self._sid_exists(sid)
         if exists is False:
             self._forget_subscription(sid)
+            self._notify_event("cancel", "已取消订阅", f"{label or ''}订阅 ID {sid} 已删除")
             return f"已取消订阅{label}（ID {sid}）"
 
         # 查不到状态或还在：走宿主 HTTP API 兜底（DELETE /api/v1/subscribe/{sid}）
         if exists is None or exists:
             if self._delete_via_api(sid):
                 self._forget_subscription(sid)
+                self._notify_event("cancel", "已取消订阅", f"{label or ''}订阅 ID {sid} 已删除")
                 return f"已取消订阅{label}（ID {sid}）"
 
         reason = f"（{chain_error}）" if chain_error else ""
@@ -680,6 +888,199 @@ class WxMovieBot(_PluginBase):
             ]
             if len(filtered) != len(raw):
                 self.save_data(key, filtered)
+
+    # ------------------------------------------------------------------ 通知推送
+
+    def _push_command(self, talker: str, text: str) -> str:
+        """「推送 内容」：立刻发一条通知，并把每个渠道的结果回显出来。"""
+        body = text or (
+            f"这是一条来自「{self.plugin_name}」的测试通知。\n"
+            f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+        results = self._notify(f"{self.plugin_name} 测试推送", body, talker=talker)
+        if not results:
+            return (
+                "通知推送没开。\n"
+                "去插件配置里打开「启用通知推送」，并至少选一个渠道"
+                "（MoviePilot 通知渠道 / Webhook 地址）。"
+            )
+        return self._format_notify_result(results)
+
+    def _notify_summary(self) -> str:
+        """一行话描述推送配置，给状态页和定时摘要共用。"""
+        if not self._notify_enabled:
+            return "关闭（发「推送 内容」可手动试）"
+        channels: List[str] = []
+        if self._notify_host:
+            channels.append("宿主渠道")
+        if self._notify_webhook_url:
+            channels.append("Webhook")
+        text = "开启 → " + ("、".join(channels) if channels else "无可用渠道")
+        if self._notify_interval:
+            text += f"，每 {self._notify_interval} 小时摘要"
+        return text
+
+    @staticmethod
+    def _format_notify_result(results: Dict[str, Tuple[bool, str]]) -> str:
+        """把 {渠道: (是否成功, 原因)} 拼成一句人话。"""
+        ok = [name for name, (sent, _) in results.items() if sent]
+        bad = [(name, reason) for name, (sent, reason) in results.items() if not sent]
+        lines = [f"推送完成：{'、'.join(ok)} 成功" if ok else "推送失败"]
+        for name, reason in bad:
+            lines.append(f"· {name}：{reason or '未知原因'}")
+        return "\n".join(lines)
+
+    def _notify(
+        self,
+        title: str,
+        text: str,
+        talker: str = "",
+        force: bool = False,
+    ) -> Dict[str, Tuple[bool, str]]:
+        """
+        统一推送出口。返回 {渠道: (是否成功, 失败原因)}。
+
+        ``force=True`` 给 /notify 端点用：外部明确要求推送时，不再看总开关，
+        只看渠道有没有配（总开关管的是「事件自动推送」，不该拦手动请求）。
+        """
+        if not force and not self._notify_enabled:
+            return {}
+        if not (title or text):
+            return {}
+
+        results: Dict[str, Tuple[bool, str]] = {}
+        if self._notify_host:
+            results["宿主通知渠道"] = self._notify_via_host(title, text)
+        if self._notify_webhook_url:
+            results["Webhook"] = self._notify_via_webhook(title, text, talker)
+        if not results:
+            # 一个渠道都没配：别静默，让调用方知道为什么没发出去
+            results["未配置"] = (False, "没有可用的推送渠道")
+        return results
+
+    def _notify_via_host(self, title: str, text: str) -> Tuple[bool, str]:
+        """走 MoviePilot 自己的通知渠道（用户配了微信/TG/Bark 就能收到）。"""
+        poster = getattr(self, "post_message", None)
+        if not callable(poster):
+            return False, "宿主没有 post_message"
+
+        message_type = self._plugin_message_type()
+        attempts: List[Dict[str, Any]] = []
+        if message_type is not None:
+            attempts.append({"mtype": message_type, "title": title, "text": text})
+        # 兜底：某些版本 post_message 的 mtype 有默认值，不给也能发
+        attempts.append({"title": title, "text": text})
+
+        last_error = ""
+        for kwargs in attempts:
+            try:
+                poster(**kwargs)
+                return True, ""
+            except Exception as error:  # noqa: BLE001
+                last_error = self._friendly_error(error)
+                logger.debug(f"{self.plugin_name} post_message 失败：{error!r}")
+        return False, last_error or "宿主通知渠道调用失败"
+
+    @staticmethod
+    def _plugin_message_type() -> Any:
+        """拿宿主「插件消息」的枚举；V3 在 app.sdk.plugin，旧版在 app.schemas.types。"""
+        candidates = []
+        try:
+            from app.sdk.plugin import MessageType
+
+            candidates.append(MessageType)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from app.schemas.types import NotificationType
+
+            candidates.append(NotificationType)
+        except Exception:  # noqa: BLE001
+            pass
+        for enum in candidates:
+            for name in ("Plugin", "PluginMessage", "PluginNotify"):
+                member = getattr(enum, name, None)
+                if member is not None:
+                    return member
+        return None
+
+    def _notify_via_webhook(self, title: str, text: str, talker: str = "") -> Tuple[bool, str]:
+        """POST 一个 JSON 到自建地址，任何能收 HTTP 的推送服务都能接。"""
+        url = (self._notify_webhook_url or "").strip()
+        if not url:
+            return False, "未配置 Webhook 地址"
+        payload = {
+            "title": title,
+            "text": text,
+            "talker": talker or self._notify_talker,
+            "plugin": self.plugin_name,
+            "ts": int(time.time()),
+        }
+        try:
+            import requests
+
+            response = requests.post(url, json=payload, timeout=8)
+            if response.status_code >= 400:
+                return False, f"Webhook 返回 HTTP {response.status_code}"
+            return True, ""
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} Webhook 推送失败：{url} error={error!r}")
+            return False, self._friendly_error(error)
+
+    def _notify_event(self, event: str, title: str, text: str, talker: str = "") -> None:
+        """事件推送：按配置决定推不推，出错只记日志（绝不能影响主流程）。"""
+        if not self._notify_enabled:
+            return
+        if event == "subscribe" and not self._notify_on_subscribe:
+            return
+        if event == "cancel" and not self._notify_on_cancel:
+            return
+        try:
+            results = self._notify(title, text, talker=talker)
+            failed = {name: reason for name, (ok, reason) in results.items() if not ok}
+            if failed:
+                logger.warning(f"{self.plugin_name} 事件推送部分失败：{failed}")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 事件推送异常：event={event} error={error!r}")
+
+    def _summary_text(self) -> str:
+        """定时摘要的正文。"""
+        count, source = self._subscribe_count()
+        count_text = f"{count} 个" if count is not None else "宿主接口不可用"
+        return "\n".join(
+            [
+                f"插件：{self.plugin_name} v{self.plugin_version}",
+                f"状态：{'启用' if self._enabled else '停用'}",
+                f"累计处理：{self._message_count} 条消息",
+                f"订阅总数：{count_text}",
+                f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+            ]
+        )
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """注册给宿主调度器的定时摘要（宿主驱动，插件自己不起线程）。"""
+        if not self._enabled or not self._notify_enabled or not self._notify_interval:
+            return []
+        try:
+            return [
+                {
+                    "id": f"{self.__class__.__name__}NotifySummary",
+                    "name": "微信影视助手定时摘要",
+                    "trigger": "interval",
+                    "func": self._scheduled_summary,
+                    "kwargs": {"hours": self._notify_interval},
+                }
+            ]
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 注册定时摘要失败：{error!r}")
+            return []
+
+    def _scheduled_summary(self, **kwargs) -> None:
+        """宿主定时回调：推一条订阅摘要。"""
+        try:
+            self._notify(f"{self.plugin_name} 定时摘要", self._summary_text())
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 定时摘要推送失败：{error!r}")
 
     # ------------------------------------------------------------------ 宿主只读查询
 
@@ -854,6 +1255,8 @@ class WxMovieBot(_PluginBase):
             lines.append("订阅总数：宿主接口不可用（不影响搜索/订阅）")
         else:
             lines.append(f"订阅总数：{count} 个（{source}）")
+
+        lines.append(f"通知推送：{self._notify_summary()}")
 
         # 「最近下载」需要 DownloadHistory/DownloadChain 的只读接口，宿主各版本差异大，
         # 且插件拿不到稳定的「最近」语义，这里不做，免得版本一升级整个状态页报错。
