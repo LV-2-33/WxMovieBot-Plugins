@@ -598,7 +598,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.8"
+    plugin_version = "2.0.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -631,6 +631,7 @@ class WxMovieBot(_PluginBase):
     _manager: Any = None
     _parser_hits: int = 0
     _self_test: str = ""
+    _ai_error: str = ""
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -911,7 +912,8 @@ class WxMovieBot(_PluginBase):
                 self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout
             )
         except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} AI 请求失败：{type(error).__name__}: {error}")
+            self._ai_error = f"{type(error).__name__}: {error}"
+            logger.warning(f"{self.plugin_name} AI 请求失败：{self._ai_error}")
             return None
 
         if status and status >= 400:
@@ -922,6 +924,7 @@ class WxMovieBot(_PluginBase):
         elapsed = time.monotonic() - started
         text = self._plain_text(raw, _AI_TEXT_LIMIT)
         if not text or text.strip() in _AI_INVALID_REPLIES:
+            self._ai_error = f"empty({len(lines)} lines / {elapsed:.1f}s)"
             logger.warning(f"{self.plugin_name} AI 回答为空（{len(lines)} 行 / {elapsed:.1f}s）")
             return None
 
@@ -1253,6 +1256,10 @@ class WxMovieBot(_PluginBase):
             "channel": WxBridgeModule.CHANNEL_NAME,
             "mpCommands": len(self._mp_commands),
             "aiFirst": self._ai_first,
+            "aiReady": self.ai_first_enabled(),
+            "aiCredential": bool(self._ai_credential()),
+            "aiCredentialLen": len(self._ai_credential() or ""),
+            "aiEndpoint": self._ai_endpoint(),
             "aiTimeout": self._ai_timeout,
             "aiHistory": self._ai_history,
             "notifyToWechat": self._notify_enabled,
@@ -1260,6 +1267,7 @@ class WxMovieBot(_PluginBase):
             "lastIncoming": self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
             "hooksInstalled": bool(getattr(type(self), "_hooks_ok", False)),
+            "lastAiError": self._ai_error,
             "selfTest": self._self_test,
             "parserHits": int(getattr(self, "_parser_hits", 0)),
             "hasOurModule": self._module_in_running(),
