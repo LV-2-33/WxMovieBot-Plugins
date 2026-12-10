@@ -529,7 +529,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.3"
+    plugin_version = "2.0.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -1581,27 +1581,25 @@ class WxMovieBot(_PluginBase):
             status = self._bridge_status()
         except Exception as error:  # noqa: BLE001
             return [{"component": "VAlert", "props": {"type": "error", "text": str(error)}}]
-        rows = [
-            ("插件状态", "启用" if self._enabled else "停用"),
-            ("渠道模块", f"{status['channel']}（{'已注入' if status['module'] else '未注入'}）"),
-            ("AI 优先", f"开（超时 {status['aiTimeout']}s / 上下文 {status['aiHistory']} 轮）"
-             if status["aiFirst"] else "关"),
-            ("待发消息", f"{status['pendingCmds']} 条（version {status['version']}）"),
-            ("宿主命令菜单", f"{status['mpCommands']} 条"),
-            ("通知推微信", "开" if status["notifyToWechat"] else "关"),
+        # 只用最朴素的 VRow + VCol + VAlert：
+        # 之前用 VTable + 原生 tr/td，MoviePilot 的前端组件不认这种结构，
+        # Vue 渲染抛异常会把整页搞成空白。
+        lines = [
+            f"插件：{'启用' if self._enabled else '停用'}",
+            f"渠道模块：{status.get('channel')}（{'已注入' if status.get('module') else '未注入'}）",
+            f"宿主遍历到本模块：{'是' if status.get('hasOurModule') else '否'}",
+            f"入站命中：{status.get('parserHits')} 次　　模块自测：{status.get('selfTest') or '未执行'}",
+            f"AI：{'开' if status.get('aiFirst') else '关'}"
+            f"（超时 {status.get('aiTimeout')}s / 上下文 {status.get('aiHistory')} 轮）",
+            f"待发消息：{status.get('pendingCmds')} 条（version {status.get('version')}）",
+            f"宿主命令菜单：{status.get('mpCommands')} 条",
+            f"MoviePilot 通知推微信：{'开' if status.get('notifyToWechat') else '关'}",
         ]
-        return [{
-            "component": "VTable",
-            "props": {"density": "compact"},
-            "content": [
-                {"component": "tr", "props": {"class": "text-h6"},
-                 "content": [{"component": "td", "text": "项目"},
-                             {"component": "td", "text": "状态"}]},
-                *[
-                    {"component": "tr", "content": [
-                        {"component": "td", "text": name},
-                        {"component": "td", "text": value}]}
-                    for name, value in rows
-                ],
-            ],
-        }]
+        return [
+            {"component": "VRow", "content": [
+                {"component": "VCol", "props": {"cols": 12}, "content": [
+                    {"component": "VAlert", "props": {
+                        "type": "info", "variant": "tonal", "density": "compact",
+                        "text": line}}]}]}
+            for line in lines
+        ]

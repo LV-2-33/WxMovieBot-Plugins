@@ -3,28 +3,13 @@
     "name": "微信影视助手",
     "description": "把微信桥（WxBridge）接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "2.0.3",
+    "version": "2.0.4",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
-      "v2.0.0": "**架构重写**：从「自建 HTTP 通道」改成「MoviePilot 内建模块（_ModuleBase）」。新增 wxbridge_module.py，借 VoceChat 渠道位注入 ModuleManager，入站走 MoviePilot 自己的 POST /api/v1/message/?source=wxbridge，出站走 post_message / post_medias_message / post_torrents_message。白拿：原生媒体列表（序号/年份/类型/评分）、原生种子列表（站点/大小/做种/免费）、订阅 N / 洗版 N / 搜索 X / 下载 N / 数字选序号 / 自动下载、全部系统通知、通知类型开关、命令菜单（register_commands）。插件只保留四件事：配置页、模块注入摘除、WxBridge 的 HTTP 契约（config/report/status/send/reload/stream/ai）、AI 优先判定（MoviePilot 的 chat 判定太窄，「记住数字5231」会被它当片名搜）。删掉自建的 /inbox、_dispatch、_search、订阅/翻页/取消、通知推送等约 2300 行重复实现。渠道令牌改成插件独立生成（不再用宿主 API_TOKEN）。测试重写为 33 个覆盖新架构的用例。",
-      "v1.6.2": "AI 上下文容量与可观测性。默认 aiHistory 6 -> 12 轮（上限放宽到 50），问答截断放宽到 800/2400 字 —— 原来聊过 6 轮早期内容就掉出窗口，用户看起来就是「每次都是新开对话」。新增 GET /wxbridge/ai?talker=xxx 查看某会话现有几轮上下文，以及每次请求/存盘各打一条「带 N 轮 / 现在共 M 轮」日志。",
-      "v1.6.1": "修 AI 失败时的回退策略与超时。问题：MP 的 Agent 层实测 9~20 秒波动，而 aiTimeout 是 20 秒，三四成请求正好踩线超时；超时后 _answer() 无条件回退到关键词搜索，把「记住数字5231」当片名去搜，回「没搜到「记住数字5231」」——用户看起来就是 AI 变傻了只会搜片。改法：aiTimeout 默认 35；AI 没答上来时只有「像片名」或「明确说了搜/找」的输入才回退搜索，其余明说失败；新增 _looks_like_title 判定。WxBridge 读超时随之 40s→60s。",
-      "v1.6.0": "新增 SSE 长连接 GET /wxbridge/stream（text/event-stream）：手机侧主动连上来，配置变更和待发消息秒级下推，替代原来 60 秒一次的轮询。推的是全量快照（客户端按 command.id 去重），断线重连后状态自然对齐，不用维护增量游标；25 秒无事件发 keepalive 注释帧判活。轮询通道保留做兜底：SSE 连不上时照旧按 syncInterval 拉。",
-      "v1.5.2": "命令表改用 requests 直连宿主 127.0.0.1（不再绕 RequestUtils）；拿不到令牌或 HTTP 非 200 时打 warning 而不是静默失败，方便一眼看出命令通道为何没起来。",
-      "v1.5.1": "修复命令表拉不到的问题：MoviePilot 的 /message/agent/* 只认 ?apikey=，Bearer 会 401（而 /openai/v1/* 反过来只认 Bearer，两套认证并存）。/wxbridge/status 增加 mpCommands / mpCommandChannel / noticeToWechat 三个字段，方便一眼确认命令通道是否就绪。",
-      "v1.5.0": "接入 MoviePilot 命令通道：微信里发 /sh /redo /p115_checkin 这类宿主命令，直接交给宿主的 MessageChain 执行（EventType.CommandExcute），不再被当成片名丢进搜索。命令执行结果通过监听 EventType.NoticeMessage 自动回流到微信待发队列，由 WxBridge 轮询拉走发出 —— 顺带把「MoviePilot 通知推微信」也打通了（默认关，需在设置里开 bridge_notify_enabled 并填兜底会话）。新增 /cmds 查看按类目分组的宿主命令表。命令表缓存 5 分钟，宿主不可用时自动退化成原有的 AI 优先/关键词逻辑。",
-      "v1.4.1": "修复微信桥下发会冲掉 WxBridge 群过滤配置的问题：groupAtOnly 默认改为开；atNames 为空时不下发该键，设备上配好的群昵称不再被每 60 秒清空。新增回归用例（82 passed）。",
-      "v1.4.0": "AI 优先：自然语言先交给 MoviePilot 内建「智能助手」（/api/v1/openai/v1/chat/completions，必须 stream=true，逐行解析 SSE delta 拼接；stream=false 那条在宿主里只回「未获得有效回复。」），答不上/超时/异常再回退现有关键词搜索；新增 aiFirst / aiTimeout / aiHistory（每会话上下文）/ aiModel 设置项，斜杠命令与确定性指令不进 AI；AI 回答过一层 Markdown 清洗 + 800 字截断（微信不渲染 markdown）。新增微信桥管理端点：GET /wxbridge/config（version 单调递增 + 待发命令队列）、POST /wxbridge/config、POST /wxbridge/report、GET /wxbridge/status、POST /wxbridge/send、POST /wxbridge/reload；WxBridge 侧按 60 秒轮询，插件端只负责队列与版本。新增名片消息识别（判据只看 type=42，cardUser/cardNick/cardAlias 优先、XML 兜底，isSelf 静默，名片不进搜索也不进 AI），链接/文件类 XML 消息同样不进搜索。配置页补上微信桥与 AI 两栏。",
-      "v1.3.0": "按官方 MoviePilot-Plugins 通知插件规范对齐：消息类型改用 app.schemas.types.NotificationType.Plugin（官方「插件消息」）；新增官方事件 EventType.TransferComplete 监听——整理入库完成自动推「片名（年份）类型 + 评分 + 入库文件数 + 目录」；事件注册做了安全降级（宿主缺事件模块时退化成空装饰器，不会让插件加载失败）；状态页摘要把事件开关列出来。",
-      "v1.2.2": "Webhook 推送改为显式 UTF-8 发送：正文里的中文原样发出（不再转成 \\uXXXX），Content-Type 带 charset=utf-8，接收端记日志和做关键词匹配更直观。",
-      "v1.2.1": "POST /notify 增加可选 webhook / host 参数：可以临时指定推送地址、或这次不走宿主渠道，不写回配置；Webhook 地址做 http(s) 前缀校验。方便外部系统联调和对接任意推送服务。",
-      "v1.2.0": "新增通知推送：主动往 MoviePilot 通知渠道（微信/TG/Bark 等，走 post_message）或自建 Webhook（POST JSON）推消息，不再只能被动回复；新增 POST /notify 端点给外部系统调用；新增「推送 内容」指令当场验证推送链路；订阅成功/取消订阅可配置事件推送；可用宿主调度器做定时摘要（小时级，插件不起线程）。推送失败会在回复里写明是哪个渠道、什么原因。",
-      "v1.1.1": "取消订阅修正：宿主里已经不存在的订阅 ID 不再谎报「已取消」，改为提示「没找到订阅 ID N（可能已经取消过了）」；宿主 API_TOKEN 探测增加环境变量与 /config/app.env 兜底，拿不到令牌时 HTTP 兜底安静放弃。",
-      "v1.1.0": "搜索结果分页：「继续」/「上一页」/「N 页」翻页，序号跨页连续，整份结果一次缓存不再重复打宿主接口；新增「取消订阅 N」/「取消订阅 #ID」；「状态」增加订阅总数（SubscribeOper 只读，拿不到时走宿主 API 兜底）；搜索/订阅异常翻成可读中文而不是裸异常。",
-      "v1.0.0": "首次发布：微信消息 → 搜索 / 按序号订阅 / 状态查询，同步返回回复文本。"
+      "v2.0.4": "修状态页把 MoviePilot 前端搞崩的问题：get_page 用了 VTable + 原生 tr/td，宿主组件不认，Vue 渲染抛异常导致整页文字消失。改成 VRow + VCol + VAlert 一行一条。"
     }
   }
 }
