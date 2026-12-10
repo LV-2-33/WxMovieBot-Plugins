@@ -529,7 +529,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.2"
+    plugin_version = "2.0.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -1376,6 +1376,28 @@ class WxMovieBot(_PluginBase):
             running = getattr(manager, "_running_modules", {}) or {}
             out["runningCount"] = len(running)
             out["ourInRunning"] = "WxBridgeModule" in running
+
+            # spec 与 runtime 的结构 —— 决定能不能合法登记进去
+            try:
+                specs = getattr(manager, "_specs", ()) or ()
+                out["specCount"] = len(specs)
+                if specs:
+                    sample = specs[0]
+                    out["specType"] = type(sample).__name__
+                    out["specAttrs"] = {
+                        name: type(getattr(sample, name, None)).__name__
+                        for name in dir(sample)
+                        if not name.startswith("_")
+                    }
+                    out["specId"] = str(getattr(sample, "id", "?"))
+                runtime = getattr(manager, "_runtime", None)
+                out["runtimeType"] = type(runtime).__name__ if runtime else "None"
+                out["runtimeMethods"] = [
+                    name for name in dir(runtime)
+                    if not name.startswith("_") and callable(getattr(runtime, name, None))
+                ] if runtime else []
+            except Exception as spec_error:  # noqa: BLE001
+                out["specAttrs"] = f"ERROR {spec_error!r}"
 
             # _running_snapshot 才是真正的遍历源
             try:
