@@ -148,6 +148,31 @@ WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...
 | **宿主通知渠道** | 插件配置打开「走 MoviePilot 通知渠道」 | 你在 MoviePilot 里配好的通知渠道（微信 WxPusher / 企业微信 / Telegram / Bark / 自定义 Webhook…） |
 | **自建 Webhook** | 填「Webhook 地址」 | 任何能收 HTTP POST 的服务，body 固定为 `{"title","text","talker","plugin","ts"}`，`Content-Type: application/json; charset=utf-8`，中文原样发出（不转 `\uXXXX`） |
 
+### 对齐官方规范（v1.3.0）
+
+参照官方仓库 `jxxghp/MoviePilot-Plugins` 里的通知插件（`wxpushermsg`、`downloadmsg`、`emailmsg`、
+`moviepilotupdatenotify`）改了几处：
+
+| 项 | 官方做法 | 本插件 |
+|---|---|---|
+| 消息类型 | `self.post_message(mtype=NotificationType.Download, ...)`，枚举来自 `app.schemas.types` | 优先取 `NotificationType.Plugin`（官方定义 = "插件消息"），取不到才退 `MessageType`，再不认 `mtype` 就无参调用 |
+| 事件监听 | `@eventmanager.register(EventType.TransferComplete)`，`event.event_data["mediainfo"] / ["transferinfo"]` | 一样，但包了一层 `_register_trigger()`：宿主缺 `app.sdk.events` 时退化成空装饰器，**不会让插件加载失败** |
+| 定时任务 | `get_service()` 返回 `{"trigger": "interval", "kwargs": {"hours": N}}` | 一致（`float` 小时，宿主调度器驱动，插件不起线程） |
+
+**新增入库通知**：订阅的片整理入库完成后自动推一条，内容形如
+
+```
+微信影视助手 · 入库通知
+「星际穿越」（2014）电影 已整理入库
+评分：8.5
+本次入库：3 个文件
+目录：/media/movies/星际穿越 (2014)
+时间：2026-12-10 15:30:00
+```
+
+字段全靠 `getattr` 兜底：没有 `mediainfo` 就退到 `download_title`，没有 `transferinfo` 就不提文件数，
+一个都取不到就静默不发——事件回调里任何异常只记日志，绝不往宿主事件总线抛。
+
 三个触发口：
 
 1. **指令**：微信里发 `推送 内容` → 立刻推一条，回复里写明哪个渠道成功、失败原因。
@@ -160,7 +185,7 @@ WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...
    返回 `{"success":true,"sent":["宿主通知渠道"],"errors":{}}`。外部系统（含以后的 WxBridge 推送服务）都能调。
    这个端点**不看插件总开关**，只看渠道有没有配——外部明确要求推送就发；`webhook`/`host` 只在这一次请求里生效，
    不写回配置，所以外部集成不用改动插件设置。
-3. **事件/定时**：订阅成功、取消订阅各有一个开关（默认关，避免和微信里的同步回复重复）；
+3. **事件/定时**：整理入库（默认开）、订阅成功、取消订阅各有一个开关（后两个默认关，避免和微信里的同步回复重复）；
    「定时摘要间隔（小时）」>0 时，用**宿主的调度器**（`get_service()` + `trigger: interval`）定时推
    「插件状态 + 订阅总数」，插件自己不建线程。
 
