@@ -7,7 +7,7 @@
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
-    "system_version": ">=3.2.0",
+    "system_version": ">=3.0.0",
     "history": {
       "v1.0.0": "首次发布：微信消息 → 搜索 / 按序号订阅 / 状态查询，同步返回回复文本。"
     }
