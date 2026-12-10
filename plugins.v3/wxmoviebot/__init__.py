@@ -24,6 +24,10 @@
 
 设计取向：
 
+- **AI 优先**：自然语言先交给 MoviePilot 内建「智能助手」（/api/v1/openai/v1 兼容端点，
+  必须 stream=true，SSE 增量拼接）；AI 超时 / 报错 / 空回答 → 记日志并回退到关键词指令。
+  斜杠命令（``/订阅 1``）和确定性指令（``搜索 X``、``继续``、``状态``）不进 AI。
+- AI 回复会过一层 ``_plain_text()``：微信不渲染 Markdown，表格/粗体/代码块在聊天窗口里只是噪声。
 - 只用 V3 稳定入口（``app.sdk`` / ``app.chain.media.search`` / ``app.chain.subscribe``），
   不碰宿主 ORM 和内部会话。
 - 不做多轮状态机（那套 ``MediaInteractionChain`` 要配通知渠道和按钮回调，微信侧给不了），
@@ -37,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -126,8 +131,47 @@ _MAX_CACHE_ITEMS = 50
 # 每个会话记最近多少条订阅，供「取消订阅 N」用
 _MAX_REMEMBERED = 20
 
+# ---------------------------------------------------------------- AI 优先
+# MP 的 OpenAI 兼容端点：**只有 stream=true 这条路径是通的**，
+# stream=false 在宿主里返回 "未获得有效回复。"、usage.prompt_tokens=0（2026-12 实测）。
+_AI_MODEL_DEFAULT = "moviepilot-agent"
+_AI_OPENAI_PATH = "/api/v1/openai/v1/chat/completions"
+_AI_MODELS_PATH = "/api/v1/openai/v1/models"
+# 宿主 Agent 已经自己挂了 MP 的工具与技能，这里只交代「在微信里说话」的格式约束。
+_AI_SYSTEM_PROMPT = (
+    "你在微信里跟用户对话，用户看不到网页，只能看纯文本。"
+    "用简体中文，直接给结论；不要用 Markdown 表格、代码块、标题或 ** 粗体，"
+    "需要列点就用「· 」。默认 300 字以内，除非用户明确要求详细。"
+    "需要片库/站点/订阅/下载信息时，直接用 MoviePilot 的工具去查，不要猜。"
+)
+# 宿主 Agent 没真正跑起来时的占位回答：当成「AI 无效」处理，回退关键词逻辑
+_AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
+# 微信单条消息太长体验差，AI 回答截到这里
+_AI_TEXT_LIMIT = 800
+# 「搜一下/搜个/搜部」后面跟的是自然语言 → 交给 AI；「搜索 星际穿越」是确定性命令
+_NATURAL_SEARCH_PREFIXES = ("一下", "下", "个", "部", "点", "看", "找", "几", "片")
+# 清空某个会话的 AI 上下文
+_RE_AI_RESET = re.compile(r"^(?:清空对话|重置对话|清空上下文|忘掉上下文|reset)$", re.IGNORECASE)
+
+# ---------------------------------------------------------------- 微信桥（WxBridge）管理
+# WxBridge 在微信进程里 60 秒轮询 GET /wxbridge/config，version 变大才应用配置。
+_MAX_BRIDGE_CMDS = 50
+_BRIDGE_KEYS = ("enabled", "autoReply", "whitelist", "groupAtOnly", "atNames", "aiFirst")
+_BRIDGE_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "autoReply": True,
+    "whitelist": "",
+    "groupAtOnly": False,
+    "atNames": "",
+    "aiFirst": True,
+}
+
+# 名片消息（WxBridge type=42）：判据是 type，正文 XML 只用来兜底取字段
+_MAX_CARD_HISTORY = 20
+
 HELP_TEXT = (
     "微信影视助手\n"
+    "· 直接说人话 —— 交给 MoviePilot 智能助手（不用记指令）\n"
     "· 搜索 片名 —— 搜电影/剧集\n"
     "· 继续 —— 看下一页结果\n"
     "· 订阅 1 —— 订阅第 1 条（序号跨页连续）\n"
@@ -135,6 +179,7 @@ HELP_TEXT = (
     "· 取消订阅 1 —— 取消刚订阅的那条\n"
     "· 推送 内容 —— 试一下通知推送通不通\n"
     "· 状态 —— 看插件状态\n"
+    "· 清空对话 —— 清掉这个会话的 AI 上下文\n"
     "· 帮助 —— 看这份说明"
 )
 
@@ -146,7 +191,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -168,6 +213,19 @@ class WxMovieBot(_PluginBase):
     _notify_on_cancel: bool = False
     _notify_on_transfer: bool = True
     _notify_interval: int = 0
+    # AI 优先
+    _ai_first: bool = True
+    _ai_timeout: int = 20
+    _ai_history: int = 6
+    _ai_model: str = _AI_MODEL_DEFAULT
+    _ai_base_url: str = ""
+    _ai_token: str = ""
+    _bridge_bot_url: str = ""
+    # 名片识别：哪些 wxid / 昵称算「媒体相关账号」
+    _media_accounts: Tuple[str, ...] = ()
+    # 微信桥（WxBridge）配置快照 + 下发版本
+    _bridge: Dict[str, Any] = {}
+    _plugin_config: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -198,6 +256,31 @@ class WxMovieBot(_PluginBase):
             self._notify_interval = max(0, min(168, int(config.get("notify_interval") or 0)))
         except (TypeError, ValueError):
             self._notify_interval = 0
+        # AI 优先：aiFirst / aiTimeout / aiHistory 三个开关，老配置缺键走默认
+        self._plugin_config = dict(config)
+        self._ai_first = self._as_bool(
+            config.get("ai_first", config.get("aiFirst")), True
+        )
+        try:
+            self._ai_timeout = max(3, min(120, int(config.get("ai_timeout") or 20)))
+        except (TypeError, ValueError):
+            self._ai_timeout = 20
+        try:
+            self._ai_history = max(0, min(30, int(config.get("ai_history", 6))))
+        except (TypeError, ValueError):
+            self._ai_history = 6
+        self._ai_model = (
+            str(config.get("ai_model") or "").strip() or _AI_MODEL_DEFAULT
+        )
+        self._ai_base_url = str(config.get("ai_base_url") or "").strip()
+        # 默认空 = 用宿主自己的 API_TOKEN 打 127.0.0.1（插件就跑在 MP 进程里）
+        self._ai_token = str(config.get("ai_token") or "").strip()
+        self._bridge_bot_url = str(config.get("bridge_bot_url") or "").strip()
+        self._media_accounts = self._split_accounts(
+            config.get("media_accounts") or config.get("bridge_media_accounts") or ""
+        )
+        # 微信桥：配置项是宿主侧的真身，快照里的 version 才是下发判据
+        self._bridge = self._load_bridge(config)
         # 消息计数放插件数据里，重启后仍然可读
         try:
             self._message_count = int(self.get_data("message_count") or 0)
@@ -207,6 +290,9 @@ class WxMovieBot(_PluginBase):
             f"{self.plugin_name} 初始化：enabled={self._enabled} "
             f"limit={self._search_limit} fetch={self._fetch_limit} "
             f"allow_subscribe={self._allow_subscribe} "
+            f"ai_first={self._ai_first}(timeout={self._ai_timeout}s,"
+            f"history={self._ai_history},model={self._ai_model}) "
+            f"bridge=v{self._bridge.get('version', 0)} "
             f"notify={self._notify_enabled}(host={self._notify_host},"
             f"webhook={'有' if self._notify_webhook_url else '无'})"
         )
@@ -295,6 +381,204 @@ class WxMovieBot(_PluginBase):
                                             "max": 50,
                                             "step": 1,
                                             "thumb-label": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VDivider",
+                        "props": {"text": "AI 优先（先在 MoviePilot 智能助手里问，答不上再走关键词）"},
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "ai_first",
+                                            "label": "启用 AI 优先",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSlider",
+                                        "props": {
+                                            "model": "ai_timeout",
+                                            "label": "AI 超时（秒）",
+                                            "min": 3,
+                                            "max": 120,
+                                            "step": 1,
+                                            "thumb-label": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSlider",
+                                        "props": {
+                                            "model": "ai_history",
+                                            "label": "每会话保留上下文（轮，0 = 不带）",
+                                            "min": 0,
+                                            "max": 30,
+                                            "step": 1,
+                                            "thumb-label": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "ai_model",
+                                            "label": "模型名",
+                                            "placeholder": "moviepilot-agent",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "ai_base_url",
+                                            "label": "AI 端点（留空 = 用本机 MoviePilot 的 /api/v1/openai/v1）",
+                                            "placeholder": "http://127.0.0.1:3001",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "media_accounts",
+                                            "label": "媒体账号（名片识别用，逗号分隔）",
+                                            "placeholder": "wxid_xxx,某影视公众号",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VDivider",
+                        "props": {"text": "微信桥（WxBridge）"},
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "bridge_enabled",
+                                            "label": "启用微信桥",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "bridge_auto_reply",
+                                            "label": "自动回复",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "bridge_group_at_only",
+                                            "label": "群聊只回 @",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "bridge_at_names",
+                                            "label": "自己的群昵称/微信号（@ 判定用）",
+                                            "placeholder": "あ",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "bridge_whitelist",
+                                            "label": "白名单（会话 id，逗号分隔，空 = 不限制）",
+                                            "placeholder": "filehelper,12345@chatroom",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "bridge_bot_url",
+                                            "label": "插件回调地址（给 WxBridge 填 botUrl 用，仅展示）",
+                                            "placeholder": "http://192.168.1.10:3001/api/v1/plugin/WxMovieBot/inbox",
                                         },
                                     }
                                 ],
@@ -457,6 +741,18 @@ class WxMovieBot(_PluginBase):
             "notify_on_cancel": False,
             "notify_on_transfer": True,
             "notify_interval": 0,
+            "ai_first": True,
+            "ai_timeout": 20,
+            "ai_history": 6,
+            "ai_model": _AI_MODEL_DEFAULT,
+            "ai_base_url": "",
+            "media_accounts": "",
+            "bridge_enabled": True,
+            "bridge_auto_reply": True,
+            "bridge_whitelist": "",
+            "bridge_group_at_only": False,
+            "bridge_at_names": "",
+            "bridge_bot_url": "",
         }
 
     def get_page(self) -> List[dict]:
@@ -508,10 +804,70 @@ class WxMovieBot(_PluginBase):
                 "auth": "apikey",
                 "summary": "自检：插件是否就绪",
             },
+            {
+                "path": "/wxbridge/config",
+                "endpoint": self.api_wxbridge_config_get,
+                "methods": ["GET"],
+                "auth": "apikey",
+                "summary": "WxBridge 轮询：取配置与待发消息队列（version 变大才应用）",
+            },
+            {
+                "path": "/wxbridge/config",
+                "endpoint": self.api_wxbridge_config_post,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "改 WxBridge 配置（enabled/autoReply/whitelist/groupAtOnly/atNames/aiFirst）",
+            },
+            {
+                "path": "/wxbridge/report",
+                "endpoint": self.api_wxbridge_report,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "WxBridge 回报发送结果，插件据此清空队列",
+            },
+            {
+                "path": "/wxbridge/status",
+                "endpoint": self.api_wxbridge_status,
+                "methods": ["GET"],
+                "auth": "apikey",
+                "summary": "微信桥状态：版本、待发条数、最近回报、消息统计",
+            },
+            {
+                "path": "/wxbridge/send",
+                "endpoint": self.api_wxbridge_send,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "主动发微信消息：塞进待发队列等 WxBridge 来拉",
+            },
+            {
+                "path": "/wxbridge/reload",
+                "endpoint": self.api_wxbridge_reload,
+                "methods": ["POST"],
+                "auth": "apikey",
+                "summary": "强制让模块重读配置（版本号 +1）",
+            },
         ]
 
-    def api_ping(self) -> schemas.Response:
-        """自检端点，确认插件启用、依赖可用。"""
+    def api_ping(self, health: bool = False) -> schemas.Response:
+        """
+        自检端点，确认插件启用、依赖可用。
+
+        ``?health=1`` 额外探一次宿主的 /openai/v1/models（3 秒超时），
+        平时不探，免得每次自检都要等网络。
+        """
+        ready, reason = self._ai_ready()
+        ai_info: Dict[str, Any] = {
+            "first": self._ai_first,
+            "ready": ready,
+            "reason": reason,
+            "model": self._ai_model,
+            "timeout": self._ai_timeout,
+            "history": self._ai_history,
+            "endpoint": self._ai_endpoint(),
+        }
+        if health:
+            ai_info["probe"] = self._ai_health()
+        state = self._bridge_state()
         return schemas.Response(
             success=True,
             data={
@@ -519,6 +875,12 @@ class WxMovieBot(_PluginBase):
                 "version": self.plugin_version,
                 "enabled": self._enabled,
                 "handled": self._message_count,
+                "ai": ai_info,
+                "bridge": {
+                    "version": int(state.get("version") or 0),
+                    "pending": len(state.get("cmds") or []),
+                    "enabled": state.get("enabled"),
+                },
                 "notify": {
                     "enabled": self._notify_enabled,
                     "host": self._notify_host,
@@ -549,8 +911,6 @@ class WxMovieBot(_PluginBase):
         if not self._enabled:
             # 插件停用时静默，避免 WxBridge 每次都要等超时
             return {"reply": ""}
-        if not talker or not content:
-            return {"reply": HELP_TEXT}
 
         # 自己发出的消息不回（WxBridge 一般已经过滤，这里再兜一层，防自激）
         try:
@@ -559,12 +919,23 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             pass
 
-        self._message_count += 1
-        if self._message_count % 10 == 0:
-            self.save_data("message_count", self._message_count)
+        # 名片（type=42）：先摘出来，绝不让它落进电影搜索
+        card_reply = self._handle_card(data, talker) if talker else None
+
+        if card_reply is None and (not talker or not content):
+            return {"reply": HELP_TEXT}
+
+        if talker:
+            self._note_incoming(data, talker)
 
         try:
-            reply = self._dispatch(talker, content)
+            if card_reply is not None:
+                reply = card_reply
+            elif self._is_unreadable_payload(data):
+                # 链接/文件/小程序这类 XML 正文也当不了片名，别丢进搜索
+                reply = "这条消息是图片/链接/卡片，我看不出具体内容。\n发文字给我就行（比如「搜索 片名」）。"
+            else:
+                reply = self._answer(talker, content)
         except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读回复，不能让微信端空等
             logger.error(f"{self.plugin_name} 处理消息失败：content={content!r} error={error!r}")
             reply = f"处理失败：{self._friendly_error(error)}"
@@ -611,50 +982,569 @@ class WxMovieBot(_PluginBase):
         logger.info(f"{self.plugin_name} 外部推送 title={title!r} sent={sent} errors={errors}")
         return {"success": bool(sent), "sent": sent, "errors": errors}
 
+    # ------------------------------------------------------------------ 微信桥端点
+
+    def api_wxbridge_config_get(self) -> Dict[str, Any]:
+        """
+        WxBridge 每 ``syncInterval`` 秒来拉一次（微信进程只能出站）。
+
+        返回 ``{version, enabled, autoReply, whitelist, groupAtOnly, atNames, aiFirst, commands}``；
+        模块只在 ``version`` 变大时应用，避免每轮重写 properties。
+        """
+        try:
+            payload = self._bridge_payload()
+            if not payload.get("version") and not self._enabled:
+                logger.debug(f"{self.plugin_name} 插件停用，给微信桥空队列")
+            return {"success": True, "data": payload}
+        except Exception as error:  # noqa: BLE001 - 这个端点绝不能 500，否则模块会当成断线
+            logger.error(f"{self.plugin_name} 读微信桥配置失败：{error!r}")
+            fallback = dict(_BRIDGE_DEFAULTS)
+            fallback.update({"version": 0, "commands": []})
+            return {"success": True, "data": fallback}
+
+    def api_wxbridge_config_post(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """改微信桥配置：只认合同里的六个字段，改完版本号 +1。"""
+        try:
+            data = self._unwrap(payload)
+            changes = {key: data[key] for key in _BRIDGE_KEYS if key in data}
+            if not changes:
+                return {
+                    "success": False,
+                    "message": "没有可用字段，允许：enabled/autoReply/whitelist/groupAtOnly/atNames/aiFirst",
+                    "data": self._bridge_payload(),
+                }
+            applied = self._bridge_apply(changes)
+            version = self._bump_bridge("POST /wxbridge/config")
+            result = self._bridge_payload()
+            result["version"] = version
+            result["applied"] = applied
+            logger.info(f"{self.plugin_name} 微信桥配置更新：{applied} → v{version}")
+            return {"success": True, "data": result}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 更新微信桥配置失败：{error!r}")
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
+    def api_wxbridge_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """WxBridge 回报发送结果，插件把对应 id 从队列里删掉。"""
+        try:
+            data = self._unwrap(payload)
+            result = self._bridge_report(
+                data.get("sent") if isinstance(data.get("sent"), list) else [],
+                data.get("failed") if isinstance(data.get("failed"), list) else [],
+                data.get("stats") if isinstance(data.get("stats"), dict) else None,
+            )
+            logger.info(f"{self.plugin_name} 微信桥回报：{result}")
+            return {"success": True, "data": result}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 处理微信桥回报失败：{error!r}")
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
+    def api_wxbridge_status(self) -> Dict[str, Any]:
+        """微信桥状态：版本、待发条数、最近回报时间、消息统计。"""
+        try:
+            return {"success": True, "data": self._bridge_status()}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 读微信桥状态失败：{error!r}")
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
+    def api_wxbridge_send(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """主动发微信消息：塞进待发队列，等 WxBridge 下一轮拉到。"""
+        try:
+            data = self._unwrap(payload)
+            talker = str(data.get("talker") or "").strip()
+            content = str(data.get("content") or "").strip()
+            if not talker or not content:
+                return {"success": False, "message": "talker 和 content 都不能为空", "data": {}}
+            queued = self._bridge_enqueue(talker, content)
+            logger.info(f"{self.plugin_name} 待发消息入队：{talker} -> {content[:40]!r}")
+            return {"success": True, "data": queued}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 发送微信消息失败：{error!r}")
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
+    def api_wxbridge_reload(self) -> Dict[str, Any]:
+        """让模块重读配置：版本号 +1，WxBridge 下一轮就会应用。"""
+        try:
+            version = self._bump_bridge("POST /wxbridge/reload")
+            state = self._bridge_state()
+            return {
+                "success": True,
+                "data": {"version": version, "pendingCmds": len(state.get("cmds") or [])},
+            }
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 重载微信桥配置失败：{error!r}")
+            return {"success": False, "message": self._friendly_error(error), "data": {}}
+
+    @staticmethod
+    def _unwrap(payload: Any) -> Dict[str, Any]:
+        """兼容 ``{...}`` 与 ``{"data": {...}}`` 两种请求体写法。"""
+        data = payload if isinstance(payload, dict) else {}
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            merged = dict(inner)
+            for key, value in data.items():
+                if key != "data":
+                    merged.setdefault(key, value)
+            return merged
+        return data
+
+    # ------------------------------------------------------------------ AI 优先
+
+    def _answer(self, talker: str, content: str) -> str:
+        """
+        一条微信消息的最终回答：AI 优先，失败回退到关键词指令。
+
+        顺序：
+          1. 确定性指令 / 斜杠命令 → 直接 ``_dispatch``（不能让 Agent 把 ``/订阅 1`` 当自然语言）
+          2. AI 开关打开 → ``_ai_answer``；拿到有效回答就直接回
+          3. AI 关掉 / 超时 / 报错 / 空回答 → ``_dispatch``（关键词搜索、翻页、订阅…）
+        """
+        text = (content or "").strip()
+        if self._ai_first and not self._is_command(text):
+            reply = self._ai_answer(talker, text)
+            if reply:
+                return reply
+        return self._dispatch(talker, text)
+
+    def _is_command(self, content: str) -> bool:
+        """
+        这条消息是不是「确定性指令」（不走 AI）。
+
+        斜杠命令一律算；帮助/状态/翻页/订阅/取消/推送也算。
+        「搜索 星际穿越」算命令（要保住带序号的列表，才能「订阅 1」），
+        但「搜一下星际穿越」后面的自然是自然语言，交给 AI。
+        """
+        text = (content or "").strip()
+        if not text:
+            return True
+        if text.startswith("/"):
+            return True
+        lowered = text.lower()
+        if lowered in ("帮助", "help", "?", "？", "菜单", "状态", "status", "stat", "情况"):
+            return True
+        if _RE_AI_RESET.match(text):
+            return True
+        if _RE_NEXT_PAGE.match(text) or _RE_PREV_PAGE.match(text) or _RE_GOTO_PAGE.match(text):
+            return True
+        if _RE_CANCEL.match(text) or _RE_PUSH.match(text):
+            return True
+        if _RE_SUB_INDEX.match(text) or _RE_SUB_TEXT.match(text):
+            return True
+        match = _RE_SEARCH.match(text)
+        if match:
+            keyword = match.group(1).strip()
+            return not keyword.startswith(_NATURAL_SEARCH_PREFIXES)
+        return False
+
+    def _ai_endpoint(self) -> str:
+        """OpenAI 兼容端点地址：配置优先，否则打宿主自己（插件就在 MP 进程里）。"""
+        base = (self._ai_base_url or "").strip().rstrip("/")
+        if not base:
+            _, port = self._host_credential()
+            base = f"http://127.0.0.1:{port}"
+        if base.endswith("/chat/completions"):
+            return base
+        if base.endswith("/v1"):
+            return base + "/chat/completions"
+        if base.endswith("/api/v1"):
+            return base + "/openai/v1/chat/completions"
+        return base + _AI_OPENAI_PATH
+
+    def _ai_credential(self) -> str:
+        """Bearer 令牌：配置里给了就用配置的，否则用宿主自己的 API_TOKEN。"""
+        if self._ai_token:
+            return self._ai_token
+        token, _ = self._host_credential()
+        return token
+
+    def _ai_ready(self) -> Tuple[bool, str]:
+        """AI 现在能不能用（只看配置，不发请求）。返回 (可用, 原因)。"""
+        if not self._ai_first:
+            return False, "AI 优先已关闭"
+        if not self._ai_credential():
+            return False, "拿不到宿主 API_TOKEN"
+        return True, ""
+
+    def _ai_messages(self, talker: str) -> List[Dict[str, str]]:
+        """取该会话最近的对话上下文（最多 aiHistory 轮）。"""
+        if self._ai_history <= 0:
+            return []
+        raw = self.get_data(f"aihist_{self._cache_key(talker)}")
+        if not isinstance(raw, list):
+            return []
+        messages: List[Dict[str, str]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("role")
+            content = entry.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content:
+                messages.append({"role": role, "content": content})
+        return messages[-2 * self._ai_history :]
+
+    def _remember_ai_turn(self, talker: str, question: str, answer: str) -> None:
+        """把一轮问答写进该会话的上下文（按 talker 隔离，只留最近 aiHistory 轮）。"""
+        if self._ai_history <= 0:
+            return
+        history = self._ai_messages(talker)
+        history.append({"role": "user", "content": (question or "")[:500]})
+        history.append({"role": "assistant", "content": (answer or "")[:1500]})
+        self.save_data(
+            f"aihist_{self._cache_key(talker)}", history[-2 * self._ai_history :]
+        )
+
+    def _clear_ai_history(self, talker: str) -> None:
+        """清掉某会话的 AI 上下文（「清空对话」）。"""
+        try:
+            self.save_data(f"aihist_{self._cache_key(talker)}", [])
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 清空 AI 上下文失败：{error!r}")
+
+    def _ai_answer(self, talker: str, content: str) -> Optional[str]:
+        """
+        问一次 MoviePilot 智能助手；失败一律返回 None（调用方回退到关键词逻辑）。
+
+        走 ``/api/v1/openai/v1/chat/completions`` + ``stream=true``：
+        宿主 stream=false 那条分支是坏的（返回「未获得有效回复。」、usage.prompt_tokens=0），
+        只有 SSE 增量这条路能真跑起 Agent。
+        """
+        ready, reason = self._ai_ready()
+        if not ready:
+            logger.debug(f"{self.plugin_name} AI 不可用（{reason}），走关键词")
+            return None
+
+        messages: List[Dict[str, str]] = [{"role": "system", "content": _AI_SYSTEM_PROMPT}]
+        messages.extend(self._ai_messages(talker))
+        messages.append({"role": "user", "content": content})
+
+        payload = {
+            "model": self._ai_model,
+            "messages": messages,
+            "stream": True,
+        }
+        started = time.monotonic()
+        try:
+            status, lines = self._ai_stream(
+                self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout
+            )
+        except Exception as error:  # noqa: BLE001 - AI 出什么问题都不能让 /inbox 挂住
+            logger.warning(
+                f"{self.plugin_name} AI 请求失败，回退关键词：{type(error).__name__}: {error}"
+            )
+            return None
+
+        if status and status >= 400:
+            logger.warning(f"{self.plugin_name} AI 端点返回 HTTP {status}，回退关键词")
+            return None
+
+        raw = self._ai_collect(lines)
+        elapsed = time.monotonic() - started
+        text = self._plain_text(raw, _AI_TEXT_LIMIT)
+        if not text or text.strip() in _AI_INVALID_REPLIES:
+            logger.warning(
+                f"{self.plugin_name} AI 回答为空（{len(lines)} 行 / {elapsed:.1f}s），回退关键词"
+            )
+            return None
+
+        logger.info(
+            f"{self.plugin_name} AI 回答 {len(text)} 字 / {elapsed:.1f}s（{len(lines)} 行 SSE）"
+        )
+        self._remember_ai_turn(talker, content, text)
+        return text
+
+    def _ai_stream(
+        self,
+        url: str,
+        token: str,
+        payload: Dict[str, Any],
+        timeout: float,
+    ) -> Tuple[int, List[str]]:
+        """
+        发一次流式请求，返回 (HTTP 状态, SSE 原始行)。
+
+        总超时由 deadline 自己控制（socket 超时只覆盖单次读），
+        读到一半断开就把已经拿到的行返回，让上面的拼接逻辑决定够不够用。
+        """
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "text/event-stream",
+        }
+        deadline = time.monotonic() + max(1.0, float(timeout or 20))
+        lines: List[str] = []
+
+        try:
+            import requests
+        except ImportError:  # pragma: no cover - 宿主一定有 requests
+            requests = None  # type: ignore[assignment]
+
+        if requests is not None:
+            timeout_pair = (min(5.0, max(1.0, float(timeout or 20))), max(1.0, float(timeout or 20)))
+            response = requests.post(
+                url, data=body, headers=headers, timeout=timeout_pair, stream=True
+            )
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status >= 400:
+                self._close_response(response)
+                return status, []
+            lines = self._read_sse_lines(response, deadline)
+            self._close_response(response)
+            return status, lines
+
+        # 没有 requests 的环境：标准库兜底，逐行读同样受 deadline 约束
+        import urllib.error
+        import urllib.request
+
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=float(timeout or 20)) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                lines = self._read_sse_lines(response, deadline)
+                return status, lines
+        except urllib.error.HTTPError as error:
+            return int(getattr(error, "code", 0) or 0), []
+        except Exception as error:  # noqa: BLE001
+            if lines:
+                logger.warning(f"{self.plugin_name} AI 流读取中断，用已收到的内容：{error!r}")
+                return 200, lines
+            raise
+
+    @staticmethod
+    def _read_sse_lines(response: Any, deadline: float) -> List[str]:
+        """逐行读 SSE；超过 deadline 或读失败就带着已经拿到的行收工。"""
+        lines: List[str] = []
+        # requests 用 iter_lines()；标准库的响应对象本身可迭代，直接兜底
+        iterator = getattr(response, "iter_lines", None)
+        stream = iterator() if callable(iterator) else response
+        try:
+            for raw in stream:
+                if time.monotonic() > deadline:
+                    logger.warning("WxMovieBot AI 响应超时，使用已收到的部分内容")
+                    break
+                if raw is None:
+                    continue
+                if isinstance(raw, bytes):
+                    text = raw.decode("utf-8", "ignore")
+                else:
+                    text = str(raw)
+                if text:
+                    lines.append(text)
+        except Exception as error:  # noqa: BLE001 - 读流中断不算致命
+            logger.warning(f"WxMovieBot AI 流读取中断：{error!r}")
+        return lines
+
+    @staticmethod
+    def _close_response(response: Any) -> None:
+        """尽量把连接还回去（requests 的 response 可能没有 close）。"""
+        closer = getattr(response, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _ai_collect(lines: List[str]) -> str:
+        """
+        把 SSE 行拼成回答文本：``data: {json}`` 取 ``choices[0].delta.content``。
+
+        同时兼容 ``message.content``（少数实现不分增量）和裸文本行（非 SSE 的兜底）。
+        """
+        buffer: List[str] = []
+        seen_full = False
+        for line in lines or []:
+            text = (line or "").strip()
+            if not text:
+                continue
+            if text.startswith("data:"):
+                text = text[5:].strip()
+            if not text or text == "[DONE]":
+                if text == "[DONE]":
+                    break
+                continue
+            if text.startswith(":"):  # SSE 注释/心跳
+                continue
+            try:
+                chunk = json.loads(text)
+            except (ValueError, TypeError):
+                # 不是 JSON：只有当整个流都没法解析时才当成裸文本
+                if not buffer:
+                    buffer.append(text)
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            choices = chunk.get("choices")
+            if not isinstance(choices, list):
+                continue
+            for choice in choices:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                piece = None
+                if isinstance(delta, dict):
+                    piece = delta.get("content")
+                if not piece:
+                    message = choice.get("message")
+                    if isinstance(message, dict) and not seen_full:
+                        piece = message.get("content")
+                        seen_full = True
+                if isinstance(piece, str) and piece:
+                    buffer.append(piece)
+        return "".join(buffer)
+
+    @classmethod
+    def _plain_text(cls, text: str, limit: int = _AI_TEXT_LIMIT) -> str:
+        """
+        Markdown → 微信能看的纯文本。
+
+        去标题井号、引用符号、粗体/斜体/行内代码、代码块围栏、图片；
+        表格行改成 ``· 单元格｜单元格``，丢掉 ``|---|---|`` 分隔行；链接保留文字。
+        最后裁到 ``limit`` 字，超出加一句提示。
+        """
+        if not text:
+            return ""
+        raw = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        rows = raw.split("\n")
+        output: List[str] = []
+        for index, line in enumerate(rows):
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                continue
+            if not stripped:
+                output.append("")
+                continue
+            if cls._is_table_separator(stripped):
+                continue
+            if stripped.startswith("|") and stripped.count("|") >= 2:
+                # 紧跟 ``|---|---|`` 的那一行是表头（只有列名），丢掉，别在微信里当噪声
+                following = rows[index + 1].strip() if index + 1 < len(rows) else ""
+                if cls._is_table_separator(following):
+                    continue
+                cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+                cells = [cell for cell in cells if cell and not cls._is_table_separator(cell)]
+                if cells:
+                    output.append("· " + "｜".join(cells))
+                continue
+            line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)  # 标题
+            line = re.sub(r"^\s*>+\s?", "", line)  # 引用
+            line = re.sub(r"^\s*[-*+]\s+", "· ", line)  # 无序列表
+            line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)  # 图片
+            line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1（\2）", line)  # 链接
+            line = line.replace("**", "").replace("__", "").replace("`", "")
+            line = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", line)  # 斜体
+            line = re.sub(r"^\s*-{3,}\s*$", "", line)  # 分隔线
+            output.append(line.rstrip())
+
+        text_out = re.sub(r"\n{3,}", "\n\n", "\n".join(output)).strip()
+        if limit and len(text_out) > limit:
+            text_out = text_out[:limit].rstrip() + "…（内容较长，已截断）"
+        return text_out
+
+    @staticmethod
+    def _is_table_separator(text: str) -> bool:
+        """``|---|:--:|`` 这种表格分隔行。"""
+        candidate = (text or "").strip()
+        if len(candidate) < 3 or "-" not in candidate:
+            return False
+        return bool(re.fullmatch(r"\|?[\s:|-]+\|?", candidate))
+
+    def _ai_status_text(self) -> str:
+        """状态页/命令里的一行 AI 摘要。"""
+        if not self._ai_first:
+            return "关闭（全部走关键词）"
+        ready, reason = self._ai_ready()
+        state = f"开启 → {self._ai_model}，超时 {self._ai_timeout}s，上下文 {self._ai_history} 轮"
+        if not ready:
+            state += f"（未就绪：{reason}）"
+        return state
+
+    def _ai_health(self, timeout: float = 3.0) -> Dict[str, Any]:
+        """探一下 /api/v1/openai/v1/models，给 /ping 和状态用；失败只记日志。"""
+        token = self._ai_credential()
+        if not token:
+            return {"ok": False, "error": "拿不到宿主 API_TOKEN"}
+        url = self._ai_endpoint()
+        models_url = url.replace("/chat/completions", "/models")
+        try:
+            import requests
+
+            response = requests.get(
+                models_url,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=max(1.0, float(timeout)),
+            )
+            if int(getattr(response, "status_code", 0) or 0) >= 400:
+                return {"ok": False, "error": f"HTTP {response.status_code}"}
+            payload = response.json()
+            model_id = payload.get("id") if isinstance(payload, dict) else None
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                first = payload["data"][0] if payload["data"] else {}
+                model_id = model_id or (first.get("id") if isinstance(first, dict) else None)
+            return {"ok": True, "model": model_id or self._ai_model}
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} AI 健康检查失败：{error!r}")
+            return {"ok": False, "error": self._friendly_error(error)}
+
     # ------------------------------------------------------------------ 指令分发
 
     def _dispatch(self, talker: str, content: str) -> str:
-        """把一条微信文本路由到具体动作。"""
-        lowered = content.lower()
+        """
+        把一条微信文本路由到具体动作。
+
+        斜杠命令（``/订阅 1``、``/状态``）先去掉斜杠再匹配；斜杠开头但匹配不上时
+        回帮助提示，而不是把整串当片名去搜。
+        """
+        raw = (content or "").strip()
+        slash = raw.startswith("/")
+        command = raw[1:].strip() if slash else raw
+        lowered = command.lower()
 
         if lowered in ("帮助", "help", "?", "？", "菜单"):
             return HELP_TEXT
 
+        if _RE_AI_RESET.match(command):
+            self._clear_ai_history(talker)
+            return "这个会话的 AI 上下文已清空。"
+
         if lowered in ("状态", "status", "stat", "情况"):
             return self._status()
 
-        if _RE_NEXT_PAGE.match(content):
+        if _RE_NEXT_PAGE.match(command):
             return self._turn_page(talker, 1)
 
-        if _RE_PREV_PAGE.match(content):
+        if _RE_PREV_PAGE.match(command):
             return self._turn_page(talker, -1)
 
-        match = _RE_GOTO_PAGE.match(content)
+        match = _RE_GOTO_PAGE.match(command)
         if match:
             return self._goto_page(talker, int(match.group(1)))
 
-        match = _RE_CANCEL.match(content)
+        match = _RE_CANCEL.match(command)
         if match:
             return self._cancel(talker, match.group(1).strip())
 
-        match = _RE_PUSH.match(content)
+        match = _RE_PUSH.match(command)
         if match:
             return self._push_command(talker, match.group(1).strip())
 
-        match = _RE_SUB_INDEX.match(content)
+        match = _RE_SUB_INDEX.match(command)
         if match:
             return self._subscribe_by_index(talker, int(match.group(1)))
 
-        match = _RE_SUB_TEXT.match(content)
+        match = _RE_SUB_TEXT.match(command)
         if match:
             return self._subscribe_by_text(talker, match.group(1).strip())
 
-        match = _RE_SEARCH.match(content)
+        match = _RE_SEARCH.match(command)
         if match:
-            return self._search(talker, match.group(1).strip())
+            return self._search(talker, self._strip_natural_prefix(match.group(1).strip()))
+
+        if slash:
+            return f"不认识的指令：{raw}\n\n{HELP_TEXT}"
 
         # 没有指令前缀：当成直接搜索，微信里少打几个字
-        return self._search(talker, content)
+        return self._search(talker, command)
 
     # ------------------------------------------------------------------ 搜索 / 翻页
 
@@ -1266,6 +2156,348 @@ class WxMovieBot(_PluginBase):
                 return len(value)
         return 0
 
+    # ------------------------------------------------------------------ 名片消息
+
+    def _handle_card(self, data: Dict[str, Any], talker: str) -> Optional[str]:
+        """
+        名片消息（WxBridge ``type=42``）。
+
+        返回 ``None`` = 不是名片，交给正常流程；返回字符串 = 已经答完。
+        名片正文是一段 ``<msg username=.. nickname=.. alias=.. />`` XML，
+        **绝不能**当片名搜，也**不能**塞给 AI 让它猜（那等于让模型读 XML）。
+        """
+        card = self._card_of(data)
+        if card is None:
+            return None
+        user, nick, alias = card
+        if not (user or nick or alias):
+            # 连兜底都取不到标识：交给后面「看不出具体内容」那一步，仍然不进搜索、不进 AI
+            return None
+        label = nick or alias or user or "（无备注名片）"
+        accounts = {account.lower() for account in self._media_accounts}
+        matched = bool(accounts) and any(
+            value and value.lower() in accounts for value in (user, nick, alias)
+        )
+        self._remember_card(talker, user, nick, alias, matched)
+
+        if matched:
+            return (
+                f"收到「{label}」的名片，这个号在媒体账号库里，已记下。\n"
+                "想按它找片就直接发「搜索 片名」。"
+            )
+        extra_bits: List[str] = []
+        if alias and alias != nick:
+            extra_bits.append(f"公众号 {alias}")
+        if user and user != nick:
+            extra_bits.append(user)
+        extra = f"（{'，'.join(extra_bits)}）" if extra_bits else ""
+        return (
+            f"收到名片「{label}」{extra}。\n"
+            "这个号还不在媒体账号库里；要用它找片的话，把它加进插件配置的「媒体账号」"
+            "（多个用逗号分隔），或者直接发「搜索 片名」。"
+        )
+
+    @classmethod
+    def _card_of(cls, data: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+        """
+        判断是不是名片，并取出 ``(wxid, 昵称, 别名)``；不是名片返回 None。
+
+        判据只看 ``type == 42``：真实名片正文里不一定有 ASCII 的 "card" 字样
+        （``percard`` 只有企业号才有），按字面认会漏掉正常名片。
+        ``cardUser`` / ``cardNick`` / ``cardAlias`` 是并行字段，优先用它们，
+        取不到再从 XML 里抠 ``username`` / ``nickname`` / ``alias``。
+        """
+        if not isinstance(data, dict):
+            return None
+        try:
+            msg_type = int(data.get("type") or 0)
+        except (TypeError, ValueError):
+            return None
+        if msg_type != 42:
+            return None
+        content = str(data.get("content") or "")
+        user = str(data.get("cardUser") or data.get("card_user") or "").strip()
+        nick = str(data.get("cardNick") or data.get("card_nick") or "").strip()
+        alias = str(data.get("cardAlias") or data.get("card_alias") or "").strip()
+        if not user:
+            user = cls._xml_field(content, "username")
+        if not nick:
+            nick = cls._xml_field(content, "nickname")
+        if not alias:
+            alias = cls._xml_field(content, "alias")
+        return user, nick, alias
+
+    @staticmethod
+    def _xml_field(content: str, name: str) -> str:
+        """从名片 XML 里取一个属性值（``username="wxid_x"``），取不到给空串。"""
+        match = re.search(
+            rf"{re.escape(name)}\s*=\s*[\"']([^\"']*)[\"']", content or "", re.IGNORECASE
+        )
+        return match.group(1).strip() if match else ""
+
+    @classmethod
+    def _is_unreadable_payload(cls, data: Dict[str, Any]) -> bool:
+        """
+        图片/链接/文件/小程序这类消息的正文是 XML（``<msg>…``），当片名搜没有意义。
+
+        名片已经在上一步被 ``_handle_card`` 摘走了，这里只管剩下的非文本类型。
+        """
+        if not isinstance(data, dict):
+            return False
+        content = str(data.get("content") or "").lstrip()
+        if not content.startswith("<msg"):
+            return False
+        try:
+            msg_type = int(data.get("type") or 0)
+        except (TypeError, ValueError):
+            return False
+        return msg_type not in (0, 1)
+
+    def _remember_card(
+        self, talker: str, user: str, nick: str, alias: str, matched: bool
+    ) -> None:
+        """名片历史留一份，状态页能看到（限长，写失败只记日志）。"""
+        try:
+            raw = self.get_data("cards")
+            cards = raw if isinstance(raw, list) else []
+            cards.append(
+                {
+                    "talker": talker,
+                    "user": user,
+                    "nick": nick,
+                    "alias": alias,
+                    "matched": bool(matched),
+                    "ts": int(time.time()),
+                }
+            )
+            self.save_data("cards", cards[-_MAX_CARD_HISTORY:])
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 记录名片失败：{error!r}")
+
+    # ------------------------------------------------------------------ 微信桥（WxBridge）管理
+
+    def _load_bridge(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        读微信桥配置快照。
+
+        配置项（``bridge_*``）是宿主侧真身；``version``/``cmds``/``stats`` 是下发状态，
+        WxBridge 只在 ``version`` 变大时才应用配置，所以版本号必须单调递增。
+        """
+        saved = self.get_data("wxbridge")
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        state: Dict[str, Any] = {}
+        try:
+            state["version"] = int(saved.get("version") or 0)
+        except (TypeError, ValueError):
+            state["version"] = 0
+        state.update(self._bridge_from_config(config or {}))
+        cmds = saved.get("cmds")
+        state["cmds"] = (
+            [cmd for cmd in cmds if isinstance(cmd, dict)][-_MAX_BRIDGE_CMDS:]
+            if isinstance(cmds, list)
+            else []
+        )
+        stats = saved.get("stats")
+        state["stats"] = dict(stats) if isinstance(stats, dict) else {}
+        try:
+            state["lastReportAt"] = int(saved.get("lastReportAt") or 0)
+        except (TypeError, ValueError):
+            state["lastReportAt"] = 0
+        return state
+
+    @classmethod
+    def _bridge_from_config(cls, config: Dict[str, Any]) -> Dict[str, Any]:
+        """插件设置项 → WxBridge 的 properties 键。"""
+        return {
+            "enabled": cls._as_bool(config.get("bridge_enabled"), True),
+            "autoReply": cls._as_bool(config.get("bridge_auto_reply"), True),
+            "whitelist": str(config.get("bridge_whitelist") or "").strip(),
+            "groupAtOnly": cls._as_bool(config.get("bridge_group_at_only"), False),
+            "atNames": str(config.get("bridge_at_names") or "").strip(),
+            "aiFirst": cls._as_bool(config.get("ai_first", config.get("aiFirst")), True),
+        }
+
+    def _bridge_state(self) -> Dict[str, Any]:
+        """保证 ``self._bridge`` 是个可用的 dict（插件刚实例化时也能用）。"""
+        if not isinstance(self._bridge, dict) or "version" not in self._bridge:
+            self._bridge = self._load_bridge(self._plugin_config or {})
+        if not isinstance(self._bridge.get("cmds"), list):
+            self._bridge["cmds"] = []
+        return self._bridge
+
+    def _bridge_stats(self) -> Dict[str, Any]:
+        """消息统计：WxBridge 侧也会回报自己那份，这里存插件视角的。"""
+        state = self._bridge_state()
+        stats = state.get("stats")
+        if not isinstance(stats, dict):
+            stats = {}
+        stats.setdefault("handled", 0)
+        stats.setdefault("sent", 0)
+        stats.setdefault("failed", 0)
+        stats.setdefault("lastMsgTs", 0)
+        stats.setdefault("lastTalker", "")
+        state["stats"] = stats
+        return stats
+
+    def _save_bridge(self) -> None:
+        """落盘；失败只记日志，不影响回复。"""
+        try:
+            self.save_data("wxbridge", self._bridge_state())
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 保存微信桥配置失败：{error!r}")
+
+    def _bump_bridge(self, reason: str) -> int:
+        """版本号 +1 并落盘（WxBridge 只在版本变大时重写配置）。"""
+        state = self._bridge_state()
+        try:
+            state["version"] = int(state.get("version") or 0) + 1
+        except (TypeError, ValueError):
+            state["version"] = 1
+        logger.info(f"{self.plugin_name} 微信桥 version → {state['version']}（{reason}）")
+        self._save_bridge()
+        return int(state["version"])
+
+    def _bridge_apply(self, changes: Dict[str, Any]) -> Dict[str, Any]:
+        """把 ``/wxbridge/config`` 的改动写进快照，并同步回插件设置（表单能看到）。"""
+        state = self._bridge_state()
+        applied: Dict[str, Any] = {}
+        for key in _BRIDGE_KEYS:
+            if key not in changes:
+                continue
+            value = changes[key]
+            if key in ("enabled", "autoReply", "groupAtOnly", "aiFirst"):
+                state[key] = self._as_bool(value, bool(state.get(key)))
+            else:
+                state[key] = str(value or "").strip()
+            applied[key] = state[key]
+        if "aiFirst" in applied:
+            self._ai_first = bool(applied["aiFirst"])
+        if applied:
+            self._persist_bridge_config(applied)
+        return applied
+
+    def _persist_bridge_config(self, applied: Dict[str, Any]) -> None:
+        """合同字段 → 插件设置键，走宿主 update_config，重启后不丢。"""
+        mapping = {
+            "enabled": "bridge_enabled",
+            "autoReply": "bridge_auto_reply",
+            "whitelist": "bridge_whitelist",
+            "groupAtOnly": "bridge_group_at_only",
+            "atNames": "bridge_at_names",
+            "aiFirst": "ai_first",
+        }
+        config = dict(self._plugin_config or {})
+        for key, value in applied.items():
+            target = mapping.get(key)
+            if target:
+                config[target] = value
+        self._plugin_config = config
+        updater = getattr(self, "update_config", None)
+        if callable(updater):
+            try:
+                updater(config)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 回写插件设置失败：{error!r}")
+
+    def _bridge_payload(self) -> Dict[str, Any]:
+        """``GET /wxbridge/config`` 的 data：合同字段 + 待发队列。"""
+        state = self._bridge_state()
+        payload: Dict[str, Any] = {"version": int(state.get("version") or 0)}
+        for key in _BRIDGE_KEYS:
+            payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
+        payload["commands"] = [dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+        return payload
+
+    def _bridge_enqueue(self, talker: str, content: str) -> Dict[str, Any]:
+        """塞一条待发消息进队列（超过 50 条丢最老的），并让版本号 +1。"""
+        state = self._bridge_state()
+        cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+        stamp = int(time.time())
+        cid = f"c-{stamp}"
+        existing = {cmd.get("id") for cmd in cmds}
+        counter = 1
+        while cid in existing:
+            counter += 1
+            cid = f"c-{stamp}{counter}"
+        command = {"id": cid, "talker": talker, "content": content, "ts": stamp * 1000}
+        cmds.append(command)
+        state["cmds"] = cmds[-_MAX_BRIDGE_CMDS:]
+        version = self._bump_bridge(f"新增待发消息 {cid}")
+        return {"id": cid, "version": version, "pending": len(state["cmds"])}
+
+    def _bridge_report(
+        self,
+        sent: List[Any],
+        failed: List[Any],
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """WxBridge 回报发送结果：把已处理的 id 从队列里删掉，并记统计。"""
+        state = self._bridge_state()
+        done: set = set()
+        for item in list(sent or []) + list(failed or []):
+            if isinstance(item, dict) and item.get("id"):
+                done.add(str(item["id"]))
+            elif isinstance(item, str):
+                done.add(item)
+        before = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+        state["cmds"] = [cmd for cmd in before if str(cmd.get("id")) not in done]
+        removed = len(before) - len(state["cmds"])
+
+        counters = self._bridge_stats()
+        counters["sent"] = int(counters.get("sent") or 0) + len([i for i in (sent or []) if i])
+        counters["failed"] = int(counters.get("failed") or 0) + len([i for i in (failed or []) if i])
+        if isinstance(stats, dict):
+            for key in ("handled", "lastMsgTs", "groupAtOnly"):
+                if key in stats:
+                    counters[key] = stats[key]
+            if "groupAtOnly" in stats:
+                state["groupAtOnly"] = self._as_bool(stats["groupAtOnly"], state.get("groupAtOnly"))
+        state["lastReportAt"] = int(time.time())
+        self._save_bridge()
+        return {
+            "removed": removed,
+            "pending": len(state["cmds"]),
+            "version": int(state.get("version") or 0),
+        }
+
+    def _bridge_status(self) -> Dict[str, Any]:
+        """``GET /wxbridge/status``：配置 + 待发数 + 最近回报 + 统计。"""
+        state = self._bridge_state()
+        stats = self._bridge_stats()
+        payload = self._bridge_payload()
+        payload.pop("commands", None)
+        payload.update(
+            {
+                "pendingCmds": len(state.get("cmds") or []),
+                "lastReportAt": int(state.get("lastReportAt") or 0),
+                "stats": dict(stats),
+                "botUrl": self._bridge_bot_url,
+                "plugin": self.plugin_name,
+                "pluginVersion": self.plugin_version,
+                "mediaAccounts": list(self._media_accounts),
+            }
+        )
+        return payload
+
+    def _note_incoming(self, data: Dict[str, Any], talker: str) -> None:
+        """进来一条消息：插件计数 + 微信桥统计（节流落盘）。"""
+        self._message_count += 1
+        try:
+            ts = int(data.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        stats = self._bridge_stats()
+        stats["handled"] = int(stats.get("handled") or 0) + 1
+        stats["lastMsgTs"] = ts or int(time.time() * 1000)
+        stats["lastTalker"] = talker
+        if self._message_count % 10 == 0:
+            try:
+                self.save_data("message_count", self._message_count)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 保存消息计数失败：{error!r}")
+        if stats["handled"] % 5 == 0:
+            self._save_bridge()
+
     # ------------------------------------------------------------------ 宿主只读查询
 
     def _subscribe_count(self) -> Tuple[Optional[int], str]:
@@ -1432,7 +2664,16 @@ class WxMovieBot(_PluginBase):
             f"已处理消息：{self._message_count} 条",
             f"每页 {self._search_limit} 条，缓存上限 {self._fetch_limit} 条",
             f"微信订阅：{'允许' if self._allow_subscribe else '关闭'}",
+            f"AI 优先：{self._ai_status_text()}",
         ]
+
+        state = self._bridge_state()
+        lines.append(
+            f"微信桥：v{state.get('version', 0)}，"
+            f"{'启用' if state.get('enabled') else '停用'}，"
+            f"待发 {len(state.get('cmds') or [])} 条，"
+            f"群聊只看@{'是' if state.get('groupAtOnly') else '否'}"
+        )
 
         count, source = self._subscribe_count()
         if count is None:
@@ -1447,6 +2688,43 @@ class WxMovieBot(_PluginBase):
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ 小工具
+
+    @staticmethod
+    def _as_bool(value: Any, default: bool = False) -> bool:
+        """各种来源的布尔值（Vuetify 给 bool，配置文件里可能是 "true"/"1"/"开"）。"""
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "y", "on", "开", "启用"):
+            return True
+        if text in ("0", "false", "no", "n", "off", "关", "关闭"):
+            return False
+        return default
+
+    @staticmethod
+    def _split_accounts(raw: Any) -> Tuple[str, ...]:
+        """「媒体账号」配置：逗号/分号/空白分隔，去重排序。"""
+        if isinstance(raw, (list, tuple, set)):
+            parts = [str(item) for item in raw]
+        else:
+            parts = re.split(r"[,，;；\s]+", str(raw or ""))
+        return tuple(sorted({part.strip() for part in parts if part and part.strip()}))
+
+    @staticmethod
+    def _strip_natural_prefix(keyword: str) -> str:
+        """
+        「搜一下星际穿越」→「星际穿越」。
+
+        AI 超时回退时会走到这条确定性搜索，顺手把口语前缀去掉，
+        免得拿「一下星际穿越」去搜。
+        """
+        text = (keyword or "").strip()
+        stripped = re.sub(r"^(?:一下|一把|一手|个|部|点|下)\s*", "", text)
+        return stripped or text
 
     @staticmethod
     def _cache_key(talker: str) -> str:

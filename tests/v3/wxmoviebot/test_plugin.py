@@ -859,3 +859,577 @@ def test_status_summary_lists_events():
     summary = plugin._notify_summary()
     assert "事件：入库" in summary
     assert "订阅" not in summary
+
+
+# ---------------------------------------------------------------- AI 优先（v1.4.0）
+#
+# 这些用例把宿主 Agent 的 HTTP 请求全打桩：单测不联网、不连宿主，
+# 只验证「AI 优先 + 回退 + 不进搜索」的判断逻辑和 SSE/Markdown 处理。
+
+
+def _ai_plugin(**config):
+    """带 AI 端点配置的插件（ai_token 给了值就不会去读宿主 settings）。"""
+    options = {
+        "ai_first": True,
+        "ai_timeout": 5,
+        "ai_history": 3,
+        "ai_token": "tok",
+        "ai_base_url": "http://127.0.0.1:9",
+    }
+    options.update(config)
+    return _plugin(**options)
+
+
+def _boom(*args, **kwargs):
+    raise AssertionError("这一步不该被执行")
+
+
+def test_ai_first_takes_priority():
+    """自然语言先给 AI，AI 答上来就不再走关键词。"""
+    plugin = _ai_plugin()
+    plugin._ai_answer = lambda talker, content: "AI 说：收到"
+    plugin._dispatch = _boom
+    assert plugin._answer("a", "你好，你是谁") == "AI 说：收到"
+
+
+def test_ai_empty_reply_falls_back_to_keyword():
+    """AI 返回空（None）→ 回退关键词，不能让微信端空手。"""
+    plugin = _ai_plugin()
+    plugin._ai_answer = lambda *args, **kwargs: None
+    plugin._dispatch = lambda talker, content: "关键词结果"
+    assert plugin._answer("a", "星际穿越好看吗") == "关键词结果"
+
+
+def test_ai_switch_off_goes_straight_to_dispatch():
+    """aiFirst 关掉后连请求都不发。"""
+    plugin = _ai_plugin(ai_first=False)
+    plugin._ai_answer = _boom
+    plugin._dispatch = lambda talker, content: "关键词"
+    assert plugin._answer("a", "你好") == "关键词"
+
+
+def test_slash_command_skips_ai():
+    """`/订阅 1` 这种必须直接进 dispatch，不能被 agent 当自然语言解释。"""
+    plugin = _ai_plugin(search_limit=6)
+    plugin.save_data(
+        "search_t", {"keyword": "k", "items": _fake_items(3), "page": 1, "page_size": 6}
+    )
+    plugin._do_subscribe = lambda **kwargs: "订阅成功"
+    plugin._ai_answer = _boom
+    assert plugin._answer("t", "/订阅 1") == "订阅成功"
+    plugin._search = _boom
+    assert "不认识的指令" in plugin._answer("t", "/ol xxx")
+
+
+def test_explicit_search_command_skips_ai():
+    """`搜索 星际穿越` 是确定性命令：要保住带序号的列表，才能「订阅 1」。"""
+    plugin = _ai_plugin()
+    plugin._search = lambda talker, keyword: f"搜到:{keyword}"
+    plugin._ai_answer = _boom
+    assert plugin._answer("a", "搜索 星际穿越") == "搜到:星际穿越"
+
+
+def test_natural_language_search_goes_to_ai():
+    """「搜一下星际穿越」后面的自然是自然语言，交给 AI（回退时仍有关键词兜底）。"""
+    plugin = _ai_plugin()
+    plugin._search = lambda talker, keyword: f"搜到:{keyword}"
+    plugin._ai_answer = lambda talker, content: "AI 帮你搜了"
+    assert plugin._is_command("搜一下星际穿越") is False
+    assert plugin._answer("a", "搜一下星际穿越") == "AI 帮你搜了"
+
+
+def test_ai_timeout_falls_back_and_inbox_stays_alive():
+    """AI 超时 → 日志 + 回退；/inbox 依然返回 {"reply": ...}，不 500。"""
+    plugin = _ai_plugin()
+
+    def boom(*args, **kwargs):
+        raise TimeoutError("read timed out")
+
+    plugin._ai_stream = boom
+    plugin._dispatch = lambda talker, content: "回退结果"
+    assert plugin._answer("a", "你好") == "回退结果"
+    assert plugin.api_inbox({"talker": "a", "content": "你好"}) == {"reply": "回退结果"}
+
+
+def test_ai_http_error_falls_back():
+    """端点 4xx/5xx 也算 AI 不可用。"""
+    plugin = _ai_plugin()
+    plugin._ai_stream = lambda *args, **kwargs: (500, [])
+    plugin._dispatch = lambda *args, **kwargs: "回退"
+    assert plugin._answer("a", "你好") == "回退"
+
+
+def test_ai_placeholder_reply_is_rejected():
+    """宿主 stream=false 那条坏路径留下的「未获得有效回复。」要当成 AI 无效。"""
+    plugin = _ai_plugin()
+    plugin._ai_stream = lambda *args, **kwargs: (
+        200,
+        ['data: {"choices":[{"delta":{"content":"未获得有效回复。"}}]}'],
+    )
+    plugin._dispatch = lambda *args, **kwargs: "回退"
+    assert plugin._answer("a", "你好") == "回退"
+
+
+def _install_fake_requests(lines, captured):
+    """把 requests 换成只回一段 SSE 的假模块，返回恢复函数。"""
+
+    class Resp:
+        status_code = 200
+
+        def iter_lines(self):
+            return iter(lines)
+
+        def close(self):
+            return None
+
+    fake = types.ModuleType("requests")
+
+    def fake_post(url, data=None, headers=None, timeout=None, stream=False):
+        captured.update(
+            {
+                "url": url,
+                "headers": headers,
+                "body": json.loads(data.decode("utf-8")),
+                "stream": stream,
+                "timeout": timeout,
+            }
+        )
+        return Resp()
+
+    fake.post = fake_post
+    saved = sys.modules.get("requests")
+    sys.modules["requests"] = fake
+
+    def restore():
+        if saved is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = saved
+
+    return restore
+
+
+def test_ai_stream_parses_sse_and_requests_stream_true():
+    """SSE 增量拼成回答；请求必须带 stream=true + Bearer + 会话上下文。"""
+    plugin = _ai_plugin()
+    plugin._remember_ai_turn("a", "上一句问", "上一句答")
+    lines = [
+        'data: {"choices":[{"delta":{"role":"assistant"}}]}',
+        'data: {"choices":[{"delta":{"content":"**收到**"}}]}',
+        'data: {"choices":[{"delta":{"content":"，马上办"}}]}',
+        "",
+        "data: [DONE]",
+    ]
+    captured = {}
+    restore = _install_fake_requests(lines, captured)
+    try:
+        reply = plugin._ai_answer("a", "你好")
+    finally:
+        restore()
+
+    assert reply == "收到，马上办"  # ** ** 被清掉
+    assert captured["stream"] is True
+    assert captured["headers"]["Authorization"] == "Bearer tok"
+    assert captured["body"]["model"] == "moviepilot-agent"
+    assert captured["body"]["stream"] is True
+    messages = captured["body"]["messages"]
+    assert messages[0]["role"] == "system"
+    assert messages[-1] == {"role": "user", "content": "你好"}
+    assert {"role": "user", "content": "上一句问"} in messages  # 带上了上下文
+    # 成功一轮后上下文里多了一问一答
+    assert plugin._ai_messages("a")[-1] == {"role": "assistant", "content": "收到，马上办"}
+
+
+def test_ai_stream_deadline_uses_partial_content():
+    """流读到一半断了/超时：有内容就用内容，没内容才回退。"""
+    plugin = _ai_plugin()
+
+    class Resp:
+        status_code = 200
+
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"半句"}}]}'
+            raise TimeoutError("read timed out")
+
+        def close(self):
+            return None
+
+    fake = types.ModuleType("requests")
+    fake.post = lambda url, data=None, headers=None, timeout=None, stream=False: Resp()
+    saved = sys.modules.get("requests")
+    sys.modules["requests"] = fake
+    try:
+        assert plugin._ai_answer("a", "你好") == "半句"
+    finally:
+        if saved is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = saved
+
+
+def test_plain_text_strips_markdown_and_truncates():
+    """微信不渲染 markdown：粗体/代码/标题/表格分隔行都要清掉。"""
+    plugin = _plugin()
+    markdown = (
+        "## 结论\n"
+        "**星际穿越** 和 `2014`\n"
+        "\n"
+        "| 片名 | 年份 |\n"
+        "| --- | --- |\n"
+        "| 星际穿越 | 2014 |\n"
+        "- 诺兰执导\n"
+        "> 引用一句"
+    )
+    text = plugin._plain_text(markdown)
+    assert "##" not in text and "**" not in text and "`" not in text
+    assert "| --- |" not in text and "|---" not in text
+    assert "· 星际穿越｜2014" in text
+    assert "· 诺兰执导" in text
+    assert "> " not in text
+
+    long_text = plugin._plain_text("啊" * 1000, 100)
+    assert long_text.endswith("…（内容较长，已截断）")
+    assert len(long_text) < 160
+    assert plugin._plain_text("") == ""
+
+
+def test_ai_history_per_talker_and_limited():
+    """上下文按 talker 隔离，并且只留最近 aiHistory 轮。"""
+    plugin = _ai_plugin(ai_history=2)
+    for index in range(5):
+        plugin._remember_ai_turn("a", f"问{index}", f"答{index}")
+    messages = plugin._ai_messages("a")
+    assert len(messages) == 4  # 2 轮 = 4 条
+    assert messages[-1] == {"role": "assistant", "content": "答4"}
+    assert plugin._ai_messages("b") == []
+
+    plugin._clear_ai_history("a")
+    assert plugin._ai_messages("a") == []
+
+
+def test_ai_history_zero_disables_context():
+    """aiHistory=0 表示不带上下文（0 不能被 `or` 吞成默认值）。"""
+    plugin = _ai_plugin(ai_history=0)
+    assert plugin._ai_history == 0
+    plugin._remember_ai_turn("a", "问", "答")
+    assert plugin._ai_messages("a") == []
+
+
+def test_ai_reset_command_clears_context():
+    """「清空对话」清掉本会话上下文，且不走 AI。"""
+    plugin = _ai_plugin()
+    plugin._remember_ai_turn("a", "问", "答")
+    plugin._ai_answer = _boom
+    assert "上下文已清空" in plugin._answer("a", "清空对话")
+    assert plugin._ai_messages("a") == []
+
+
+# ---------------------------------------------------------------- 名片消息
+
+
+def test_card_message_never_hits_search():
+    """type=42 名片：不搜索、不问 AI，回一句人话。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    plugin._dispatch = _boom
+    plugin._ai_answer = _boom
+    reply = plugin.api_inbox(
+        {
+            "talker": "a",
+            "type": 42,
+            "content": '<msg username="wxid_abc" nickname="某某电影" cardtype="1" />',
+            "cardUser": "wxid_abc",
+            "cardNick": "某某电影",
+        }
+    )["reply"]
+    assert "名片" in reply and "某某电影" in reply
+    assert plugin.get_data("cards")[-1]["user"] == "wxid_abc"
+
+
+def test_card_known_media_account_is_recognised():
+    """名片属于「媒体账号」配置里的号 → 认出来并回一句合理的话。"""
+    plugin = _ai_plugin(media_accounts="wxid_abc, 某某影视")
+    reply = plugin.api_inbox(
+        {"talker": "a", "type": 42, "content": "", "cardUser": "wxid_abc", "cardNick": "某某影视"}
+    )["reply"]
+    assert "媒体账号库" in reply
+    assert plugin.get_data("cards")[-1]["matched"] is True
+
+
+REAL_CARD_XML = (
+    '<msg username="wxid_8m8uymiefzxe21" nickname="新萌" alias="index-404" fullpy="新萌" '
+    'shortpy="XM" imagestatus="3" scene="17" province="" city="" sign="" percard="1" sex="1" '
+    'certflag="0" certinfo="" brandIconUrl="" brandHomeUrl="" brandFlags="" regionCode="" '
+    'biznamecardinfo="" brandType="0"/>'
+)
+
+
+def test_card_xml_without_explicit_fields_still_not_searched():
+    """只有 XML、没有 cardUser/cardNick 时也要认出来，不能当片名搜。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    reply = plugin.api_inbox(
+        {"talker": "a", "type": 42, "content": '<msg username="wxid_x" nickname="阿影" cardtype="3" />'}
+    )["reply"]
+    assert "名片" in reply and "阿影" in reply
+
+
+def test_real_card_payload_from_wxbridge():
+    """线上原样名片：type=42 + XML 正文 + 并行字段 cardUser/cardNick/cardAlias。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    plugin._ai_answer = _boom  # 名片绝不能喂给 AI
+    reply = plugin.api_inbox(
+        {
+            "talker": "filehelper",
+            "type": 42,
+            "content": REAL_CARD_XML,
+            "cardUser": "wxid_8m8uymiefzxe21",
+            "cardNick": "新萌",
+            "cardAlias": "index-404",
+            "isSelf": 0,
+            "msgId": 1796896775567,
+            "ts": 1796896776899,
+        }
+    )["reply"]
+    assert "新萌" in reply and "index-404" in reply
+    card = plugin.get_data("cards")[-1]
+    assert card["user"] == "wxid_8m8uymiefzxe21"
+    assert card["alias"] == "index-404"
+    assert card["matched"] is False
+
+
+def test_card_xml_without_parallel_fields_is_parsed():
+    """并行字段缺失时从 XML 抠；判据只看 type，不看正文有没有 'card' 字样。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    reply = plugin.api_inbox(
+        {"talker": "a", "type": 42, "content": REAL_CARD_XML}
+    )["reply"]
+    assert "新萌" in reply
+    assert plugin._card_of({"type": 42, "content": REAL_CARD_XML}) == (
+        "wxid_8m8uymiefzxe21",
+        "新萌",
+        "index-404",
+    )
+
+
+def test_card_without_any_identifier_is_dropped_not_searched():
+    """type=42 但连标识都取不到：不回名片话术，也绝不当片名/喂 AI。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    plugin._ai_answer = _boom
+    assert plugin._card_of({"type": 42, "content": ""}) == ("", "", "")
+    reply = plugin.api_inbox({"talker": "a", "type": 42, "content": "<msg />"})["reply"]
+    assert "看不出具体内容" in reply
+
+
+def test_plain_message_does_not_trigger_card_path():
+    """普通文本不能被误判成名片。"""
+    plugin = _ai_plugin()
+    plugin._search = lambda talker, keyword: f"搜到:{keyword}"
+    assert "<msg" not in plugin.api_inbox({"talker": "a", "content": "星际穿越"})["reply"]
+    assert plugin._card_of({"content": "星际穿越"}) is None
+    # 没有 type=42 的 XML 不是名片（判据是 type，不是正文长相）
+    assert plugin._card_of({"content": '<msg username="x" nickname="y" />'}) is None
+
+
+# ---------------------------------------------------------------- 微信桥管理端点
+
+
+def test_wxbridge_config_get_contract_shape():
+    """GET /wxbridge/config 的字段与 WxBridge 合同一致（version 单调 + commands）。"""
+    plugin = _plugin(
+        bridge_enabled=True,
+        bridge_auto_reply=True,
+        bridge_group_at_only=True,
+        bridge_at_names="あ",
+        bridge_whitelist="filehelper",
+    )
+    data = plugin.api_wxbridge_config_get()["data"]
+    for key in (
+        "version",
+        "enabled",
+        "autoReply",
+        "whitelist",
+        "groupAtOnly",
+        "atNames",
+        "aiFirst",
+        "commands",
+    ):
+        assert key in data, key
+    assert data["groupAtOnly"] is True
+    assert data["atNames"] == "あ"
+    assert data["whitelist"] == "filehelper"
+    assert data["commands"] == []
+    assert isinstance(data["version"], int)
+
+
+def test_wxbridge_send_queues_command_and_bumps_version():
+    """POST /wxbridge/send 生成一条 command，version +1。"""
+    plugin = _plugin()
+    before = plugin.api_wxbridge_config_get()["data"]["version"]
+    out = plugin.api_wxbridge_send({"talker": "filehelper", "content": "今晚有什么新片"})
+    assert out["success"] is True
+    assert out["data"]["version"] > before
+    assert out["data"]["id"].startswith("c-")
+
+    data = plugin.api_wxbridge_config_get()["data"]
+    assert len(data["commands"]) == 1
+    assert data["commands"][0] == {
+        "id": out["data"]["id"],
+        "talker": "filehelper",
+        "content": "今晚有什么新片",
+        "ts": data["commands"][0]["ts"],
+    }
+    # 缺参数不入队、不涨版本
+    version = data["version"]
+    assert plugin.api_wxbridge_send({"talker": ""})["success"] is False
+    assert plugin.api_wxbridge_config_get()["data"]["version"] == version
+
+
+def test_wxbridge_queue_capped_at_50():
+    """队列最多 50 条，超了丢最老的（WxBridge 长期不在线也不能堆爆）。"""
+    plugin = _plugin()
+    for index in range(60):
+        plugin.api_wxbridge_send({"talker": "a", "content": f"m{index}"})
+    commands = plugin.api_wxbridge_config_get()["data"]["commands"]
+    assert len(commands) == 50
+    assert commands[-1]["content"] == "m59"
+    assert commands[0]["content"] == "m10"
+
+
+def test_wxbridge_report_clears_queue_and_stores_stats():
+    """POST /wxbridge/report 把已发/失败的 id 从队列删掉，并记统计。"""
+    plugin = _plugin()
+    first = plugin.api_wxbridge_send({"talker": "a", "content": "1"})["data"]["id"]
+    second = plugin.api_wxbridge_send({"talker": "b", "content": "2"})["data"]["id"]
+    result = plugin.api_wxbridge_report(
+        {
+            "version": 3,
+            "sent": [{"id": first, "ok": True}],
+            "failed": [{"id": second, "ok": False, "error": "no account scope"}],
+            "stats": {"handled": 1345, "lastMsgTs": 1796896700000, "groupAtOnly": True},
+        }
+    )["data"]
+    assert result["removed"] == 2
+    assert result["pending"] == 0
+
+    status = plugin.api_wxbridge_status()["data"]
+    assert status["pendingCmds"] == 0
+    assert status["stats"]["handled"] == 1345
+    assert status["stats"]["sent"] == 1
+    assert status["stats"]["failed"] == 1
+    assert status["lastReportAt"] > 0
+    assert status["groupAtOnly"] is True
+
+
+def test_wxbridge_config_post_bumps_version_and_mirrors_ai_first():
+    """POST /wxbridge/config：改字段 + version +1；aiFirst 同步到运行态。"""
+    plugin = _plugin()
+    before = plugin.api_wxbridge_status()["data"]["version"]
+    out = plugin.api_wxbridge_config_post(
+        {"whitelist": "filehelper,123@chatroom", "groupAtOnly": True}
+    )
+    assert out["success"] is True
+    assert out["data"]["version"] == before + 1
+    assert out["data"]["whitelist"] == "filehelper,123@chatroom"
+    assert plugin._bridge_state()["groupAtOnly"] is True
+
+    plugin.api_wxbridge_config_post({"aiFirst": False})
+    assert plugin._ai_first is False
+
+    # 空 body / 未知字段既不涨版本也不报错
+    version = plugin.api_wxbridge_status()["data"]["version"]
+    assert plugin.api_wxbridge_config_post({})["success"] is False
+    assert plugin.api_wxbridge_status()["data"]["version"] == version
+
+
+def test_wxbridge_status_and_reload():
+    """status 给版本/待发/统计；reload 让版本 +1（模块下一轮就会重读）。"""
+    plugin = _plugin()
+    status = plugin.api_wxbridge_status()["data"]
+    assert status["pendingCmds"] == 0
+    assert status["pluginVersion"] == WxMovieBotRef.plugin_version
+    version = status["version"]
+    assert plugin.api_wxbridge_reload()["data"]["version"] == version + 1
+    assert plugin.api_wxbridge_status()["data"]["version"] == version + 1
+
+
+def test_wxbridge_endpoints_survive_failure():
+    """插件停用/内部异常时 /wxbridge/config 仍然返回合法结构（模块不会当断线）。"""
+    plugin = _plugin()
+    plugin._enabled = False
+    assert plugin.api_wxbridge_config_get()["success"] is True
+
+    plugin._bridge_payload = _boom
+    fallback = plugin.api_wxbridge_config_get()
+    assert fallback["success"] is True
+    assert fallback["data"]["commands"] == []
+    assert "version" in fallback["data"]
+
+
+def test_inbox_updates_bridge_stats():
+    """每条 /inbox 消息都记进微信桥统计（WxBridge 不在线时也能看到活跃度）。"""
+    plugin = _ai_plugin()
+    plugin._ai_answer = lambda *args, **kwargs: None
+    plugin.api_inbox({"talker": "a", "content": "帮助", "ts": 1796896700000})
+    stats = plugin.api_wxbridge_status()["data"]["stats"]
+    assert stats["handled"] == 1
+    assert stats["lastMsgTs"] == 1796896700000
+    assert stats["lastTalker"] == "a"
+
+
+def test_ping_reports_ai_and_bridge():
+    """自检端点带上 AI 与微信桥的状态。"""
+    plugin = _ai_plugin()
+    data = plugin.api_ping().data
+    assert data["ai"]["model"] == "moviepilot-agent"
+    assert data["ai"]["first"] is True
+    assert data["bridge"]["version"] == 0
+    assert data["version"] == WxMovieBotRef.plugin_version
+
+
+def test_ai_fallback_strips_colloquial_search_prefix():
+    """AI 超时回退到关键词搜索时，「搜一下 X」不能拿「一下 X」去搜。"""
+    plugin = _ai_plugin()
+    seen = {}
+
+    def fake_search(talker, keyword):
+        seen["keyword"] = keyword
+        return f"搜到:{keyword}"
+
+    plugin._search = fake_search
+    plugin._ai_answer = lambda *args, **kwargs: None
+    assert plugin._answer("a", "搜一下 星际穿越") == "搜到:星际穿越"
+    assert seen["keyword"] == "星际穿越"
+    assert plugin._strip_natural_prefix("一下三体") == "三体"
+    assert plugin._strip_natural_prefix("个电影 星际穿越") == "电影 星际穿越"
+    assert plugin._strip_natural_prefix("星际穿越") == "星际穿越"
+
+
+def test_link_message_xml_is_not_searched():
+    """链接/文件类消息（type=49 的 <msg> XML）也不该被当片名去搜。"""
+    plugin = _ai_plugin()
+    plugin._search = _boom
+    plugin._ai_answer = _boom
+    reply = plugin.api_inbox(
+        {
+            "talker": "a",
+            "type": 49,
+            "content": '<msg><appmsg><title>某公众号链接</title></appmsg></msg>',
+        }
+    )["reply"]
+    assert "看不出具体内容" in reply
+    # 文本消息（type=1）不受影响
+    plugin._ai_answer = lambda *args, **kwargs: None
+    plugin._search = lambda talker, keyword: f"搜到:{keyword}"
+    assert plugin.api_inbox({"talker": "a", "type": 1, "content": "星际穿越"})["reply"] == "搜到:星际穿越"
+
+
+def test_self_sent_card_is_silent():
+    """自己发出的名片（isSelf=1）回读时直接丢，不回话。"""
+    plugin = _ai_plugin()
+    assert plugin.api_inbox(
+        {"talker": "a", "type": 42, "content": REAL_CARD_XML, "cardUser": "wxid_x", "isSelf": 1}
+    ) == {"reply": ""}
