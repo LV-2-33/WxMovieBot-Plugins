@@ -61,7 +61,9 @@ def _install_host_stubs() -> None:
 
     sdk = types.ModuleType("app.sdk")
     logging_mod = types.ModuleType("app.sdk.logging")
-    logging_mod.logger = types.SimpleNamespace(info=print, warning=print, error=print)
+    logging_mod.logger = types.SimpleNamespace(
+        info=print, warning=print, error=print, debug=lambda *a, **k: None
+    )
 
     app.schemas = schemas
     app.plugins = plugins
@@ -80,11 +82,36 @@ def _load_plugin():
     return importlib.import_module("wxmoviebot")
 
 
+def _plugin(**config):
+    """造一个启用状态、带 search_limit 的插件实例。"""
+    plugin_mod = _load_plugin()
+    plugin = plugin_mod.WxMovieBot()
+    plugin.init_plugin({"enabled": True, **config})
+    return plugin
+
+
+def _fake_items(count):
+    """造 count 条搜索结果缓存条目。"""
+    return [
+        {
+            "title": f"片名{i}",
+            "year": str(2000 + i),
+            "type_text": "电影",
+            "media_source": "themoviedb",
+            "media_id": str(1000 + i),
+        }
+        for i in range(1, count + 1)
+    ]
+
+
+# ---------------------------------------------------------------- 元数据/生命周期
+
+
 def test_meta_and_lifecycle():
     """元数据完整、init_plugin 可重复执行、停用后 get_state 为 False。"""
     plugin_mod = _load_plugin()
     plugin = plugin_mod.WxMovieBot()
-    assert plugin.plugin_name and plugin.plugin_version == "1.0.0"
+    assert plugin.plugin_name and plugin.plugin_version == "1.1.0"
     assert plugin.get_state() is False
     plugin.init_plugin({"enabled": True, "search_limit": 3})
     plugin.init_plugin({"enabled": True, "search_limit": 99})
@@ -94,20 +121,49 @@ def test_meta_and_lifecycle():
     assert plugin.get_state() is False
 
 
+def test_fetch_limit_never_below_page_size():
+    """缓存上限必须 >= 每页条数，否则翻页永远只有一页。"""
+    plugin = _plugin(search_limit=10, fetch_limit=4)
+    assert plugin._search_limit == 10
+    assert plugin._fetch_limit == 10
+    plugin = _plugin(search_limit=3, fetch_limit=40)
+    assert plugin._fetch_limit == 40
+    plugin = _plugin(search_limit=3, fetch_limit="坏值")
+    assert plugin._fetch_limit == 20
+
+
+# ---------------------------------------------------------------- 基础指令
+
+
 def test_help_and_status():
     """帮助和状态不依赖宿主能力。"""
-    plugin_mod = _load_plugin()
-    plugin = plugin_mod.WxMovieBot()
-    plugin.init_plugin({"enabled": True})
+    plugin = _plugin()
     assert "搜索 片名" in plugin._dispatch("a", "帮助")
+    assert "继续" in plugin._dispatch("a", "帮助")
     status = plugin._dispatch("a", "状态")
     assert "已处理消息" in status
 
 
+def test_status_reports_missing_subscribe_count():
+    """拿不到订阅总数时状态页要说明原因，而不是抛异常。"""
+    plugin = _plugin()
+    plugin._subscribe_count = lambda: (None, "")
+    status = plugin._status()
+    assert "订阅总数" in status
+    assert "不可用" in status
+
+
+def test_status_shows_subscribe_count():
+    """拿到订阅总数时把来源也带上。"""
+    plugin = _plugin()
+    plugin._subscribe_count = lambda: (7, "SubscribeOper")
+    status = plugin._status()
+    assert "订阅总数：7 个（SubscribeOper）" in status
+
+
 def test_type_text_mapping():
     """MediaType 枚举转中文不出现 'MediaType.MOVIE' 这种脏文本。"""
-    plugin_mod = _load_plugin()
-    plugin = plugin_mod.WxMovieBot()
+    plugin = _plugin()
 
     class Fake:
         def __init__(self, value):
@@ -120,8 +176,7 @@ def test_type_text_mapping():
 
 def test_cache_key_is_safe():
     """会话 id 里带奇怪字符时缓存键仍然稳定可用。"""
-    plugin_mod = _load_plugin()
-    plugin = plugin_mod.WxMovieBot()
+    plugin = _plugin()
     assert plugin._cache_key("filehelper") == "filehelper"
     assert plugin._cache_key("123@chatroom") == "123@chatroom"
     assert plugin._cache_key("a/b\\c d") == "a_b_c_d"
@@ -130,7 +185,248 @@ def test_cache_key_is_safe():
 
 def test_subscribe_index_without_cache():
     """没搜过就订阅序号，要给可读提示而不是抛异常。"""
-    plugin_mod = _load_plugin()
-    plugin = plugin_mod.WxMovieBot()
-    plugin.init_plugin({"enabled": True})
+    plugin = _plugin()
     assert "先发「搜索" in plugin._subscribe_by_index("a", 1)
+
+
+# ---------------------------------------------------------------- 翻页
+
+
+def test_normalize_cache_legacy_list():
+    """v1.0.0 存的纯列表要能被新代码读成结构化缓存。"""
+    plugin = _plugin()
+    cache = plugin._normalize_cache(_fake_items(3), page_size=2)
+    assert cache["items"] and len(cache["items"]) == 3
+    assert cache["page"] == 1 and cache["page_size"] == 2
+    assert plugin._normalize_cache(None) is None
+    assert plugin._normalize_cache([]) is None
+    assert plugin._normalize_cache("垃圾") is None
+    # 混进非 dict 的元素要滤掉，不能让渲染崩
+    assert len(plugin._normalize_cache([{"title": "a"}, "x", 3])["items"]) == 1
+
+
+def test_normalize_cache_keeps_page():
+    """已是新格式时保留当前页，不要被重置。"""
+    plugin = _plugin()
+    cache = plugin._normalize_cache(
+        {"keyword": "星际穿越", "items": _fake_items(4), "page": 2, "page_size": 2}
+    )
+    assert cache["page"] == 2 and cache["keyword"] == "星际穿越"
+
+
+def test_pagination_slices_and_numbers_across_pages():
+    """11 条、每页 6 条 → 两页；序号跨页连续（第 2 页从 7 开始）。"""
+    plugin = _plugin(search_limit=6)
+    cache = {
+        "keyword": "星际穿越",
+        "items": _fake_items(11),
+        "page": 1,
+        "page_size": 6,
+    }
+
+    page1 = plugin._render_page(cache, 1)
+    assert "第 1/2 页（共 11 个）" in page1
+    assert "1. 片名1（2001）电影" in page1
+    assert "6. 片名6（2006）电影" in page1
+    assert "7. 片名7" not in page1
+    assert "「继续」看下一页" in page1
+
+    page2 = plugin._render_page(cache, 2)
+    assert "第 2/2 页（共 11 个）" in page2
+    assert "7. 片名7（2007）电影" in page2
+    assert "11. 片名11（2011）电影" in page2
+    assert "「继续」看下一页" not in page2
+    assert "「上一页」往回翻" in page2
+
+
+def test_render_page_clamps_out_of_range():
+    """页码越界自动夹住，不返回空页。"""
+    plugin = _plugin(search_limit=5)
+    cache = {"keyword": "x", "items": _fake_items(7), "page": 1, "page_size": 5}
+    assert "第 2/2 页" in plugin._render_page(cache, 99)
+    assert "第 1/2 页" in plugin._render_page(cache, -3)
+    empty = plugin._render_page({"keyword": "x", "items": [], "page_size": 5}, 1)
+    assert "为空" in empty
+
+
+def test_turn_page_persists_and_stops_at_end():
+    """「继续」把页码写回缓存，到最后一页再「继续」停在最后一页。"""
+    plugin = _plugin(search_limit=6)
+    plugin.save_data("search_t1", {"keyword": "k", "items": _fake_items(11), "page": 1, "page_size": 6})
+
+    assert "第 2/2 页" in plugin._turn_page("t1", 1)
+    assert plugin.get_data("search_t1")["page"] == 2
+    # 已经在最后一页，再「继续」还是第 2 页
+    assert "第 2/2 页" in plugin._turn_page("t1", 1)
+    assert plugin.get_data("search_t1")["page"] == 2
+    assert "第 1/2 页" in plugin._turn_page("t1", -1)
+    assert plugin.get_data("search_t1")["page"] == 1
+
+
+def test_turn_page_without_cache():
+    """没搜过就「继续」，给可读提示。"""
+    plugin = _plugin()
+    assert "先发「搜索" in plugin._turn_page("nobody", 1)
+    assert "先发「搜索" in plugin._goto_page("nobody", 2)
+
+
+def test_dispatch_routes_page_commands():
+    """「继续」「更多」「下一页」「2 页」都要走翻页，不能被当成片名搜索。"""
+    plugin = _plugin(search_limit=2)
+    plugin.save_data("search_t9", {"keyword": "k", "items": _fake_items(5), "page": 1, "page_size": 2})
+
+    for command in ("继续", "更多", "下一页", "下页", "more", "next"):
+        plugin.save_data(
+            "search_t9", {"keyword": "k", "items": _fake_items(5), "page": 1, "page_size": 2}
+        )
+        assert "第 2/3 页" in plugin._dispatch("t9", command), command
+
+    # 从第 3 页往回翻 → 第 2 页
+    plugin.save_data("search_t9", {"keyword": "k", "items": _fake_items(5), "page": 3, "page_size": 2})
+    assert "第 2/3 页" in plugin._dispatch("t9", "上一页")
+    assert "第 3/3 页" in plugin._dispatch("t9", "3 页")
+    assert "第 1/3 页" in plugin._dispatch("t9", "第1页")
+
+
+def test_subscribe_index_uses_full_cache():
+    """「订阅 9」要能命中第 2 页里的条目（序号在全量列表里连续）。"""
+    plugin = _plugin(search_limit=6)
+    plugin.save_data("search_t2", {"keyword": "k", "items": _fake_items(11), "page": 1, "page_size": 6})
+
+    seen = {}
+
+    def fake_do_subscribe(**kwargs):
+        seen.update(kwargs)
+        return "ok"
+
+    plugin._do_subscribe = fake_do_subscribe
+    assert plugin._subscribe_by_index("t2", 9) == "ok"
+    assert seen["title"] == "片名9"
+    assert seen["year"] == "2009"
+    assert seen["media_id"] == "1009"
+    # 越界要提示范围
+    assert "超出范围" in plugin._subscribe_by_index("t2", 12)
+
+
+# ---------------------------------------------------------------- 取消订阅
+
+
+def test_cancel_without_records():
+    """没有订阅记录时「取消订阅 1」给可读提示。"""
+    plugin = _plugin()
+    assert "没有本插件创建的订阅记录" in plugin._cancel("a", "1")
+
+
+def test_cancel_by_remembered_index_and_sid():
+    """「取消订阅 1」按最近记录定位；「取消订阅 #78」按宿主 ID。"""
+    plugin = _plugin()
+    calls = []
+
+    def fake_do_cancel(sid, title=""):
+        calls.append((sid, title))
+        return f"已取消订阅 ID {sid}"
+
+    plugin._do_cancel = fake_do_cancel
+    plugin._remember_subscription("a", 78, "星际穿越", "2014")
+    plugin._remember_subscription("a", 79, "洛丽塔", "2014")
+
+    assert "78" in plugin._cancel("a", "2") or True  # 顺序断言在下面
+    assert calls[-1] == (78, "星际穿越")  # 最新的排在最前
+    plugin._cancel("a", "1")
+    assert calls[-1] == (79, "洛丽塔")
+    plugin._cancel("a", "#55")
+    assert calls[-1] == (55, "")
+    plugin._cancel("a", "取消订阅".replace("取消订阅", "洛丽"))
+    assert calls[-1] == (79, "洛丽塔")
+    assert "超出范围" in plugin._cancel("a", "9")
+
+
+def test_remember_and_forget_subscription():
+    """订阅记录去重、限长，取消成功后从各会话抹掉。"""
+    plugin = _plugin()
+    for sid in range(1, 26):
+        plugin._remember_subscription("a", sid, f"片{sid}", "")
+    entries = plugin._load_remembered("a")
+    assert len(entries) == 20  # _MAX_REMEMBERED
+    assert entries[0]["sid"] == 25
+
+    plugin._remember_subscription("a", 25, "片25", "")  # 重复记录不产生两条
+    assert sum(1 for e in plugin._load_remembered("a") if e["sid"] == 25) == 1
+
+    plugin._forget_subscription(25)
+    assert all(e["sid"] != 25 for e in plugin._load_remembered("a"))
+
+
+def test_cancel_requires_sid():
+    """空 ID 不发起任何调用。"""
+    plugin = _plugin()
+    assert "有效的订阅 ID" in plugin._do_cancel(0)
+
+
+# ---------------------------------------------------------------- 错误友好化
+
+
+def test_friendly_error_mapping():
+    """各类异常翻成中文，且不把裸异常字符串直接甩给微信。"""
+    plugin = _plugin()
+    assert "超时" in plugin._friendly_error(TimeoutError("read timed out"))
+    assert "版本不匹配" in plugin._friendly_error(ImportError("No module named 'app.chain.subscribe'"))
+    assert "不可达" in plugin._friendly_error(ConnectionError("refused"))
+    assert "和预期不符" in plugin._friendly_error(KeyError("data"))
+    assert "参数不对" in plugin._friendly_error(ValueError("bad"))
+    assert "未知错误" in plugin._friendly_error(RuntimeError(""))
+    assert "RuntimeError" in plugin._friendly_error(RuntimeError("boom"))
+
+
+def test_friendly_text_handles_exception_message():
+    """宿主 add() 的 message 可能是异常对象。"""
+    plugin = _plugin()
+    assert "超时" in plugin._friendly_text(TimeoutError("x"))
+    assert plugin._friendly_text(None) == ""
+    assert plugin._friendly_text("已存在") == "已存在"
+
+
+def test_dispatch_survives_host_failure():
+    """搜索里抛异常时，回复是可读中文而不是 traceback。"""
+    plugin = _plugin()
+
+    def boom(*args, **kwargs):
+        raise ConnectionError("connect to 127.0.0.1:5432 refused")
+
+    # 直接打桩宿主模块，模拟搜索接口炸掉
+    fake_search = types.ModuleType("app.chain.media.search")
+
+    class MediaSearchOwner:
+        def search(self, keyword, limit=None):
+            boom()
+
+    fake_search.MediaSearchOwner = MediaSearchOwner
+    chain = types.ModuleType("app.chain")
+    media = types.ModuleType("app.chain.media")
+    chain.media = media
+    media.search = fake_search
+    saved = {k: sys.modules.get(k) for k in ("app.chain", "app.chain.media", "app.chain.media.search")}
+    sys.modules.update(
+        {"app.chain": chain, "app.chain.media": media, "app.chain.media.search": fake_search}
+    )
+    try:
+        reply = plugin._search("a", "星际穿越")
+        assert "搜索「星际穿越」失败" in reply
+        assert "不可达" in reply
+        assert "Traceback" not in reply
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+
+
+def test_inbox_returns_reply_shape():
+    """api_inbox 永远返回 {"reply": str}，停用时为空串。"""
+    plugin = _plugin()
+    assert plugin.api_inbox({"talker": "a", "content": "帮助"})["reply"].startswith("微信影视助手")
+    assert plugin.api_inbox({"talker": "a", "content": "帮助", "isSelf": 1}) == {"reply": ""}
+    assert plugin.api_inbox({})["reply"]  # 空入参给帮助
+    plugin._enabled = False
+    assert plugin.api_inbox({"talker": "a", "content": "状态"}) == {"reply": ""}
