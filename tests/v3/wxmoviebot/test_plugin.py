@@ -440,3 +440,40 @@ def test_host_credential_never_raises():
     assert isinstance(port, int) and port > 0
     # 没有令牌时 HTTP 兜底直接放弃，而不是拼出一个空鉴权的请求
     assert plugin._host_api("GET", "/subscribe/") is None
+
+
+def test_cancel_already_deleted_is_reported_honestly():
+    """订阅 ID 已经不存在时，不能回报「已取消」，要说没找到。"""
+    plugin = _plugin()
+    plugin._sid_exists = lambda sid: False
+    reply = plugin._do_cancel(78)
+    assert "没找到订阅 ID 78" in reply
+    assert "已取消" not in reply
+
+
+def test_cancel_uses_chain_then_verifies():
+    """订阅链删成功后按核对结果回报，不再调 HTTP 兜底。"""
+    plugin = _plugin()
+    states = {"exists": True}
+    plugin._sid_exists = lambda sid: states["exists"]
+
+    class Chain:
+        def delete(self, sid):
+            states["exists"] = False
+
+    plugin_mod = _load_plugin()
+    fake_chain_mod = types.ModuleType("app.chain.subscribe")
+    fake_chain_mod.SubscribeChain = Chain
+    fake_chain_pkg = types.ModuleType("app.chain")
+    fake_chain_pkg.subscribe = fake_chain_mod
+    saved = {k: sys.modules.get(k) for k in ("app.chain", "app.chain.subscribe")}
+    sys.modules.update({"app.chain": fake_chain_pkg, "app.chain.subscribe": fake_chain_mod})
+    try:
+        reply = plugin._do_cancel(99, "某片")
+        assert "已取消订阅「某片」（ID 99）" in reply
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
