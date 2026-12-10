@@ -197,7 +197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.1"
+    plugin_version = "1.5.2"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -2493,19 +2493,33 @@ class WxMovieBot(_PluginBase):
             #   /openai/v1/*     只认 Authorization: Bearer
             #   /message/agent/*  只认 ?apikey=（Bearer 会 401）
             token, _ = self._host_credential()
+            if not token:
+                logger.warning(f"{self.plugin_name} 拿不到宿主 API_TOKEN，命令通道不可用")
+                self._mp_cmd_cache = {}
+                self._mp_cmd_at = now
+                return cmds
             url = self._mp_api_url("/message/agent/commands")
-            if token:
-                url = f"{url}?apikey={quote_plus(token)}"
-            resp = RequestUtils().get_res(url)
-            payload = resp.json() if resp is not None else {}
-            for item in (payload or {}).get("data") or []:
-                if not isinstance(item, dict):
-                    continue
-                key = str(item.get("command") or "").strip()
-                if key.startswith("/"):
-                    cmds[key] = item
+            url = f"{url}?apikey={quote_plus(token)}"
+
+            # 用 requests 直连：宿主就在本进程的 127.0.0.1，没必要绕 RequestUtils
+            import requests
+
+            resp = requests.get(url, timeout=10)
+            if resp.status_code != 200:
+                logger.warning(
+                    f"{self.plugin_name} 命令表 HTTP {resp.status_code}（url={url[:80]}）"
+                )
+            else:
+                payload = resp.json() or {}
+                for item in (payload or {}).get("data") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("command") or "").strip()
+                    if key.startswith("/"):
+                        cmds[key] = item
+                logger.info(f"{self.plugin_name} 拉到宿主命令 {len(cmds)} 条")
         except Exception as error:  # noqa: BLE001 - 拿不到命令表不能影响正常收发
-            logger.debug(f"{self.plugin_name} 拉宿主命令表失败：{error!r}")
+            logger.warning(f"{self.plugin_name} 拉宿主命令表失败：{error!r}")
 
         self._mp_cmd_cache = cmds
         self._mp_cmd_at = now
