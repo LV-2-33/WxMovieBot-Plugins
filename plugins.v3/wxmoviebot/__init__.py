@@ -1377,6 +1377,29 @@ class WxMovieBot(_PluginBase):
             out["runningCount"] = len(running)
             out["ourInRunning"] = "WxBridgeModule" in running
 
+            # manager 内部到底按什么索引 —— 把属性名和类型全打出来
+            try:
+                attrs = {}
+                for key, value in vars(manager).items():
+                    if isinstance(value, dict):
+                        attrs[key] = f"dict({len(value)}): {list(value)[:8]}"
+                    elif isinstance(value, (list, set, tuple)):
+                        attrs[key] = f"{type(value).__name__}({len(value)})"
+                    else:
+                        attrs[key] = type(value).__name__
+                out["managerAttrs"] = attrs
+            except Exception as attrs_error:  # noqa: BLE001
+                out["managerAttrs"] = f"ERROR {attrs_error!r}"
+
+            # get_running_modules 的签名（看它要什么参数）
+            try:
+                import inspect
+
+                out["grmSignature"] = str(inspect.signature(manager.get_running_modules))
+                out["grmSource"] = inspect.getsource(manager.get_running_modules)[:1500]
+            except Exception as src_error:  # noqa: BLE001
+                out["grmSource"] = f"ERROR {src_error!r}"
+
             for method in ("message_parser", "post_message",
                            "post_medias_message", "register_commands"):
                 try:
