@@ -1283,6 +1283,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["GET"], "auth": "apikey", "summary": "查看某会话的 AI 上下文"},
             {"path": "/wxbridge/stream", "endpoint": self.api_wxbridge_stream,
              "methods": ["GET"], "auth": "apikey", "summary": "SSE 长连接"},
+            {"path": "/wxbridge/debug", "endpoint": self.api_wxbridge_debug,
+             "methods": ["GET"], "auth": "apikey", "summary": "诊断：宿主认不认我们的模块"},
         ]
 
     def api_wxbridge_config_get(self) -> Dict[str, Any]:
@@ -1351,6 +1353,35 @@ class WxMovieBot(_PluginBase):
             return {"success": True, "data": {"version": version}}
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": str(error), "data": {}}
+
+    def api_wxbridge_debug(self) -> Dict[str, Any]:
+        """
+        诊断：宿主 `get_running_modules("message_parser")` 到底返回了哪些模块。
+
+        这是我们和宿主之间唯一说不清的地方 —— 模块在 `_running_modules` 里，
+        但 `run_module` 有没有真的遍历到它，只有问宿主本人才知道。
+        """
+        out: Dict[str, Any] = {}
+        try:
+            from app.chain import ChainBase
+
+            manager = ChainBase().modulemanager
+            out["managerId"] = id(manager)
+            out["registered"] = list(getattr(manager, "_modules", {}) or {})[:20]
+            running = getattr(manager, "_running_modules", {}) or {}
+            out["runningCount"] = len(running)
+            out["ourInRunning"] = "WxBridgeModule" in running
+
+            for method in ("message_parser", "post_message",
+                           "post_medias_message", "register_commands"):
+                try:
+                    mods = manager.get_running_modules(method)
+                    out[method] = [type(m).__name__ for m in (mods or [])]
+                except Exception as error:  # noqa: BLE001
+                    out[method] = f"ERROR {type(error).__name__}: {error}"
+        except Exception as error:  # noqa: BLE001
+            out["error"] = f"{type(error).__name__}: {error}"
+        return {"success": True, "data": out}
 
     def api_wxbridge_ai(self, talker: str = "") -> Dict[str, Any]:
         """查某会话的 AI 上下文轮数（排查「每次都是新开对话」）。"""
