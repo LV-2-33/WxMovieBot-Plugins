@@ -529,7 +529,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.4"
+    plugin_version = "2.0.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -1496,49 +1496,49 @@ class WxMovieBot(_PluginBase):
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "enabled", "title": "启用插件"}}]},
+                                "model": "enabled", "label": "启用插件"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "ai_first", "title": "AI 优先（自然语言先问智能助手）"}}]},
+                                "model": "ai_first", "label": "AI 优先（自然语言先问智能助手）"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "notify_enabled", "title": "MoviePilot 通知推微信"}}]},
+                                "model": "notify_enabled", "label": "MoviePilot 通知推微信"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_timeout", "title": "AI 超时（秒）",
+                                "model": "ai_timeout", "label": "AI 超时（秒）",
                                 "placeholder": "35"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_history", "title": "上下文轮数",
+                                "model": "ai_history", "label": "上下文轮数",
                                 "placeholder": "12"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "notify_talker", "title": "系统通知发到哪个会话",
+                                "model": "notify_talker", "label": "系统通知发到哪个会话",
                                 "placeholder": "filehelper"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_model", "title": "AI 模型",
+                                "model": "ai_model", "label": "AI 模型",
                                 "placeholder": _AI_MODEL_DEFAULT}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_base_url", "title": "AI 端点（留空=宿主自身）",
+                                "model": "ai_base_url", "label": "AI 端点（留空=宿主自身）",
                                 "placeholder": "http://127.0.0.1:3001"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "bridge_at_names", "title": "群里识别「@我」的昵称（逗号分隔）",
+                                "model": "bridge_at_names", "label": "群里识别「@我」的昵称（逗号分隔）",
                                 "placeholder": "あ,文件助手"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "bridge_group_at_only", "title": "群聊只看 @"}}]},
+                                "model": "bridge_group_at_only", "label": "群聊只看 @"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "bridge_enabled", "title": "允许收发"}}]},
+                                "model": "bridge_enabled", "label": "允许收发"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12}, "content": [
