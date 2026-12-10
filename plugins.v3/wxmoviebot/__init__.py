@@ -88,6 +88,42 @@ except ImportError:  # pragma: no cover
             return decorator
 
 
+# ---- 事件总线：V3 走 app.sdk.events，旧宿主走 app.core.event
+try:  # pragma: no cover
+    from app.sdk.events import eventmanager as _eventmanager
+except ImportError:  # pragma: no cover
+    try:
+        from app.core.event import eventmanager as _eventmanager  # type: ignore[no-redef]
+    except ImportError:
+        _eventmanager = None  # type: ignore[assignment]
+
+try:  # pragma: no cover
+    from app.schemas.types import EventType as _EventType
+except ImportError:  # pragma: no cover
+    _EventType = None  # type: ignore[assignment]
+
+
+def _register_trigger(event_name: str):
+    """
+    官方写法 ``@eventmanager.register(EventType.X)`` 的安全版。
+
+    宿主缺事件模块、或该版本没有这个 EventType 时，退化成空装饰器 ——
+    绝不让一行装饰器把整个插件加载搞挂。
+    """
+
+    def decorator(func):
+        try:
+            if _eventmanager is not None and _EventType is not None:
+                member = getattr(_EventType, event_name, None)
+                if member is not None:
+                    return _eventmanager.register(member)(func)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"WxMovieBot 注册事件 {event_name} 失败：{error!r}")
+        return func
+
+    return decorator
+
+
 # ---- 消息对象与渠道枚举
 try:  # pragma: no cover
     from app.schemas import CommingMessage, Notification
@@ -562,7 +598,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.0.7"
+    plugin_version = "2.0.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -1223,6 +1259,7 @@ class WxMovieBot(_PluginBase):
             "stats": state.get("stats") or {},
             "lastIncoming": self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
+            "hooksInstalled": bool(getattr(type(self), "_hooks_ok", False)),
             "selfTest": self._self_test,
             "parserHits": int(getattr(self, "_parser_hits", 0)),
             "hasOurModule": self._module_in_running(),
@@ -1351,9 +1388,52 @@ class WxMovieBot(_PluginBase):
                 hooks[name] = True
 
             ChainBase._wxbridge_hooked = True
+            type(self)._hooks_ok = True
             logger.info(f"{self.plugin_name} 宿主 hook 已安装：{list(hooks)}")
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 安装宿主 hook 失败：{error!r}")
+
+    @_register_trigger("NoticeMessage")
+    def on_notice(self, event: Any = None) -> None:
+        """
+        宿主通知 → 微信待发队列。
+
+        这是**所有文本回复的唯一出口**：``ChainBase.post_message`` 在 ``run_module``
+        之前一定会 ``send_event(EventType.NoticeMessage)``，命令反馈、搜索失败提示、
+        「无法识别输入内容」全靠它。重写时漏了这条监听，所以入站能进来、回复却一条都不出。
+
+        媒体/种子列表不走这里（它们不发事件），由 `_install_hooks` 接手。
+        """
+        try:
+            if not self._enabled:
+                return
+            data = getattr(event, "event_data", None)
+            if not isinstance(data, dict):
+                return
+            userid = str(data.get("userid") or "").strip()
+            title = str(data.get("title") or "").strip()
+            text = str(data.get("text") or "").strip()
+            link = str(data.get("link") or "").strip()
+            if not title and not text:
+                return
+
+            if userid and _RE_WECHAT_TALKER.match(userid):
+                talker = userid
+            elif not userid and self._notify_enabled and self._notify_talker:
+                talker = self._notify_talker
+            else:
+                return
+
+            content = self._plain_text("\n".join(x for x in (title, text, link) if x))
+            if not content:
+                return
+            result = self._bridge_enqueue(talker, content)
+            logger.info(
+                f"{self.plugin_name} 通知转微信：{talker} ← {content[:40]!r} "
+                f"(id={result.get('id')}, pending={result.get('pending')})"
+            )
+        except Exception as error:  # noqa: BLE001 - 事件回调绝不能把宿主带崩
+            logger.warning(f"{self.plugin_name} 通知转微信失败：{error!r}")
 
     def api_wxbridge_inbox(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """

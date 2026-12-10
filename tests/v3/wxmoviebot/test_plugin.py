@@ -520,3 +520,24 @@ def test_module_injection_registers_and_removes():
     assert plugin._module is not None
     plugin.unregister_module()
     assert plugin._module is None
+
+
+def test_notice_becomes_wechat_command():
+    """NoticeMessage -> 待发队列（文本回复的唯一出口）。"""
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "无法识别", "text": "输入内容"}
+
+    plugin.on_notice(_Ev())
+    cmds = plugin._bridge_payload()["commands"]
+    assert len(cmds) == 1
+    assert cmds[0]["talker"] == "wxid_abc"
+    assert "无法识别" in cmds[0]["content"]
+
+    # 非微信 userid 且通知落点没开 -> 丢弃
+    class _Ev2:
+        event_data = {"userid": "someone", "title": "x"}
+
+    plugin.on_notice(_Ev2())
+    assert len(plugin._bridge_payload()["commands"]) == 1
