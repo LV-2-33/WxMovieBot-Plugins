@@ -611,7 +611,22 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def _module_manager() -> Any:
-        """拿到宿主的 ModuleManager 单例；V3 与旧宿主的路径不同，逐个试。"""
+        """
+        拿到 `ChainBase.run_module` 真正在用的那个 ModuleManager。
+
+        不要去 `app.core.module` 里自己 new —— `ChainBase.__init__` 里是
+        `self.modulemanager = ModuleManager()`，只有拿同一个实例注入才生效。
+        最可靠的来源就是 `ChainBase().modulemanager` 本身。
+        """
+        try:
+            from app.chain import ChainBase
+
+            manager = getattr(ChainBase(), "modulemanager", None)
+            if manager is not None:
+                return manager
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"从 ChainBase 取 ModuleManager 失败：{error!r}")
+
         for path, name in (
             ("app.core.module", "ModuleManager"),
             ("app.sdk.module", "ModuleManager"),
@@ -628,6 +643,13 @@ class WxMovieBot(_PluginBase):
                 continue
         logger.error(f"{WxMovieBot.plugin_name} 找不到宿主的 ModuleManager，渠道模块无法注入")
         return None
+
+    def _module_in_running(self) -> bool:
+        manager = self._manager
+        if manager is None:
+            return False
+        running = getattr(manager, "_running_modules", {}) or {}
+        return "WxBridgeModule" in running
 
     def register_module(self) -> None:
         """
@@ -1145,7 +1167,10 @@ class WxMovieBot(_PluginBase):
             "stats": state.get("stats") or {},
             "lastIncoming": self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
-            "runningKeys": list(getattr(self._manager, "_running_modules", {}) or {})[:12]
+            "hasOurModule": self._module_in_running(),
+            "runningTotal": len(getattr(self._manager, "_running_modules", {}) or {})
+            if self._manager is not None else 0,
+            "runningTail": list(getattr(self._manager, "_running_modules", {}) or {})[-6:]
             if self._manager is not None else [],
         }
 
