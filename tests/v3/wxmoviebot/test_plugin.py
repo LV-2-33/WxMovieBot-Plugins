@@ -5,6 +5,7 @@
 """
 
 import importlib
+import json
 import sys
 import types
 
@@ -565,8 +566,11 @@ def test_push_webhook_payload_shape():
 
     fake_requests = types.ModuleType("requests")
 
-    def fake_post(url, json=None, timeout=None):
-        captured.update({"url": url, "json": json, "timeout": timeout})
+    def fake_post(url, data=None, headers=None, timeout=None, **kwargs):
+        captured.update(
+            {"url": url, "raw": data, "headers": headers, "timeout": timeout}
+        )
+        captured["json"] = json.loads(data.decode("utf-8")) if data else kwargs.get("json")
         return FakeResp()
 
     fake_requests.post = fake_post
@@ -580,12 +584,14 @@ def test_push_webhook_payload_shape():
         assert captured["json"]["text"] == "正文"
         assert captured["json"]["talker"] == "filehelper"  # 未指定时用默认会话
         assert isinstance(captured["json"]["ts"], int)
+        assert "标题" in captured["raw"].decode("utf-8")  # 中文原样发，不转 \uXXXX
+        assert "charset=utf-8" in captured["headers"]["Content-Type"]
 
         # HTTP 4xx/5xx 算失败
         class Bad:
             status_code = 502
 
-        fake_requests.post = lambda url, json=None, timeout=None: Bad()
+        fake_requests.post = lambda url, data=None, headers=None, timeout=None, **kw: Bad()
         results = plugin._notify("标题", "正文")
         assert results["Webhook"][0] is False
         assert "502" in results["Webhook"][1]
@@ -693,8 +699,8 @@ def test_notify_endpoint_webhook_override():
         status_code = 200
 
     fake_requests = types.ModuleType("requests")
-    fake_requests.post = lambda url, json=None, timeout=None: (
-        sent.append({"url": url, "json": json}) or FakeResp()
+    fake_requests.post = lambda url, data=None, headers=None, timeout=None, **kw: (
+        sent.append({"url": url, "json": json.loads(data.decode("utf-8"))}) or FakeResp()
     )
     saved = sys.modules.get("requests")
     sys.modules["requests"] = fake_requests
