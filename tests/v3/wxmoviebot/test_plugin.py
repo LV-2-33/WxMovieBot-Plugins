@@ -430,3 +430,13 @@ def test_inbox_returns_reply_shape():
     assert plugin.api_inbox({})["reply"]  # 空入参给帮助
     plugin._enabled = False
     assert plugin.api_inbox({"talker": "a", "content": "状态"}) == {"reply": ""}
+
+
+def test_host_credential_never_raises():
+    """拿不到宿主配置时 _host_credential 返回 (空令牌, 3001)，不抛异常。"""
+    plugin = _plugin()
+    token, port = plugin._host_credential()
+    assert isinstance(token, str)
+    assert isinstance(port, int) and port > 0
+    # 没有令牌时 HTTP 兜底直接放弃，而不是拼出一个空鉴权的请求
+    assert plugin._host_api("GET", "/subscribe/") is None
