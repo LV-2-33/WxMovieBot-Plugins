@@ -117,6 +117,7 @@ adb shell am force-stop com.tencent.mm && adb shell am start -n com.tencent.mm/.
 | `订阅 1` / `dy 1` | 订阅上一次搜索的第 1 条（序号**跨页连续**，第 2 页的 `9` 就是全量第 9 条） |
 | `订阅 三体 2023` | 按片名+年份直接订阅（年份可省） |
 | `取消订阅 1` / `取消订阅 #78` | 按最近订阅序号 / 按宿主订阅 ID 取消 |
+| `推送 内容` / `推送` | 立刻发一条通知，回显每个渠道成功/失败 |
 | `状态` | 插件版本、累计处理条数、每页与缓存条数、订阅总数 |
 | `帮助` / `?` | 指令说明 |
 
@@ -136,6 +137,40 @@ adb shell am force-stop com.tencent.mm && adb shell am start -n com.tencent.mm/.
 订阅成功会返回宿主订阅 ID（如 `已订阅「星际穿越」（2014），订阅 ID 78`），
 `取消订阅 78` 或 `取消订阅 #78` 就能撤回；插件自己记着「这个会话订过哪几条」，
 所以 `取消订阅 1` 指的是最近订阅的那条，不用记 ID。
+
+## 通知推送（v1.2.0）
+
+WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...}` 才发微信），没有入站推送接口，
+所以主动推送走 MoviePilot 自己的出口，两条渠道可单选/同开：
+
+| 渠道 | 怎么配 | 谁能收到 |
+|---|---|---|
+| **宿主通知渠道** | 插件配置打开「走 MoviePilot 通知渠道」 | 你在 MoviePilot 里配好的通知渠道（微信 WxPusher / 企业微信 / Telegram / Bark / 自定义 Webhook…） |
+| **自建 Webhook** | 填「Webhook 地址」 | 任何能收 HTTP POST 的服务，body 固定为 `{"title","text","talker","plugin","ts"}` |
+
+三个触发口：
+
+1. **指令**：微信里发 `推送 内容` → 立刻推一条，回复里写明哪个渠道成功、失败原因。
+2. **端点**：`POST /api/v1/plugin/WxMovieBot/notify`，body `{"title":"…","text":"…","talker":"可选"}`，
+   返回 `{"success":true,"sent":["宿主通知渠道"],"errors":{}}`。外部系统（含以后的 WxBridge 推送服务）都能调。
+   这个端点**不看插件总开关**，只看渠道有没有配——外部明确要求推送就发。
+3. **事件/定时**：订阅成功、取消订阅各有一个开关（默认关，避免和微信里的同步回复重复）；
+   「定时摘要间隔（小时）」>0 时，用**宿主的调度器**（`get_service()` + `trigger: interval`）定时推
+   「插件状态 + 订阅总数」，插件自己不建线程。
+
+实测（线上 1.1.0 时代的旧代码没有这个功能，1.2.0 见下）：
+
+```
+推送 内容
+→ 推送完成：宿主通知渠道 成功
+
+POST /notify {"title":"外部","text":"内容"}
+→ {"success":true,"sent":["宿主通知渠道"],"errors":{}}
+```
+
+坑：`post_message` 的 `mtype` 枚举各版本位置不同（V3 在 `app.sdk.plugin.MessageType`，旧版在
+`app.schemas.types.NotificationType`），插件先带 `mtype` 试一次，报错就不带 `mtype` 再试一次，
+两次都失败才判失败——这样宿主换版本也不会让推送整体挂掉。
 
 ## API 契约
 
