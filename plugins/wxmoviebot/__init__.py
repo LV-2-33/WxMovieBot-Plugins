@@ -233,6 +233,11 @@ class WxBridgeModule(_ModuleBase):
           5. 其它 → 先问 AI；AI 有答案就直接回，没有才让 MoviePilot 去搜
         """
         plugin = self._plugin
+        try:
+            if plugin is not None:
+                plugin._parser_hits = int(getattr(plugin, "_parser_hits", 0)) + 1
+        except Exception:  # noqa: BLE001
+            pass
         if plugin is None:
             logger.warning("WxBridge message_parser 被调用但插件未注入，丢弃")
             return None
@@ -550,6 +555,8 @@ class WxMovieBot(_PluginBase):
     _module: Optional[WxBridgeModule] = None
     _module_id: str = ""
     _manager: Any = None
+    _parser_hits: int = 0
+    _self_test: str = ""
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -675,6 +682,16 @@ class WxMovieBot(_PluginBase):
                 f"{self.plugin_name} 注入目标 manager={type(manager).__name__}@"
                 f"{id(manager)} running={list(getattr(manager, '_running_modules', {}))[:8]}"
             )
+            # 自测：直接喂一条 isSelf=1（会被立刻丢弃，不会有副作用），
+            # 只验证「方法本身能不能跑」—— 能跑说明问题在宿主的遍历，不能跑说明代码有问题
+            try:
+                probe = json.dumps({"talker": "filehelper", "content": "probe",
+                                    "type": 1, "isSelf": 1}).encode("utf-8")
+                module.message_parser(probe, {}, {"source": SOURCE_TAG})
+                self._self_test = "ok"
+            except Exception as probe_error:  # noqa: BLE001
+                self._self_test = f"{type(probe_error).__name__}: {probe_error}"
+                logger.error(f"{self.plugin_name} 模块自测失败：{self._self_test}")
             self._module_id = module_id
             logger.info(f"{self.plugin_name} 渠道模块已注入：{module_id}（渠道位 {module.get_name()}）")
         except Exception as error:  # noqa: BLE001 - 注入失败不能影响插件加载
@@ -1167,6 +1184,8 @@ class WxMovieBot(_PluginBase):
             "stats": state.get("stats") or {},
             "lastIncoming": self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
+            "selfTest": self._self_test,
+            "parserHits": int(getattr(self, "_parser_hits", 0)),
             "hasOurModule": self._module_in_running(),
             "runningTotal": len(getattr(self._manager, "_running_modules", {}) or {})
             if self._manager is not None else 0,
