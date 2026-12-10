@@ -605,6 +605,12 @@ class WxMovieBot(_PluginBase):
             return "取消订阅需要一个有效的订阅 ID"
         label = f"「{title}」" if title else ""
 
+        # 先看一眼还在不在：已经删掉的就别谎报「已取消」
+        existed = self._sid_exists(sid)
+        if existed is False:
+            self._forget_subscription(sid)
+            return f"没找到订阅 ID {sid}（可能已经取消过了）"
+
         chain_error = ""
         try:
             from app.chain.subscribe import SubscribeChain
