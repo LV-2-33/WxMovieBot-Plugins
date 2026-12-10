@@ -197,7 +197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -1065,9 +1065,17 @@ class WxMovieBot(_PluginBase):
             return {"success": False, "message": self._friendly_error(error), "data": {}}
 
     def api_wxbridge_status(self) -> Dict[str, Any]:
-        """微信桥状态：版本、待发条数、最近回报时间、消息统计。"""
+        """微信桥状态：版本、待发条数、最近回报时间、消息统计、宿主命令表规模。"""
         try:
-            return {"success": True, "data": self._bridge_status()}
+            data = self._bridge_status()
+            # mpCommands 是判定「命令通道通没通」最快的信号：0 表示宿主命令表没拉到
+            try:
+                data["mpCommands"] = len(self._mp_commands())
+                data["mpCommandChannel"] = bool(self._mp_commands_enabled)
+                data["noticeToWechat"] = bool(self._bridge_notify_enabled)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"success": True, "data": data}
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 读微信桥状态失败：{error!r}")
             return {"success": False, "message": self._friendly_error(error), "data": {}}
@@ -2481,11 +2489,14 @@ class WxMovieBot(_PluginBase):
 
         cmds: Dict[str, Dict[str, Any]] = {}
         try:
+            # 注意认证方式：MoviePilot 里两套并存
+            #   /openai/v1/*     只认 Authorization: Bearer
+            #   /message/agent/*  只认 ?apikey=（Bearer 会 401）
             token, _ = self._host_credential()
-            headers = {"Authorization": f"Bearer {token}"} if token else {}
-            resp = RequestUtils(headers=headers).get_res(
-                self._mp_api_url("/message/agent/commands")
-            )
+            url = self._mp_api_url("/message/agent/commands")
+            if token:
+                url = f"{url}?apikey={quote_plus(token)}"
+            resp = RequestUtils().get_res(url)
             payload = resp.json() if resp is not None else {}
             for item in (payload or {}).get("data") or []:
                 if not isinstance(item, dict):
