@@ -151,21 +151,35 @@ WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...
 三个触发口：
 
 1. **指令**：微信里发 `推送 内容` → 立刻推一条，回复里写明哪个渠道成功、失败原因。
-2. **端点**：`POST /api/v1/plugin/WxMovieBot/notify`，body `{"title":"…","text":"…","talker":"可选"}`，
+2. **端点**：`POST /api/v1/plugin/WxMovieBot/notify`
+
+   ```json
+   {"title":"…","text":"…","talker":"可选","webhook":"可选，临时指定地址","host":"可选，false=不走宿主渠道"}
+   ```
+
    返回 `{"success":true,"sent":["宿主通知渠道"],"errors":{}}`。外部系统（含以后的 WxBridge 推送服务）都能调。
-   这个端点**不看插件总开关**，只看渠道有没有配——外部明确要求推送就发。
+   这个端点**不看插件总开关**，只看渠道有没有配——外部明确要求推送就发；`webhook`/`host` 只在这一次请求里生效，
+   不写回配置，所以外部集成不用改动插件设置。
 3. **事件/定时**：订阅成功、取消订阅各有一个开关（默认关，避免和微信里的同步回复重复）；
    「定时摘要间隔（小时）」>0 时，用**宿主的调度器**（`get_service()` + `trigger: interval`）定时推
    「插件状态 + 订阅总数」，插件自己不建线程。
 
-实测（线上 1.1.0 时代的旧代码没有这个功能，1.2.0 见下）：
+实测（线上 v1.2.0，2026-12-10）：
 
 ```
-推送 内容
-→ 推送完成：宿主通知渠道 成功
+状态
+→ … 订阅总数：12 个（SubscribeOper）
+  通知推送：关闭（发「推送 内容」可手动试）
 
-POST /notify {"title":"外部","text":"内容"}
-→ {"success":true,"sent":["宿主通知渠道"],"errors":{}}
+推送 测试一下                      # 总开关没开时的降级文案
+→ 通知推送没开。
+  去插件配置里打开「启用通知推送」，并至少选一个渠道（MoviePilot 通知渠道 / Webhook 地址）。
+
+POST /notify {"title":"WxMovieBot 推送自测","text":"…","talker":"filehelper"}
+→ {"success":true,"sent":["宿主通知渠道"],"errors":{}}      # 宿主渠道真的发出去了
+
+POST /notify {"title":"x"}
+→ {"success":false,"sent":[],"errors":{"input":"text 不能为空"}}
 ```
 
 坑：`post_message` 的 `mtype` 枚举各版本位置不同（V3 在 `app.sdk.plugin.MessageType`，旧版在
