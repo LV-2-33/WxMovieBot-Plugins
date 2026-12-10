@@ -107,7 +107,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "接收微信桥（WxBridge）推送的微信消息，自动搜索/订阅影视，并把结果回给微信"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "YG"
     author_url = "https://github.com/"
     plugin_config_prefix = "wxmoviebot_"
@@ -522,7 +522,9 @@ class WxMovieBot(_PluginBase):
 
         入参::
 
-            {"title": "标题", "text": "正文", "talker": "可选，透传给 webhook"}
+            {"title": "标题", "text": "正文", "talker": "可选，透传给 webhook",
+             "webhook": "可选，临时指定推送地址（不写回配置）",
+             "host": "可选，false 表示这次不走宿主通知渠道"}
 
         返回::
 
@@ -532,11 +534,22 @@ class WxMovieBot(_PluginBase):
         title = str(data.get("title") or "微信影视助手").strip()
         text = str(data.get("text") or "").strip()
         talker = str(data.get("talker") or "").strip()
+        # 可选：临时指定 webhook / 关掉宿主渠道（联调和不写配置的外部集成都用得上）
+        webhook_url = str(data.get("webhook") or "").strip() or None
+        use_host = data.get("host")
+        use_host = None if use_host is None else bool(use_host)
 
         if not text:
             return {"success": False, "sent": [], "errors": {"input": "text 不能为空"}}
 
-        results = self._notify(title, text, talker=talker, force=True)
+        results = self._notify(
+            title,
+            text,
+            talker=talker,
+            force=True,
+            webhook_url=webhook_url,
+            use_host=use_host,
+        )
         sent = [name for name, (ok, _) in results.items() if ok]
         errors = {name: reason for name, (ok, reason) in results.items() if not ok}
         logger.info(f"{self.plugin_name} 外部推送 title={title!r} sent={sent} errors={errors}")
@@ -936,23 +949,30 @@ class WxMovieBot(_PluginBase):
         text: str,
         talker: str = "",
         force: bool = False,
+        webhook_url: Optional[str] = None,
+        use_host: Optional[bool] = None,
     ) -> Dict[str, Tuple[bool, str]]:
         """
         统一推送出口。返回 {渠道: (是否成功, 失败原因)}。
 
         ``force=True`` 给 /notify 端点用：外部明确要求推送时，不再看总开关，
         只看渠道有没有配（总开关管的是「事件自动推送」，不该拦手动请求）。
+        ``webhook_url`` / ``use_host`` 给调用方临时指定渠道，不写回配置。
         """
         if not force and not self._notify_enabled:
             return {}
         if not (title or text):
             return {}
 
+        want_host = self._notify_host if use_host is None else bool(use_host)
+        target_url = (self._notify_webhook_url if webhook_url is None else webhook_url) or ""
+        target_url = target_url.strip()
+
         results: Dict[str, Tuple[bool, str]] = {}
-        if self._notify_host:
+        if want_host:
             results["宿主通知渠道"] = self._notify_via_host(title, text)
-        if self._notify_webhook_url:
-            results["Webhook"] = self._notify_via_webhook(title, text, talker)
+        if target_url:
+            results["Webhook"] = self._notify_via_webhook(target_url, title, text, talker)
         if not results:
             # 一个渠道都没配：别静默，让调用方知道为什么没发出去
             results["未配置"] = (False, "没有可用的推送渠道")
@@ -1004,11 +1024,19 @@ class WxMovieBot(_PluginBase):
                     return member
         return None
 
-    def _notify_via_webhook(self, title: str, text: str, talker: str = "") -> Tuple[bool, str]:
+    def _notify_via_webhook(
+        self,
+        url: str,
+        title: str,
+        text: str,
+        talker: str = "",
+    ) -> Tuple[bool, str]:
         """POST 一个 JSON 到自建地址，任何能收 HTTP 的推送服务都能接。"""
-        url = (self._notify_webhook_url or "").strip()
+        url = (url or "").strip()
         if not url:
             return False, "未配置 Webhook 地址"
+        if not url.lower().startswith(("http://", "https://")):
+            return False, "Webhook 地址要以 http:// 或 https:// 开头"
         payload = {
             "title": title,
             "text": text,
