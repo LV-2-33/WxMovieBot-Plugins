@@ -111,7 +111,7 @@ def test_meta_and_lifecycle():
     """元数据完整、init_plugin 可重复执行、停用后 get_state 为 False。"""
     plugin_mod = _load_plugin()
     plugin = plugin_mod.WxMovieBot()
-    assert plugin.plugin_name and plugin.plugin_version == "1.2.0"
+    assert plugin.plugin_name and plugin.plugin_version
     assert plugin.get_state() is False
     plugin.init_plugin({"enabled": True, "search_limit": 3})
     plugin.init_plugin({"enabled": True, "search_limit": 99})
@@ -679,3 +679,56 @@ def test_summary_text_degrades_without_host_api():
     text = plugin._summary_text()
     assert "订阅总数：宿主接口不可用" in text
     assert "时间：" in text
+
+
+def test_notify_endpoint_webhook_override():
+    """/notify 可以临时指定 webhook 并关掉宿主渠道，不写回配置。"""
+    plugin = _plugin(notify_enabled=False, notify_host=True)
+    host_calls = []
+    plugin.post_message = lambda **kwargs: host_calls.append(kwargs)
+
+    sent = []
+
+    class FakeResp:
+        status_code = 200
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.post = lambda url, json=None, timeout=None: (
+        sent.append({"url": url, "json": json}) or FakeResp()
+    )
+    saved = sys.modules.get("requests")
+    sys.modules["requests"] = fake_requests
+    try:
+        result = plugin.api_notify(
+            {"title": "t", "text": "x", "webhook": "http://127.0.0.1:18080/notify", "host": False}
+        )
+        assert result["sent"] == ["Webhook"]
+        assert host_calls == []  # host=False 时不该调宿主渠道
+        assert sent[0]["url"] == "http://127.0.0.1:18080/notify"
+        assert sent[0]["json"]["text"] == "x"
+        # 不写回配置
+        assert plugin._notify_webhook_url == ""
+    finally:
+        if saved is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = saved
+
+
+def test_webhook_rejects_non_http_scheme():
+    """Webhook 地址不是 http(s) 时直接拒绝，不发请求。"""
+    plugin = _plugin(notify_enabled=True, notify_host=False)
+    ok, reason = plugin._notify_via_webhook("file:///etc/passwd", "t", "x")
+    assert ok is False
+    assert "http://" in reason
+
+
+def test_version_matches_package_index():
+    """版本号跟着 package.v3.json 走，别掉队。"""
+    import json
+    import pathlib
+
+    plugin_mod = _load_plugin()
+    root = pathlib.Path(__file__).resolve().parents[3]
+    pkg = json.loads((root / "package.v3.json").read_text())["WxMovieBot"]
+    assert plugin_mod.WxMovieBot.plugin_version == pkg["version"]
