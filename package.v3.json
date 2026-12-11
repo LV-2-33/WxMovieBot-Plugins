@@ -82,7 +82,7 @@
     "description": "把 Emby 用户管理做成 MCP 工具：无需邀请码直接建号（复制模板权限）、改权限、封禁、踢会话、看统计",
     "labels": "工具,MCP,Emby",
     "version": "1.0.0",
-    "icon": "https://raw.githubusercontent.com/YOUR_GITHUB/MoviePilot-Plugins/main/icons/embymcp.png",
+    "icon": "https://raw.githubusercontent.com/LV-2-33/WxMovieBot-Plugins/main/icons/embymcp.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
