@@ -1269,6 +1269,10 @@ MoviePilot 3.x 的 Agent 可以挂外部 MCP 服务器，填法：
 | url | `http://127.0.0.1:3112/mcp` |
 | headers | `{"Authorization": "Bearer <插件配置页里的访问令牌>"}` |
 
+> **令牌别搞混**：这里要的是插件配置页「访问令牌」里的 **32 位字母数字**；
+> MoviePilot 自己「MCP 密钥」页生成的是另一把（33 位、常带 `=`），填过来会 401。
+> 拿不准就 `GET /api/v1/plugin/EmbyMCP/token?apikey=<MP令牌>`，它会返回当前令牌和这段配置。
+
 **同容器必须用 `127.0.0.1`**：插件跑在 MoviePilot 进程里，从宿主 IP 连需要 Docker 映射 3112，
 没映射就是"连不上"。选 `sse` 传输的话 url 填 `.../sse`（v1.0.4 起 `.../mcp` 带
 `Accept: text/event-stream` 也能当 SSE 用）。
