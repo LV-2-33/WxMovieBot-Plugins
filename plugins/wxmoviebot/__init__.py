@@ -1554,7 +1554,7 @@ class EmbySignup:
                  f"密码：{password}",
                  f"登录地址：{self.login_url()}"]
         if minutes > 0:
-            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码，否则这个密码会自动失效。")
+            lines.append("⏱ " + self._deadline_label(rec["rotate_at"]))
         else:
             lines.append("密码长期有效，建议登录后自己改一次。")
         return ["\n".join(lines)]
@@ -1677,7 +1677,7 @@ class EmbySignup:
                  f"新密码：{password}",
                  f"登录地址：{self.login_url()}"]
         if minutes > 0:
-            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码，否则这个密码会自动失效。")
+            lines.append("⏱ " + self._deadline_label(now + minutes * 60))
 
         # 管理员替别人重置：密码只发到那个号绑定的会话，请求者只收到一句「已发过去」
         if (not standalone and owner_talker and owner_wxid
@@ -1770,6 +1770,11 @@ class EmbySignup:
 
     # ---------------------------------------------------------------- 查询
 
+    @staticmethod
+    def _deadline_label(at: float) -> str:
+        """`密码待改（03:12 到期）` —— 回复和状态页共用同一句。"""
+        return f"密码待改（{time.strftime('%H:%M', time.localtime(at))} 到期）"
+
     def _state_text(self, rec: Dict[str, Any]) -> str:
         state = str(rec.get("rotate_state") or "")
         try:
@@ -1779,7 +1784,7 @@ class EmbySignup:
         if state == "pending" and at:
             if at <= time.time():
                 return "密码待改（即将自动重置）"
-            return f"密码待改（{time.strftime('%H:%M', time.localtime(at))} 到期）"
+            return self._deadline_label(at)
         if state == "processing":
             return "密码待改（正在处理）"
         if state == "rotated":
@@ -2084,7 +2089,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.2"
+    plugin_version = "3.9.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

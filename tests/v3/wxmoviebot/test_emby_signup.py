@@ -184,7 +184,8 @@ def test_register_creates_user_binds_and_schedules_rotation():
     text = _reply(plugin)
     assert "账号已开通" in text and "用户名：张三" in text
     assert f"密码：{rec['issued_password']}" in text
-    assert "https://emby.test" in text and "5 分钟内" in text
+    assert "https://emby.test" in text
+    assert "密码待改（" in text and "到期）" in text
 
 
 def test_register_policy_drops_login_state_and_admin():
@@ -791,12 +792,12 @@ def test_replies_have_no_menu_hint():
 
 
 def test_reset_unbound_schedules_rotation_and_hints():
-    """老账号没绑定任何微信：重置也要排轮换，并且当场提示 5 分钟内改密码。"""
+    """老账号没绑定任何微信：重置也要排轮换，并且在回复里标出到期时间。"""
     plugin, module, signup, fake = _with_fake(
         users=[{"Id": "u1", "Name": "老账号"}], admin_talkers="wxid_admin")
     _parse(module, _payload(talker="wxid_admin", content="/重置密码 老账号"))
     text = _reply(plugin)
-    assert "5 分钟内请登录并改成自己的密码" in text
+    assert "密码待改（" in text and "到期）" in text
     assert "看全部命令" not in text
     rec = _binding(signup, MS.EmbySignup.STANDALONE_PREFIX + "u1")
     assert rec and rec["standalone"] is True
@@ -856,3 +857,17 @@ def test_every_single_command_reply_is_one_message():
         plugin._bridge.setdefault("cmds", []).clear()
         _parse(module, _payload(talker="wxid_a", msgId=hash(content) & 0xFFFF, content=content))
         assert len(_replies(plugin)) == 1, content
+
+
+def test_deadline_label_matches_state_page():
+    """回复里的到期时间和 /我的账号 的状态行必须是同一句。"""
+    plugin, module, signup, fake = _with_fake(users=[{"Id": "u1", "Name": "张三"}])
+    _seed(signup, wxid="wxid_a", username="张三", user_id="u1", rotate_at=time.time() + 120)
+    _parse(module, _payload(talker="wxid_a", content="/我的账号"))
+    status_reply = _reply(plugin)
+    assert "密码待改（" in status_reply and "到期）" in status_reply
+    plugin._bridge.setdefault("cmds", []).clear()
+    _parse(module, _payload(talker="wxid_a", msgId=2, content="/重置密码"))
+    reset_reply = _reply(plugin)
+    line = [x for x in reset_reply.split("\n") if x.startswith("⏱")][0]
+    assert "密码待改（" in line and "到期）" in line
