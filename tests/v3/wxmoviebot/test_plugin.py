@@ -2192,3 +2192,78 @@ def test_looks_complete_only_for_sentence_endings():
     assert f("要我现在重试吗？")
     assert not f("当前有 1 个下载任务，正在")
     assert not f("短")
+
+
+# ---------------------------------------------------------------- 3.10.0：三窗口读流
+
+def test_reader_empty_stream_reports_eof_then_first_byte():
+    """空流先报 eof；_ai_stream 会把它归成 first_byte（没吐正文），据此重试。"""
+    import time
+    mod = _load_plugin()
+
+    class Silent:
+        def iter_lines(self):
+            return iter([])
+
+    state = {"reason": ""}
+    started = time.monotonic()
+    lines = mod.WxMovieBot._read_sse_lines(
+        Silent(), time.monotonic() + 5, state=state, first_byte=0.3, idle=0.2)
+    assert lines == []
+    assert state["reason"] == "eof"
+    assert time.monotonic() - started < 2
+
+
+def test_reader_first_byte_window_covers_tool_silence():
+    """工具链静默期不能按空闲超时判死：首段正文窗口没到就继续等。"""
+    import time
+    mod = _load_plugin()
+
+    class LateAnswer:
+        def iter_lines(self):
+            time.sleep(0.4)          # 模拟工具执行期间的静默
+            yield 'data: {"choices":[{"delta":{"content":"工具跑完了，"}}]}'
+
+    state = {"reason": ""}
+    lines = mod.WxMovieBot._read_sse_lines(
+        LateAnswer(), time.monotonic() + 5, state=state, first_byte=2.0, idle=0.2)
+    assert state["reason"] == "eof"
+    assert any("工具跑完了" in line for line in lines)
+
+
+def test_reader_idle_stops_after_content():
+    import time
+    mod = _load_plugin()
+
+    class Stalling:
+        def iter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"前半句，"}}]}'
+            time.sleep(5)
+
+    state = {"reason": ""}
+    mod.WxMovieBot._read_sse_lines(Stalling(), time.monotonic() + 10, state=state,
+                                   first_byte=2.0, idle=0.2)
+    assert state["reason"] == "idle"
+
+
+def test_reader_deadline_wins():
+    import time
+    mod = _load_plugin()
+
+    class Stalling:
+        def iter_lines(self):
+            time.sleep(5)
+
+    state = {"reason": ""}
+    mod.WxMovieBot._read_sse_lines(Stalling(), time.monotonic() + 0.3, state=state,
+                                   first_byte=5.0, idle=5.0)
+    assert state["reason"] == "deadline"
+
+
+def test_first_byte_timeout_is_configurable_and_exposed():
+    plugin = _plugin(ai_first_byte_timeout=45)
+    assert plugin._ai_first_byte_timeout == 45.0
+    status = plugin._bridge_status()
+    assert status["aiFirstByteTimeout"] == 45.0
+    form, defaults = plugin.get_form()
+    assert defaults["ai_first_byte_timeout"] == 90

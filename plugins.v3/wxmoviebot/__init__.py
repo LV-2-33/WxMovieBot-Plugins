@@ -282,6 +282,9 @@ _AI_SYSTEM_PROMPT = (
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
+#: 首字节（其实是「首段正文」）超时：MoviePilot Agent 执行工具期间**一个字节都不发**，
+#: 所以这个窗口要盖住整段工具链（实测工具串 20~40s，留到 90s）。
+_AI_FIRST_BYTE_TIMEOUT = 90.0
 #: 流式读超时 = 空闲超时：这么久没有新数据就主动收工，不再干等总超时。
 #: 顺带就是「首字节超时」——一个字都没吐时，读超时先到，直接换临时会话重试。
 _AI_IDLE_TIMEOUT = 20.0
@@ -2112,7 +2115,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.9"
+    plugin_version = "3.10.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2197,6 +2200,7 @@ class WxMovieBot(_PluginBase):
     _ai_refusal_mode: str = "two_stage"
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
+    _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
     _ai_tool_events: List[str] = []
     _hooks_ok: bool = False
     # Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
@@ -2312,6 +2316,12 @@ class WxMovieBot(_PluginBase):
                 else _AI_IDLE_TIMEOUT)))
         except (TypeError, ValueError):
             self._ai_idle_timeout = _AI_IDLE_TIMEOUT
+        try:
+            self._ai_first_byte_timeout = max(10.0, min(300.0, float(
+                cfg.get("ai_first_byte_timeout") if cfg.get("ai_first_byte_timeout") is not None
+                else _AI_FIRST_BYTE_TIMEOUT)))
+        except (TypeError, ValueError):
+            self._ai_first_byte_timeout = _AI_FIRST_BYTE_TIMEOUT
         try:
             self._turn_lock_wait = max(5.0, min(600.0,
                 float(cfg.get("turn_lock_wait") if cfg.get("turn_lock_wait") is not None else 180)))
@@ -2816,7 +2826,8 @@ class WxMovieBot(_PluginBase):
 
     def note_ai_tool_event(self, text: str) -> None:
         """记录一条 Agent 工具进度（状态页 + 日志），下次卡住能看出卡在哪一步。"""
-        item = f"{time.strftime('%H:%M:%S')} {str(text or '').strip()[:60]}"
+        fragment = str(text or "").strip().split("\n", 1)[0][:60]
+        item = f"{time.strftime('%H:%M:%S')} {fragment}"
         if not item.strip():
             return
         try:
@@ -3178,17 +3189,19 @@ class WxMovieBot(_PluginBase):
         deadline = time.monotonic() + total
         # 读超时 = 空闲超时：模型挂住时 20 秒就放我们走，而不是一直等到总超时。
         # 一个字都还没吐的时候，这个超时就是「首字节超时」。
-        idle = max(1.0, min(float(getattr(self, "_ai_idle_timeout", _AI_IDLE_TIMEOUT)), total))
+        idle = max(1.0, float(getattr(self, "_ai_idle_timeout", _AI_IDLE_TIMEOUT)))
+        first_byte = max(1.0, float(getattr(self, "_ai_first_byte_timeout", _AI_FIRST_BYTE_TIMEOUT)))
         self._ai_stop_reason = ""
 
         import requests
 
-        pair = (min(5.0, total), idle)
+        # socket 读超时要盖住「首段正文」窗口（工具链执行期间没有任何字节）
+        pair = (min(5.0, total), max(first_byte, idle))
         try:
             response = requests.post(url, data=body, headers=headers, timeout=pair, stream=True)
         except requests.exceptions.ReadTimeout:
             self._ai_stop_reason = "first_byte"
-            logger.warning(f"AI 端点 {idle:.0f}s 没有响应头，放弃本轮")
+            logger.warning(f"AI 端点 {max(first_byte, idle):.0f}s 没有响应头，放弃本轮")
             return 0, []
         except Exception as error:  # noqa: BLE001
             self._ai_stop_reason = "connect"
@@ -3200,7 +3213,8 @@ class WxMovieBot(_PluginBase):
             return status, []
         state: Dict[str, Any] = {"reason": ""}
         try:
-            lines = self._read_sse_lines(response, deadline, on_status, on_tick, state=state)
+            lines = self._read_sse_lines(response, deadline, on_status, on_tick, state=state,
+                                         first_byte=first_byte, idle=idle)
         finally:
             self._close_response(response)
         reason = str(state.get("reason") or "")
@@ -3213,37 +3227,84 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def _read_sse_lines(response: Any, deadline: float, on_status: Any = None,
-                        on_tick: Any = None, state: Any = None) -> List[str]:
+                        on_tick: Any = None, state: Any = None,
+                        first_byte: Optional[float] = None,
+                        idle: Optional[float] = None) -> List[str]:
+        """边收边判三个窗口：首段正文 / 空闲 / 总量。
+
+        为什么用后台线程收：宿主 Agent 跑工具时**一个字节都不发**，同步
+        `for line in stream` 会卡在 socket 读上，没法单独判「首段正文超时」和「空闲超时」。
+        线程只负责往队列里塞，判定全在主循环里做（精确到 0.2 秒）。
+        """
+        import queue as _queue  # noqa: PLC0415
+
         lines: List[str] = []
-        iterator = getattr(response, "iter_lines", None)
-        stream = iterator() if callable(iterator) else response
-        try:
-            for raw in stream:
-                if time.monotonic() > deadline:
-                    if state is not None:
-                        state["reason"] = "deadline"
-                    logger.warning("AI 响应超时，使用已收到的部分内容")
-                    break
-                if raw is None:
-                    continue
-                text = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else str(raw)
-                if on_tick is not None:
+        first_limit = float(first_byte if first_byte is not None else _AI_FIRST_BYTE_TIMEOUT)
+        idle_limit = float(idle if idle is not None else _AI_IDLE_TIMEOUT)
+        started = time.monotonic()
+        last_at = started
+        got_content = False
+
+        box: Any = _queue.Queue()
+
+        def _pump() -> None:
+            try:
+                iterator = getattr(response, "iter_lines", None)
+                stream = iterator() if callable(iterator) else response
+                for raw in stream:
+                    box.put(raw)
+            except Exception as error:  # noqa: BLE001
+                box.put(error)
+            finally:
+                box.put(None)
+
+        threading.Thread(target=_pump, name="ai-sse-reader", daemon=True).start()
+        while True:
+            now = time.monotonic()
+            if now > deadline:
+                if state is not None:
+                    state["reason"] = "deadline"
+                logger.warning("AI 响应到达总超时，使用已收到的部分内容")
+                break
+            if not got_content and now - started > first_limit:
+                if state is not None:
+                    state["reason"] = "first_byte"
+                logger.warning(f"AI {first_limit:.0f}s 没有吐出任何正文（卡在工具或模型），收工")
+                break
+            if got_content and now - last_at > idle_limit:
+                if state is not None:
+                    state["reason"] = "idle"
+                logger.warning(f"AI 流 {idle_limit:.0f}s 没有新数据，主动收工")
+                break
+            try:
+                item = box.get(timeout=0.2)
+            except _queue.Empty:
+                continue
+            if item is None:
+                if state is not None:
+                    state["reason"] = "eof"
+                break
+            if isinstance(item, Exception):
+                if state is not None:
+                    state["reason"] = "idle" if got_content else "first_byte"
+                logger.warning(f"AI 流读取中断（{type(item).__name__}）：{item!r}")
+                break
+            text = item.decode("utf-8", "ignore") if isinstance(item, bytes) else str(item)
+            if on_tick is not None:
+                try:
+                    on_tick()
+                except Exception:  # noqa: BLE001
+                    pass
+            if text:
+                lines.append(text)
+                last_at = time.monotonic()
+                if '"delta"' in text and '"content"' in text:
+                    got_content = True
+                if on_status is not None:
                     try:
-                        on_tick()
+                        _notify_status(text, on_status)
                     except Exception:  # noqa: BLE001
                         pass
-                if text:
-                    lines.append(text)
-                    if on_status is not None:
-                        try:
-                            _notify_status(text, on_status)
-                        except Exception:  # noqa: BLE001
-                            pass
-        except Exception as error:  # noqa: BLE001 - 读流中断不算致命
-            if state is not None:
-                has_content = any('"delta"' in line and '"content"' in line for line in lines)
-                state["reason"] = "idle" if has_content else "first_byte"
-            logger.warning(f"AI 流读取中断（{type(error).__name__}）：{error!r}")
         return lines
 
     @staticmethod
@@ -4085,6 +4146,7 @@ class WxMovieBot(_PluginBase):
             "aiServerSession": self._ai_server_session,
             "aiTimeout": self._ai_timeout,
             "aiIdleTimeout": self._ai_idle_timeout,
+            "aiFirstByteTimeout": self._ai_first_byte_timeout,
             "lastAiStopReason": self._ai_stop_reason,
             "lastAiToolEvents": self.last_ai_tool_events(),
             "aiHistory": self._ai_history,
@@ -4697,8 +4759,13 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "ai_idle_timeout",
-                                "label": "空闲超时（秒，这么久没新字就收工/重试）",
+                                "label": "空闲超时（秒，有正文后停更就收工）",
                                 "placeholder": "20"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ai_first_byte_timeout",
+                                "label": "首段正文超时（秒，盖住工具链静默期）",
+                                "placeholder": "90"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
@@ -4973,6 +5040,7 @@ class WxMovieBot(_PluginBase):
             "ai_first": True,
             "ai_timeout": 90,
             "ai_idle_timeout": 20,
+            "ai_first_byte_timeout": 90,
             "ai_history": 6,
             "ai_shared_session": True,
             "new_conversation": False,
