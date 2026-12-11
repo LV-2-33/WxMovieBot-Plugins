@@ -2,6 +2,9 @@
 
 这是 `WxMovieBot`（微信影视助手）的**插件仓库**，可以直接加进 MoviePilot 的插件市场。
 
+> 仓库里现在有两个插件：**WxMovieBot**（微信影视助手，本文主体）
+> 和 **EmbyMCP**（Emby 用户管理 MCP，见文末「EmbyMCP」一节）。
+
 ```
 WxMovieBot/                     ← 仓库根（推 GitHub 时就是它）
 ├── package.v3.json             V3 插件索引
@@ -1172,3 +1175,69 @@ cp -a plugins.v3/wxmoviebot/__init__.py plugins/wxmoviebot/__init__.py
 
 漏了这步的症状：市场里显示新版本、`install` 也返回成功，但跑起来还是旧版本
 （因为 `install` 发现 `get_plugin_ids()` 里已有该 id 就只走 `install_reg` 统计，不下载）。
+
+
+---
+
+# EmbyMCP —— Emby 用户管理 MCP 插件
+
+把 Emby 的用户管理做成 MCP 工具，**注册不需要邀请码**：大模型说「给他开个号」，
+插件直接调 Emby 管理员接口建号 → 复制模板用户权限 → 设密码 → 登录验证，然后把账号密码吐出来。
+
+## 文件位置
+
+```
+plugins/embymcp/__init__.py        ★ MoviePilot 安装器实际读取（单文件插件）
+plugins.v3/embymcp/__init__.py     市场索引目录（内容与上面完全一致）
+icons/embymcp.png                  图标
+```
+
+单文件是刻意的：本地 zip 安装多文件包会报
+`本地插件安装失败：插件未能加载到运行环境`，单文件是实测能装的形态。
+
+## 装
+
+MoviePilot → 设置 → 插件 → 插件市场 → 添加仓库
+`https://github.com/LV-2-33/WxMovieBot-Plugins` → 刷新 → 搜「Emby MCP」→ 安装 → 启用。
+
+启用后进配置页填：Emby 地址、管理员 API Key、权限模板用户 ID、登录地址（发给用户看的那个），
+保存即起服务（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）。
+
+## 接 MCP 客户端
+
+```json
+{
+  "mcpServers": {
+    "emby": {
+      "type": "http",
+      "url": "http://<MoviePilot地址>:3112/mcp",
+      "headers": { "Authorization": "Bearer <插件配置页里的访问令牌>" }
+    }
+  }
+}
+```
+
+SSE 老客户端用 `http://<地址>:3112/sse?token=<访问令牌>`。
+自检：`curl http://<地址>:3112/health`（不需要令牌）。
+
+## 工具（17 个）
+
+`emby_server_info`｜`emby_list_users`｜**`emby_register_user`（无邀请码建号）**｜
+`emby_register_batch`｜`emby_get_user`｜`emby_reset_password`｜`emby_update_policy`｜
+`emby_set_enabled`｜`emby_delete_user`｜`emby_list_libraries`｜`emby_set_library_access`｜
+`emby_list_sessions`｜`emby_kick_session`｜`emby_activity_log`｜`emby_stats`｜
+`emby_recent_plays`｜`emby_audit_log`
+
+另有 prompt：`emby-register-guide`、`emby-user-admin-guide`。
+
+## 防滥用
+
+没有邀请码，靠这几层兜：Bearer 令牌、`max_users`（用户数上限）、`register_per_hour`
+（每小时上限）、`name_pattern`（命名正则）、`reserved_names`（保留名）、
+管理员账户默认禁改、全量操作审计（`emby_audit_log` / 插件页 `/audit`）。
+
+## 实测
+
+Emby 4.10.2.0：建号 → 复制模板 Policy → 设密码 → `AuthenticateByName` 验证登录 → 删号，全通；
+复制模板时会丢掉 `LockedOutDate` / `InvalidLoginAttemptCount` / `AccessSchedules`，
+否则新号一出生就被锁在门外。

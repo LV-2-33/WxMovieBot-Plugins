@@ -76,5 +76,18 @@
       "v3.7.9": "图片也去重：3.7.8 只给文字加了通知去重，图片仍会出两张 —— 图片走的同样是 on_notice + post_message 两条路径。现在 enqueue_image_for_wechat 按「会话 + 图片 URL」共用同一套去重窗口（notice_dedupe_seconds，默认 30 秒），日志打「同一张图重复，已跳过」。",
       "v3.8.0": "配置页精简：固定回复重写为多行编辑器（一行一条「关键词 => 回复」，附匹配规则说明），删掉固定回复备用字段 fixed_replies_line（仍兼容数组/字符串老配置）；删掉 SSE 通道（/wxbridge/stream、_sse_emit、订阅者集合，只留长轮询）；删掉用户昵称映射 user_aliases 与群名映射 group_aliases（AI 身份说明改用入站 senderName + 角色）；删掉「微信侧不再走 插件自己的 /inbox」提示条。"
     }
+  },
+  "EmbyMCP": {
+    "name": "Emby MCP",
+    "description": "把 Emby 用户管理做成 MCP 工具：无需邀请码直接建号（复制模板权限）、改权限、封禁、踢会话、看统计",
+    "labels": "工具,MCP,Emby",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/YOUR_GITHUB/MoviePilot-Plugins/main/icons/embymcp.png",
+    "author": "YG",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首个版本：纯标准库 MCP 服务（Streamable HTTP + SSE，Bearer 认证），17 个工具；注册不需要邀请码——建号→复制模板用户 Policy→设密码→登录验证；配额（用户数/每小时）、命名规则、保留名、管理员保护、操作审计；插件页可查状态、手动建号、重置令牌。"
+    }
   }
 }
