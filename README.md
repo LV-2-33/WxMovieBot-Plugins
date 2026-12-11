@@ -1200,8 +1200,20 @@ icons/embymcp.png                  图标
 MoviePilot → 设置 → 插件 → 插件市场 → 添加仓库
 `https://github.com/LV-2-33/WxMovieBot-Plugins` → 刷新 → 搜「Emby MCP」→ 安装 → 启用。
 
-启用后进配置页填：Emby 地址、管理员 API Key、权限模板用户 ID、登录地址（发给用户看的那个），
-保存即起服务（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）。
+启用后**只需要填一个**「权限模板用户 ID」（想复制谁的文件权限就填谁的 Emby 用户 ID），保存即起服务
+（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）。
+
+### 配置从哪来（v1.0.1 起）
+
+Emby 地址和 API Key **不用手填**：
+
+| 宿主版本 | 取哪里 |
+|---|---|
+| V3 | 「设置 → 媒体服务器」里第一台**启用**的 `emby`，读 `config.host` / `config.apikey` |
+| V2 | `EMBY_HOST` / `EMBY_API_KEY`（外网地址取 `EMBY_PLAY_HOST`） |
+
+登录地址留空时，自动用媒体服务器配置里的外网地址（`play_host`）；想连另一台 Emby 才在插件里手填，
+手填优先。诊断：`GET /api/v1/plugin/EmbyMCP/emby-detect?apikey=<MP令牌>`，会告诉你地址、来源、Key 打码。
 
 ## 接 MCP 客户端
 
