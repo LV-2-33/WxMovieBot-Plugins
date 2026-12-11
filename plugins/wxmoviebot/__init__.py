@@ -45,10 +45,16 @@ import html
 import json
 import os
 import re
+import secrets
+import ssl
 import threading
 import random
+import string
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Body, Request
@@ -401,6 +407,36 @@ _BRIDGE_DEFAULTS: Dict[str, Any] = {
 
 
 
+# ---- Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
+#
+# 这一块原来是一个独立插件（EmbyMCP）+ MCP 协议层，现在并进来：
+# 建号、改密、绑定表、轮换都长在 WxMovieBot 里，和 /搜索、/订阅 一样是它的一条命令。
+# Emby 地址 / API Key 不单独配，从 MoviePilot「设置 → 媒体服务器」里那台启用的 Emby 读。
+_EMBY_NAME_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fa5]{2,20}$")
+_EMBY_RESERVED = ("admin", "root", "administrator", "system", "emby", "guest")
+# 符号集刻意不含 $ 和空格：Emby 客户端粘贴、微信里复制都不容易走样
+_EMBY_PW_SYMBOLS = "!@#%^&*-_+="
+_EMBY_PW_DEFAULT = 12
+# 一条微信文本最多这么长；超了由插件侧按行切条（手机模块不做分片，也没有分片接口）
+_EMBY_TEXT_CHUNK = 1500
+_EMBY_ROTATE_TICK = 60          # 轮换线程扫描间隔（秒）
+_EMBY_ROTATE_MAX_FAIL = 6       # 连续失败 6 次标 failed，不再重排
+_EMBY_CFG_TTL = 60.0            # 从宿主读 Emby 地址/Key 的缓存秒数
+_EMBY_LOGIN_URL_FALLBACK = "https://emby.example.com"
+_EMBY_PAGE_MAX_ROWS = 20        # 状态页最多列这么多条绑定，避免整页刷屏
+_EMBY_COMMAND_ALIASES: Dict[str, str] = {
+    "/注册": "register",
+    "/重置密码": "reset",
+    "/重置": "reset",
+    "/绑定": "bind",
+    "/解绑": "unbind",
+    "/我的账号": "info",
+    "/我的帐号": "info",
+    "/用户列表": "users",
+    "/菜单": "menu",
+    "/帮助": "menu",
+    "/?": "menu",
+}
 # ---- 渠道模块专用常量（原来在 wxbridge_module.py）
 SOURCE_TAG = "wxbridge"        # 入站请求必须带这个 source，避免截胡别的渠道
 _MAX_TEXT = 1200               # 一条微信消息最多这么长
@@ -598,6 +634,12 @@ class WxBridgeModule(_ModuleBase):
         # ---- 名片（type=42）：单独成句，不能进搜索也不能喂给 AI
         if msg_type == 42 or payload.get("cardUser"):
             return self._handle_card(plugin, talker, payload)
+
+        # ---- Emby 账号命令（/注册 /重置密码 /绑定 /解绑 /我的账号 /用户列表 /菜单）
+        # 拦截点放在这里：上面那几道护栏（echo/self/去重/回读/过旧）已经跑完，
+        # 但还没进「宿主斜杠命令」和「AI」——命中就直接回，宿主不认识 /注册，AI 会抢答成说明。
+        if plugin.emby_commands_enabled() and plugin.handle_emby_command(payload, content):
+            return None
 
         # ---- 群消息：不再看有没有 @，一律处理（v2.4.0 取消 @ 门槛）
 
@@ -905,14 +947,1087 @@ class WxBridgeModule(_ModuleBase):
             self._reply(talker, notice)
         return None
 
+class _CommandError(Exception):
+    """命令被规则拦下：message 就是直接回给用户的那句话。"""
+
+
+class _EmbyError(Exception):
+    """Emby 调用失败。status=0 表示网络层失败（连不上 / 超时）。"""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.message = message
+        self.status = int(status or 0)
+
+    def __str__(self) -> str:  # pragma: no cover - 只为日志可读
+        return f"{self.message}（HTTP {self.status}）" if self.status else self.message
+
+
+class _EmbyClient:
+    """一个 Emby 服务端 + 一把管理员 API Key 的薄封装（纯标准库，urllib）。
+
+    接口都按 Emby 实测行为写：
+        GET    /Users                        -> 用户数组（含 Policy）
+        POST   /Users/New                    {"Name": "x"} -> 用户对象
+        POST   /Users/{id}/Policy            <policy json> -> 204
+        POST   /Users/{id}/Password          {"CurrentPw":"","NewPw":"x"} -> 204
+        POST   /Users/AuthenticateByName      {"Username":"x","Pw":"y"} -> 会话（不带管理员 token！）
+        DELETE /Users/{id}                   -> 204
+    """
+
+    DEFAULT_TIMEOUT = 12.0
+
+    def __init__(self, base_url: str, api_key: str,
+                 timeout: Optional[float] = None, verify_tls: bool = True,
+                 client_name: str = "WxMovieBot"):
+        base = (base_url or "").strip()
+        if base and "://" not in base:
+            base = "http://" + base
+        self.base_url = base.rstrip("/")
+        self.api_key = (api_key or "").strip()
+        self.timeout = float(timeout or self.DEFAULT_TIMEOUT)
+        self.verify_tls = bool(verify_tls)
+        self.client_name = client_name
+
+    def _authorization(self) -> str:
+        return (f'MediaBrowser Client="{self.client_name}", Device="MoviePilot", '
+                f'DeviceId="wxmoviebot", Version="1.0"')
+
+    def _request(self, method: str, path: str,
+                 params: Optional[Dict[str, Any]] = None,
+                 body: Optional[Any] = None,
+                 token: bool = True) -> Any:
+        if not self.base_url:
+            raise _EmbyError("没有配置 Emby 地址")
+        if token and not self.api_key:
+            raise _EmbyError("没有配置 Emby API Key")
+
+        url = self.base_url + path
+        if params:
+            clean = {k: v for k, v in params.items() if v is not None}
+            if clean:
+                url += ("&" if "?" in url else "?") + urllib.parse.urlencode(clean, doseq=True)
+
+        headers = {"Accept": "application/json", "X-Emby-Authorization": self._authorization()}
+        if token and self.api_key:
+            headers["X-Emby-Token"] = self.api_key
+        payload = None
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        request = urllib.request.Request(url, data=payload, headers=headers, method=method)
+        context = None
+        if url.lower().startswith("https://") and not self.verify_tls:
+            context = ssl._create_unverified_context()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=context) as resp:
+                status, raw = int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            try:
+                raw = exc.read() or b""
+            except Exception:  # noqa: BLE001
+                raw = b""
+        except urllib.error.URLError as exc:
+            raise _EmbyError(f"连不上 Emby：{getattr(exc, 'reason', exc)}", 0) from exc
+        except (OSError, ValueError) as exc:
+            raise _EmbyError(f"连不上 Emby：{exc}", 0) from exc
+
+        text = raw.decode("utf-8", "replace") if raw else ""
+        if status >= 400:
+            raise _EmbyError(self._friendly(status, text, method, path), status)
+        if not text.strip():
+            return {}
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"_raw": text}
+
+    @staticmethod
+    def _friendly(status: int, text: str, method: str, path: str) -> str:
+        detail = (text or "").strip().replace("\n", " ")[:160]
+        if status in (401, 403):
+            return f"Emby 拒绝了这把 API Key（HTTP {status}），检查媒体服务器配置里带的 Key 是不是管理员权限"
+        if status == 404:
+            return f"Emby 里找不到这个对象或接口：{method} {path}"
+        if status == 400:
+            return f"Emby 参数不合法：{detail or '（无返回内容）'}"
+        if status >= 500:
+            return f"Emby 服务端出错（HTTP {status}）：{detail or '（无返回内容）'}"
+        return f"Emby 调用失败（HTTP {status}）：{detail or '（无返回内容）'}"
+
+    # -- 用户 ---------------------------------------------------------------
+
+    def users(self) -> List[Dict[str, Any]]:
+        data = self._request("GET", "/Users")
+        return data if isinstance(data, list) else []
+
+    def user(self, user_id: str) -> Dict[str, Any]:
+        data = self._request("GET", f"/Users/{user_id}")
+        return data if isinstance(data, dict) else {}
+
+    def find_user(self, name_or_id: str) -> Optional[Dict[str, Any]]:
+        key = str(name_or_id or "").strip()
+        if not key:
+            return None
+        users = self.users()
+        for user in users:
+            if str(user.get("Id")) == key:
+                return user
+        lowered = key.casefold()
+        for user in users:
+            if str(user.get("Name", "")).casefold() == lowered:
+                return user
+        return None
+
+    def create_user(self, name: str) -> Dict[str, Any]:
+        data = self._request("POST", "/Users/New", body={"Name": name})
+        return data if isinstance(data, dict) else {}
+
+    def update_policy(self, user_id: str, policy: Dict[str, Any]) -> Any:
+        return self._request("POST", f"/Users/{user_id}/Policy", body=policy)
+
+    def set_password(self, user_id: str, new_password: str, current_password: str = "") -> Any:
+        return self._request("POST", f"/Users/{user_id}/Password",
+                             body={"CurrentPw": current_password or "",
+                                   "NewPw": new_password or ""})
+
+    def delete_user(self, user_id: str) -> Any:
+        return self._request("DELETE", f"/Users/{user_id}")
+
+    def authenticate(self, username: str, password: str) -> Dict[str, Any]:
+        """用户名+密码换会话。**不带管理员 token**：带上就等于「用管理员身份登录」，
+        密码错了也会成功，轮换判定会永远以为用户没改密码。"""
+        data = self._request("POST", "/Users/AuthenticateByName",
+                             body={"Username": username, "Pw": password}, token=False)
+        return data if isinstance(data, dict) else {}
+
+
+class EmbySignup:
+    """WxMovieBot 内部的 Emby 账号子模块：建号 / 改密 / 绑定 / 一次性密码轮换。
+
+    数据落在 `save_data("emby_bindings")`：一张按 wxid 索引的绑定表，不建库。
+    密码是「一次性」的：下发后 D 分钟没改 → 自动重置，只回一条提示（不含新密码）。
+    """
+
+    DATA_KEY = "emby_bindings"
+    DATA_VERSION = 1
+    #: 跟「上一次登录状态」绑死的字段，复制模板权限时要丢掉，否则新号一出生就被锁
+    POLICY_DROP = ("LockedOutDate", "InvalidLoginAttemptCount", "AccessSchedules")
+
+    def __init__(self, plugin: Any):
+        self._plugin = plugin
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._stop.set()
+        self._generation = 0
+        self._thread: Optional[threading.Thread] = None
+        self._creds: Dict[str, Any] = {}
+        self._creds_at = 0.0
+        self._last_tick = 0.0
+        self._last_result = ""
+
+    # ---------------------------------------------------------------- 配置
+
+    def enabled(self) -> bool:
+        return bool(getattr(self._plugin, "_emby_enabled", True))
+
+    def rotate_minutes(self) -> int:
+        try:
+            return max(0, min(1440, int(getattr(self._plugin, "_emby_rotate_minutes", 5) or 0)))
+        except (TypeError, ValueError):
+            return 5
+
+    def password_len(self) -> int:
+        try:
+            return max(8, min(64, int(getattr(self._plugin, "_emby_password_len", _EMBY_PW_DEFAULT)
+                                     or _EMBY_PW_DEFAULT)))
+        except (TypeError, ValueError):
+            return _EMBY_PW_DEFAULT
+
+    def max_users(self) -> int:
+        try:
+            return max(0, int(getattr(self._plugin, "_emby_max_users", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def group_allow(self) -> bool:
+        return bool(getattr(self._plugin, "_emby_group_allow", True))
+
+    def template_user_id(self) -> str:
+        return str(getattr(self._plugin, "_emby_template_user_id", "") or "").strip()
+
+    # ---------------------------------------------------------------- Emby 凭据
+
+    def _host_emby(self, refresh: bool = False) -> Dict[str, Any]:
+        """从 MoviePilot 宿主读 Emby 地址与 API Key（60 秒缓存，取不到返回 {}）。
+
+        V3：媒体服务器配置表（MediaServerHelper），取第一台启用的 emby；
+        V2：settings.EMBY_HOST / EMBY_API_KEY。整个函数不抛异常。
+        """
+        now = time.time()
+        if not refresh and self._creds and now - self._creds_at < _EMBY_CFG_TTL:
+            return self._creds
+        creds: Dict[str, Any] = {}
+        try:  # V3
+            from app.application.mediaserver import MediaServerHelper  # noqa: PLC0415
+
+            configs = MediaServerHelper().get_configs() or {}
+            items = configs.items() if isinstance(configs, dict) else []
+            for name, conf in items:
+                if str(getattr(conf, "type", "") or "").lower() != "emby":
+                    continue
+                if getattr(conf, "enabled", True) is False:
+                    continue
+                cfg = getattr(conf, "config", None) or {}
+                if not isinstance(cfg, dict):
+                    continue
+                host = cfg.get("host") or cfg.get("url")
+                key = cfg.get("apikey") or cfg.get("api_key") or cfg.get("token")
+                if host and key:
+                    creds = {"url": str(host), "api_key": str(key),
+                             "play_host": cfg.get("play_host") or cfg.get("play_url"),
+                             "source": f"媒体服务器「{name}」"}
+                    break
+        except Exception:  # noqa: BLE001 - 宿主版本差异不该让命令挂掉
+            creds = {}
+        if not creds:
+            import importlib  # noqa: PLC0415
+
+            for module_name in ("app.sdk.config", "app.core.config"):
+                try:
+                    settings = importlib.import_module(module_name).settings
+                except Exception:  # noqa: BLE001
+                    continue
+                host = getattr(settings, "EMBY_HOST", None)
+                key = getattr(settings, "EMBY_API_KEY", None)
+                if host and key:
+                    creds = {"url": str(host), "api_key": str(key),
+                             "play_host": getattr(settings, "EMBY_PLAY_HOST", None),
+                             "source": "设置 EMBY_HOST / EMBY_API_KEY"}
+                    break
+        self._creds, self._creds_at = creds, now
+        return creds
+
+    def client(self) -> _EmbyClient:
+        creds = self._host_emby()
+        if not creds.get("url") or not creds.get("api_key"):
+            raise _EmbyError(
+                "没读到 Emby 地址 / API Key：MoviePilot「设置 → 媒体服务器」里没有启用的 Emby")
+        return _EmbyClient(str(creds["url"]), str(creds["api_key"]))
+
+    def login_url(self) -> str:
+        creds = self._host_emby()
+        host = str(creds.get("play_host") or creds.get("url") or "").strip()
+        if not host:
+            return _EMBY_LOGIN_URL_FALLBACK
+        if "://" not in host:
+            host = "http://" + host
+        return host.rstrip("/")
+
+    # ---------------------------------------------------------------- 存储
+
+    def _load(self) -> Dict[str, Any]:
+        raw: Any = {}
+        try:
+            raw = self._plugin.get_data(self.DATA_KEY)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"[EmbySignup] 读绑定表失败：{error!r}")
+        if not isinstance(raw, dict):
+            raw = {}
+        items = raw.get("bindings")
+        if not isinstance(items, dict):
+            items = {}
+        clean: Dict[str, Any] = {}
+        for key, rec in items.items():
+            if key and isinstance(rec, dict):
+                clean[str(key)] = dict(rec)
+        try:
+            version = int(raw.get("version") or self.DATA_VERSION)
+        except (TypeError, ValueError):
+            version = self.DATA_VERSION
+        return {"version": version, "bindings": clean}
+
+    def _save(self, data: Dict[str, Any]) -> None:
+        try:
+            self._plugin.save_data(self.DATA_KEY, {
+                "version": self.DATA_VERSION,
+                "bindings": data.get("bindings") or {},
+            })
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"[EmbySignup] 绑定表写盘失败：{error!r}")
+
+    @staticmethod
+    def _binding_by_username(bindings: Dict[str, Any], username: str,
+                             ignore_wxid: str = "") -> Optional[Tuple[str, Dict[str, Any]]]:
+        key = str(username or "").casefold()
+        for wxid, rec in (bindings or {}).items():
+            if wxid == ignore_wxid:
+                continue
+            if str(rec.get("emby_username", "")).casefold() == key:
+                return wxid, rec
+        return None
+
+    @staticmethod
+    def _binding_by_user_id(bindings: Dict[str, Any], user_id: str,
+                            ignore_wxid: str = "") -> Optional[Tuple[str, Dict[str, Any]]]:
+        key = str(user_id or "")
+        if not key:
+            return None
+        for wxid, rec in (bindings or {}).items():
+            if wxid == ignore_wxid:
+                continue
+            if str(rec.get("emby_user_id", "")) == key:
+                return wxid, rec
+        return None
+
+    # ---------------------------------------------------------------- 密码 / 名字
+
+    def generate_password(self, length: Optional[int] = None) -> str:
+        """大小写+数字+符号各至少一个，无空格。"""
+        size = max(8, min(64, int(length or self.password_len())))
+        body = [secrets.choice(string.ascii_lowercase),
+                secrets.choice(string.ascii_uppercase),
+                secrets.choice(string.digits),
+                secrets.choice(_EMBY_PW_SYMBOLS)]
+        alphabet = string.ascii_letters + string.digits + _EMBY_PW_SYMBOLS
+        body += [secrets.choice(alphabet) for _ in range(size - len(body))]
+        secrets.SystemRandom().shuffle(body)
+        return "".join(body)
+
+    def validate_name(self, name: str) -> str:
+        value = str(name or "").strip()
+        if not value:
+            raise _CommandError("用户名不能为空。用法：/注册 用户名")
+        if not _EMBY_NAME_RE.fullmatch(value):
+            raise _CommandError("用户名只能用中文/字母/数字/_/-，2-20 位")
+        if value.casefold() in {x.casefold() for x in _EMBY_RESERVED}:
+            raise _CommandError(f"「{value}」是保留名，换一个")
+        return value
+
+    @staticmethod
+    def _fail(exc: Exception) -> "_CommandError":
+        status = int(getattr(exc, "status", 0) or 0)
+        if not status:
+            return _CommandError("Emby 没连上，先找管理员检查媒体服务器配置")
+        if status in (401, 403):
+            return _CommandError("Emby 拒绝了管理员 API Key，找管理员检查媒体服务器配置")
+        return _CommandError(str(getattr(exc, "message", exc)))
+
+    # ---------------------------------------------------------------- 文本发送
+
+    @staticmethod
+    def split_text(text: str, limit: int = _EMBY_TEXT_CHUNK) -> List[str]:
+        """按行切成每段不超过 limit 的若干条（手机侧不分片，所以这里必须切）。"""
+        raw = str(text or "")
+        if not raw:
+            return []
+        if limit <= 0 or len(raw) <= limit:
+            return [raw]
+        chunks: List[str] = []
+        buf = ""
+        for line in raw.split("\n"):
+            candidate = line if not buf else buf + "\n" + line
+            if len(candidate) <= limit:
+                buf = candidate
+                continue
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            buf = line
+        if buf:
+            chunks.append(buf)
+        return chunks or [raw]
+
+    def send(self, talker: str, text: str) -> None:
+        if not talker or not text:
+            return
+        for chunk in self.split_text(text):
+            try:
+                self._plugin.enqueue_for_wechat(talker, chunk)
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"[EmbySignup] 回消息入队失败（{talker}）：{error!r}")
+
+    # ---------------------------------------------------------------- 命令入口
+
+    @staticmethod
+    def parse_command(content: str) -> Optional[Tuple[str, List[str]]]:
+        raw = str(content or "").strip().replace("／", "/")
+        if not raw.startswith("/"):
+            return None
+        parts = raw.split()
+        if not parts:
+            return None
+        action = _EMBY_COMMAND_ALIASES.get(parts[0].casefold())
+        if not action:
+            return None
+        return action, parts[1:]
+
+    @staticmethod
+    def identity_of(payload: Dict[str, Any]) -> Tuple[str, str, str]:
+        """返回 (wxid, talker, nickname)。
+
+        私聊时模块给的 `sender` 是空（它只在群消息里从正文前缀拆出发送者），
+        而私聊的 talker 本来就是对方 wxid —— 所以身份键取 `sender or talker`。
+        """
+        talker = str(payload.get("talker") or "").strip()
+        sender = str(payload.get("sender") or "").strip()
+        nickname = str(payload.get("senderName") or "").strip()
+        return (sender or talker), talker, nickname
+
+    def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
+        """命中 Emby 命令就处理并回消息，返回 True（调用方直接 return，不进 AI）。"""
+        parsed = self.parse_command(content)
+        if parsed is None:
+            return False
+        action, args = parsed
+        self._last_result = ""
+        wxid, talker, nickname = self.identity_of(payload)
+        if not wxid:
+            return True
+        is_group = bool(payload.get("isGroup")) or talker.endswith("@chatroom")
+        try:
+            is_admin = bool(self._plugin.is_admin_talker(
+                talker, str(payload.get("sender") or "")))
+        except Exception:  # noqa: BLE001 - 宿主接口变了也别让命令哑掉
+            is_admin = False
+        try:
+            texts = self.dispatch(action, args, wxid=wxid, talker=talker,
+                                  nickname=nickname, is_admin=is_admin, is_group=is_group)
+        except _CommandError as error:
+            texts = [str(error)]
+            self._last_result = f"{action}: 拒绝（{error}）"
+        except _EmbyError as error:
+            texts = [self._fail(error).args[0]]
+            self._last_result = f"{action}: Emby 失败（{error}）"
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"[EmbySignup] 命令 {action} 处理异常：{error!r}")
+            texts = ["Emby 账号命令出错了，稍后再试；一直这样就把日志里 [EmbySignup] 那段发给管理员。"]
+            self._last_result = f"{action}: 异常 {error!r}"
+        for text in texts:
+            self.send(talker, text)
+        logger.info(f"[EmbySignup] 命令 {action} · {wxid} · {talker} · 结果 {self._last_result or '已回'}")
+        return True
+
+    def dispatch(self, action: str, args: List[str], *, wxid: str, talker: str,
+                 nickname: str, is_admin: bool, is_group: bool) -> List[str]:
+        if action == "menu":
+            return [self.menu_text(wxid, is_admin)]
+        if action == "register":
+            if not args:
+                raise _CommandError("用法：/注册 用户名")
+            return self.register(args[0], wxid=wxid, talker=talker,
+                                 nickname=nickname, is_admin=is_admin, is_group=is_group)
+        if action == "reset":
+            return self.reset(args[0] if args else "", wxid=wxid, talker=talker,
+                              is_admin=is_admin)
+        if action == "bind":
+            return self.bind(args, wxid=wxid, talker=talker,
+                             nickname=nickname, is_admin=is_admin)
+        if action == "unbind":
+            return self.unbind(args[0] if args else "", wxid=wxid, is_admin=is_admin)
+        if action == "info":
+            return self.info(wxid)
+        if action == "users":
+            return self.list_users(is_admin)
+        raise _CommandError("不认识的命令，发 /菜单 看全部命令")
+
+    # ---------------------------------------------------------------- 注册 / 重置 / 绑定
+
+    def _save_binding(self, wxid: str, rec: Dict[str, Any]) -> None:
+        with self._lock:
+            data = self._load()
+            data["bindings"][wxid] = dict(rec)
+            self._save(data)
+
+    def register(self, username: str, *, wxid: str, talker: str, nickname: str,
+                 is_admin: bool, is_group: bool) -> List[str]:
+        if is_group and not self.group_allow():
+            raise _CommandError(f"群里不办开号，请私聊我发：/注册 用户名")
+        name = self.validate_name(username)
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            mine = bindings.get(wxid)
+            other = self._binding_by_username(bindings, name)
+        if mine:
+            raise _CommandError(f"本微信已绑定 {mine.get('emby_username')}，要换号先 /解绑")
+        if other:
+            raise _CommandError(f"{name} 已绑定其他微信，找管理员处理")
+
+        client = self.client()
+        users = client.users()
+        if any(str(u.get("Name", "")).casefold() == name.casefold() for u in users):
+            raise _CommandError(f"用户 {name} 已存在。要改密码用：/重置密码 {name}")
+        limit = self.max_users()
+        if limit and len(users) >= limit:
+            raise _CommandError(f"Emby 用户数已到上限 {limit}，先找管理员处理")
+
+        created = client.create_user(name)
+        user_id = str(created.get("Id") or "")
+        if not user_id:
+            raise _CommandError("Emby 建号没返回用户 Id，这次没建成")
+
+        try:
+            policy = self._policy_for(client, created, user_id)
+        except _CommandError:
+            # 取模板权限失败：账号已经建出来了，先删掉，别留半成品
+            self._safe_delete(client, user_id, name)
+            raise
+        try:
+            client.update_policy(user_id, policy)
+        except _EmbyError as error:
+            # 权限没写进去也要能登录，记日志继续（后面登录验证会兜底）
+            logger.warning(f"[EmbySignup] {name} 写权限失败：{error}")
+
+        password = self.generate_password()
+        try:
+            client.set_password(user_id, password)
+        except _EmbyError as error:
+            self._safe_delete(client, user_id, name)
+            raise _CommandError(
+                f"给 {name} 设密码失败，已回滚删号。找管理员检查 Emby 配置") from error
+
+        try:
+            client.authenticate(name, password)
+        except _EmbyError as error:
+            status = int(getattr(error, "status", 0) or 0)
+            if status in (401, 400):
+                self._safe_delete(client, user_id, name)
+                raise _CommandError(
+                    f"{name} 建好了但登录验证没通过，已回滚删号；把日志里 [EmbySignup] 那段发给管理员"
+                ) from error
+            logger.warning(f"[EmbySignup] {name} 登录验证异常（不删号）：{error}")
+
+        now = time.time()
+        minutes = self.rotate_minutes()
+        rec = {
+            "wxid": wxid,
+            "nickname": nickname or "",
+            "talker": talker or wxid,
+            "emby_username": name,
+            "emby_user_id": user_id,
+            "bound_at": int(now),
+            "bound_by": "self" if not is_admin else f"admin:{wxid}",
+            "issued_password": password if minutes > 0 else "",
+            "issued_at": int(now) if minutes > 0 else 0,
+            "rotate_at": int(now + minutes * 60) if minutes > 0 else 0,
+            "rotate_state": "pending" if minutes > 0 else "off",
+            "fail_count": 0,
+        }
+        self._save_binding(wxid, rec)
+        self._last_result = f"注册 {name}（{user_id}）"
+
+        lines = ["✅ 账号已开通（已绑定本微信）",
+                 f"用户名：{name}",
+                 f"密码：{password}",
+                 f"登录地址：{self.login_url()}"]
+        if minutes > 0:
+            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码，否则这个密码会自动失效。")
+        else:
+            lines.append("密码长期有效，建议登录后自己改一次。")
+        lines.append("发 /菜单 看全部命令")
+        return ["\n".join(lines)]
+
+    def _policy_for(self, client: _EmbyClient, created: Dict[str, Any],
+                    user_id: str) -> Dict[str, Any]:
+        """新号权限底稿：模板用户 > Emby 新号默认 Policy；再去掉登录态字段。"""
+        base: Dict[str, Any] = {}
+        template_id = self.template_user_id()
+        if template_id:
+            try:
+                base = dict(client.user(template_id).get("Policy") or {})
+            except _EmbyError as error:
+                raise _CommandError(f"权限模板用户 {template_id} 取不到权限：{error}") from error
+        if not base:
+            base = dict(created.get("Policy") or {})
+        if not base:
+            try:
+                base = dict(client.user(user_id).get("Policy") or {})
+            except _EmbyError:
+                base = {}
+        for field in self.POLICY_DROP:
+            base.pop(field, None)
+        base["IsAdministrator"] = False
+        base["IsDisabled"] = False
+        return base
+
+    @staticmethod
+    def _safe_delete(client: _EmbyClient, user_id: str, name: str) -> None:
+        try:
+            client.delete_user(user_id)
+            logger.info(f"[EmbySignup] 已回滚删号：{name}（{user_id}）")
+        except _EmbyError as error:
+            logger.error(f"[EmbySignup] 回滚删号失败：{name}（{user_id}）：{error}")
+
+    def _user_id_of(self, client: _EmbyClient, rec: Dict[str, Any]) -> str:
+        user_id = str(rec.get("emby_user_id") or "")
+        if user_id:
+            return user_id
+        user = client.find_user(str(rec.get("emby_username") or ""))
+        return str((user or {}).get("Id") or "")
+
+    def reset(self, username: str, *, wxid: str, talker: str, is_admin: bool) -> List[str]:
+        target = str(username or "").strip()
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            mine = bindings.get(wxid)
+        if not target:
+            if not mine:
+                raise _CommandError("你还没绑定 Emby 账号。先 /绑定 用户名，或 /注册 用户名")
+            target = str(mine.get("emby_username") or "")
+        elif not is_admin:
+            if not mine or str(mine.get("emby_username", "")).casefold() != target.casefold():
+                raise _CommandError("只能重置自己绑定的账号")
+
+        client = self.client()
+        user = client.find_user(target)
+        if not user:
+            raise _CommandError(f"Emby 里没有 {target} 这个账号")
+        if (user.get("Policy") or {}).get("IsAdministrator"):
+            raise _CommandError("管理员账号不支持重置")
+        user_id = str(user.get("Id") or "")
+        if not user_id:
+            raise _CommandError(f"Emby 里没有 {target} 这个账号")
+
+        password = self.generate_password()
+        try:
+            client.set_password(user_id, password)
+        except _EmbyError as error:
+            raise self._fail(error) from error
+        self._last_result = f"重置 {target}（{user_id}）"
+
+        # 这个号绑在谁身上：轮换按那条绑定的会话发提示；没绑定就只回本次请求者
+        now = time.time()
+        minutes = self.rotate_minutes()
+        owner_talker = ""
+        owner_wxid = ""
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            found = self._binding_by_user_id(bindings, user_id)
+            if not found:
+                found = self._binding_by_username(bindings, str(user.get("Name") or target))
+            if found:
+                owner_wxid, rec = found
+                if minutes > 0:
+                    rec["issued_password"] = password
+                    rec["issued_at"] = int(now)
+                    rec["rotate_at"] = int(now + minutes * 60)
+                    rec["rotate_state"] = "pending"
+                    rec["fail_count"] = 0
+                rec["emby_user_id"] = user_id
+                rec["emby_username"] = str(user.get("Name") or target)
+                if not rec.get("talker"):
+                    rec["talker"] = owner_wxid
+                self._save(data)
+                owner_talker = str(rec.get("talker") or owner_wxid)
+
+        lines = [f"🔑 密码已重置（{target}）",
+                 f"新密码：{password}",
+                 f"登录地址：{self.login_url()}"]
+        if minutes > 0 and found:
+            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码。")
+        lines.append("发 /菜单 看全部命令")
+
+        # 管理员替别人重置：密码只发到那个号绑定的会话，请求者只收到一句「已发过去」
+        if owner_talker and owner_wxid and owner_wxid != wxid and owner_talker != talker:
+            self.send(owner_talker, "\n".join(lines))
+            return [f"🔑 已重置 {target}，新密码已发到它的绑定会话（{owner_talker}）。"]
+        return ["\n".join(lines)]
+
+    def bind(self, args: List[str], *, wxid: str, talker: str,
+             nickname: str, is_admin: bool) -> List[str]:
+        if not args:
+            raise _CommandError("用法：/绑定 用户名（管理员可 /绑定 用户名 wxid）")
+        username = str(args[0]).strip()
+        target_wxid, target_talker = wxid, talker
+        if len(args) >= 2:
+            if not is_admin:
+                raise _CommandError("只有管理员能替别人绑定")
+            given = str(args[1]).strip()
+            if not _RE_WECHAT_TALKER.match(given):
+                raise _CommandError(f"「{given}」不像一个 wxid / 群 id")
+            target_wxid, target_talker = given, given
+
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            mine = bindings.get(target_wxid)
+        if mine:
+            raise _CommandError(f"本微信已绑定 {mine.get('emby_username')}，要换号先 /解绑")
+
+        client = self.client()
+        user = client.find_user(username)
+        if not user:
+            raise _CommandError(f"Emby 里没有 {username} 这个账号")
+        user_id = str(user.get("Id") or "")
+        user_name = str(user.get("Name") or username)
+        if not user_id:
+            raise _CommandError(f"Emby 里没有 {username} 这个账号")
+
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            other = (self._binding_by_user_id(bindings, user_id)
+                     or self._binding_by_username(bindings, user_name))
+            if other and other[0] != target_wxid:
+                raise _CommandError(f"{user_name} 已绑定其他微信，找管理员处理")
+            rec = {
+                "wxid": target_wxid,
+                "nickname": nickname or "",
+                "talker": target_talker or target_wxid,
+                "emby_username": user_name,
+                "emby_user_id": user_id,
+                "bound_at": int(time.time()),
+                "bound_by": "self" if target_wxid == wxid else f"admin:{wxid}",
+                "issued_password": "",
+                "issued_at": 0,
+                "rotate_at": 0,
+                "rotate_state": "off",
+                "fail_count": 0,
+            }
+            bindings[target_wxid] = rec
+            self._save({"version": self.DATA_VERSION, "bindings": bindings})
+        self._last_result = f"绑定 {user_name} → {target_wxid}"
+        if target_wxid == wxid:
+            return [f"✅ 已绑定：{user_name}（本微信）\n发 /菜单 看全部命令"]
+        return [f"✅ 已绑定：{user_name} → {target_wxid}（代绑）"]
+
+    def unbind(self, target: str, *, wxid: str, is_admin: bool) -> List[str]:
+        target_wxid = str(target or "").strip() or wxid
+        if target_wxid != wxid:
+            if not is_admin:
+                raise _CommandError("只有管理员能解绑别人")
+            if not _RE_WECHAT_TALKER.match(target_wxid):
+                raise _CommandError(f"「{target_wxid}」不像一个 wxid / 群 id")
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            rec = bindings.get(target_wxid)
+            if not rec:
+                raise _CommandError("这个微信还没绑定 Emby 账号" if target_wxid == wxid
+                                    else f"没找到 {target_wxid} 的绑定")
+            bindings.pop(target_wxid, None)
+            self._save({"version": self.DATA_VERSION, "bindings": bindings})
+        name = str(rec.get("emby_username") or "?")
+        self._last_result = f"解绑 {name} ← {target_wxid}"
+        return [f"✅ 已解绑：{name}（账号还在，密码不变）"]
+
+    # ---------------------------------------------------------------- 查询
+
+    def _state_text(self, rec: Dict[str, Any]) -> str:
+        state = str(rec.get("rotate_state") or "")
+        try:
+            at = float(rec.get("rotate_at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if state == "pending" and at:
+            if at <= time.time():
+                return "密码待改（即将自动重置）"
+            return f"密码待改（{time.strftime('%H:%M', time.localtime(at))} 到期）"
+        if state == "processing":
+            return "密码待改（正在处理）"
+        if state == "rotated":
+            return "密码已自动重置，发 /重置密码 拿新的"
+        if state == "failed":
+            return "密码待改（上次轮换失败，发 /重置密码 重来）"
+        return "正常"
+
+    def info(self, wxid: str) -> List[str]:
+        rec = (self._load().get("bindings") or {}).get(wxid)
+        if not rec:
+            return ["📗 你还没绑定 Emby 账号。\n"
+                    "发 /注册 用户名 开个新号，或 /绑定 用户名 绑定已有的。"]
+        return [f"📗 你绑定的是：{rec.get('emby_username') or '?'}",
+                f"状态：{self._state_text(rec)}"]
+
+    def list_users(self, is_admin: bool) -> List[str]:
+        if not is_admin:
+            raise _CommandError("这个命令只有管理员能用")
+        client = self.client()
+        users = client.users()
+        bindings = (self._load().get("bindings") or {})
+        by_id = {str(u.get("Id")): u for u in users if u.get("Id")}
+        bound_rows: List[Tuple[str, str]] = []
+        used_ids = set()
+        for wxid, rec in bindings.items():
+            user = by_id.get(str(rec.get("emby_user_id") or ""))
+            if user is None:
+                name_wanted = str(rec.get("emby_username") or "").casefold()
+                for candidate in users:
+                    if str(candidate.get("Name", "")).casefold() == name_wanted:
+                        user = candidate
+                        break
+            name = str((user or {}).get("Name") or rec.get("emby_username") or "?")
+            marks: List[str] = []
+            if user is None:
+                marks.append("⚠ 账号已不存在，管理员可 /解绑 " + wxid)
+            else:
+                used_ids.add(str(user.get("Id") or ""))
+                policy = user.get("Policy") or {}
+                if policy.get("IsAdministrator"):
+                    marks.append("管理员")
+                if policy.get("IsDisabled"):
+                    marks.append("已禁用")
+                marks.append(self._state_text(rec))
+            nick = str(rec.get("nickname") or "").strip()
+            nick_text = f" 昵称「{nick}」" if nick else ""
+            bound_rows.append((name.casefold(), f"{name} · {wxid}{nick_text} · " + " · ".join(marks)))
+        free_rows: List[Tuple[str, str]] = []
+        for user in users:
+            user_id = str(user.get("Id") or "")
+            if user_id and user_id in used_ids:
+                continue
+            name = str(user.get("Name") or "?")
+            free_rows.append((name.casefold(), name))
+        bound_rows.sort(key=lambda item: item[0])
+        free_rows.sort(key=lambda item: item[0])
+
+        lines = [f"👥 Emby 用户 {len(users)}｜已绑定 {len(bound_rows)}｜未绑定 {len(free_rows)}", ""]
+        lines.append("已绑定")
+        if not bound_rows:
+            lines.append("（无）")
+        for index, (_, text) in enumerate(bound_rows, 1):
+            lines.append(f"{index}. {text}")
+        lines += ["", "未绑定"]
+        if not free_rows:
+            lines.append("（无）")
+        for index, (_, text) in enumerate(free_rows, len(bound_rows) + 1):
+            lines.append(f"{index}. {text}")
+        return ["\n".join(lines)]
+
+    def menu_text(self, wxid: str, is_admin: bool) -> str:
+        rec = (self._load().get("bindings") or {}).get(wxid)
+        lines = ["📋 Emby 账号命令", "", "开号",
+                 "/注册 用户名     建号并绑定本微信",
+                 "/重置密码        重置我绑定的账号", "", "账号",
+                 "/我的账号        查看绑定与密码状态",
+                 "/绑定 用户名     绑定已有 Emby 账号",
+                 "/解绑            解除绑定"]
+        if is_admin:
+            lines += ["", "管理员",
+                      "/重置密码 用户名    重置任意账号",
+                      "/绑定 用户名 wxid   帮别人绑定",
+                      "/解绑 wxid          解除别人的绑定",
+                      "/用户列表           列出所有用户（已绑定 / 未绑定）"]
+        if rec:
+            lines += ["", f"当前状态：已绑定 {rec.get('emby_username') or '?'}（{self._state_text(rec)}）"]
+        else:
+            lines += ["", "当前状态：还没绑定 Emby 账号",
+                      "发 /注册 用户名 开个新号，或 /绑定 用户名 绑定已有的"]
+        return "\n".join(lines)
+
+    def page_lines(self) -> List[str]:
+        """状态页用：一行一条，不做表格（VTable 会把整页渲染成空白）。"""
+        if not self.enabled():
+            return ["Emby 账号命令：关"]
+        bindings = (self._load().get("bindings") or {})
+        lines = [f"Emby 账号命令：开（窗口 {self.rotate_minutes()} 分钟，已绑定 {len(bindings)} 个）"]
+        if not bindings:
+            lines.append("（暂无绑定）")
+        for index, (wxid, rec) in enumerate(bindings.items()):
+            if index >= _EMBY_PAGE_MAX_ROWS:
+                lines.append(f"…另有 {len(bindings) - _EMBY_PAGE_MAX_ROWS} 条，发 /用户列表 看全部")
+                break
+            lines.append(f"· {rec.get('emby_username') or '?'} · {wxid} · {self._state_text(rec)}")
+        if self._last_tick:
+            lines.append(f"上次轮换扫描：{time.strftime('%H:%M:%S', time.localtime(self._last_tick))}")
+        if self._last_result:
+            lines.append(f"最近一次命令：{self._last_result}")
+        return lines
+
+    # ---------------------------------------------------------------- 轮换线程
+
+    def start(self) -> None:
+        """起轮换线程。插件每次 reload 都会走这里：先停旧线程，避免叠加。"""
+        self.stop()
+        self._recover_stale()
+        if not self.enabled() or self.rotate_minutes() <= 0:
+            logger.info("[EmbySignup] 轮换未启用（命令开关关着，或窗口分钟数为 0）")
+            return
+        self._stop = threading.Event()
+        self._generation += 1
+        generation = self._generation
+        self._thread = threading.Thread(target=self._loop, args=(generation,),
+                                        name="emby-rotate", daemon=True)
+        self._thread.start()
+        logger.info(f"[EmbySignup] 轮换线程已启动：每 {_EMBY_ROTATE_TICK} 秒扫一次，"
+                    f"窗口 {self.rotate_minutes()} 分钟")
+
+    def _recover_stale(self) -> None:
+        """上次进程在轮换中途被杀：processing 是中间态，重启后放回 pending 重试。
+
+        不这么做的话，那条记录会永远停在 processing，密码就再也不会被轮换了。
+        """
+        with self._lock:
+            data = self._load()
+            bindings = data.get("bindings") or {}
+            stale = [wxid for wxid, rec in bindings.items()
+                     if str(rec.get("rotate_state") or "") == "processing"]
+            if not stale:
+                return
+            for wxid in stale:
+                bindings[wxid]["rotate_state"] = "pending"
+            self._save(data)
+        logger.warning(f"[EmbySignup] 重启后发现 {len(stale)} 条轮换停在 processing，已放回 pending")
+
+    def stop(self) -> None:
+        """停轮换线程：置旗 + 换代号，旧线程醒来就自己退出。"""
+        self._generation += 1
+        event = getattr(self, "_stop", None)
+        if event is not None:
+            try:
+                event.set()
+            except Exception:  # noqa: BLE001
+                pass
+        self._thread = None
+
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def _loop(self, generation: int) -> None:
+        event = self._stop
+        while not event.wait(_EMBY_ROTATE_TICK):
+            if generation != self._generation or not self.enabled():
+                return
+            try:
+                self.rotate_tick()
+            except Exception as error:  # noqa: BLE001 - 一次扫描失败不能把线程搞死
+                logger.error(f"[EmbySignup] 轮换扫描异常：{error!r}")
+
+    def rotate_tick(self, now: Optional[float] = None) -> int:
+        """扫一次到期项，返回处理条数。"""
+        minutes = self.rotate_minutes()
+        if minutes <= 0:
+            return 0
+        now = float(now or time.time())
+        self._last_tick = now
+        due: List[str] = []
+        for wxid, rec in (self._load().get("bindings") or {}).items():
+            if str(rec.get("rotate_state") or "") != "pending":
+                continue
+            try:
+                at = float(rec.get("rotate_at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if at and now >= at:
+                due.append(wxid)
+        handled = 0
+        for wxid in due:
+            try:
+                self._rotate_one(wxid)
+                handled += 1
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"[EmbySignup] 轮换 {wxid} 异常：{error!r}")
+        return handled
+
+    def _rotate_one(self, wxid: str) -> None:
+        with self._lock:
+            data = self._load()
+            rec = (data.get("bindings") or {}).get(wxid)
+            if not rec or str(rec.get("rotate_state") or "") != "pending":
+                return
+            rec["rotate_state"] = "processing"
+            self._save(data)
+            rec = dict(rec)
+
+        username = str(rec.get("emby_username") or "")
+        issued = str(rec.get("issued_password") or "")
+        talker = str(rec.get("talker") or wxid)
+        if not username or not issued:
+            self._finish(wxid, "skipped", "没有暂存密码")
+            return
+        try:
+            client = self.client()
+        except _EmbyError as error:
+            self._retry(wxid, str(error))
+            return
+
+        # 判据：Emby 没有「密码最后修改时间」，旧密码还登得上就是没改
+        try:
+            client.authenticate(username, issued)
+        except _EmbyError as error:
+            status = int(getattr(error, "status", 0) or 0)
+            if status == 401:
+                self._finish(wxid, "skipped", "用户已改密码")
+            elif status in (400, 403, 404):
+                self._finish(wxid, "skipped", f"试登录被拒（HTTP {status}），按已改处理")
+            else:
+                self._retry(wxid, str(error))
+            return
+
+        user_id = self._user_id_of(client, rec)
+        if not user_id:
+            self._retry(wxid, "找不到 Emby 用户 Id")
+            return
+        new_password = self.generate_password()
+        try:
+            client.set_password(user_id, new_password)
+        except _EmbyError as error:
+            self._retry(wxid, str(error))
+            return
+
+        self._finish(wxid, "rotated", "已自动重置")
+        self._last_result = f"轮换 {username}"
+        self.send(talker, f"⏱ {username} 的密码 {self.rotate_minutes()} 分钟未修改，已自动重置。\n"
+                          "要新密码请发：/重置密码")
+
+    def _retry(self, wxid: str, reason: str) -> None:
+        with self._lock:
+            data = self._load()
+            rec = (data.get("bindings") or {}).get(wxid)
+            if not rec:
+                return
+            try:
+                fails = int(rec.get("fail_count") or 0) + 1
+            except (TypeError, ValueError):
+                fails = 1
+            rec["fail_count"] = fails
+            if fails >= _EMBY_ROTATE_MAX_FAIL:
+                # failed 是终态：暂存密码按「处理完立即清空」一起清掉
+                rec["rotate_state"] = "failed"
+                rec["issued_password"] = ""
+                rec["issued_at"] = 0
+                rec["rotate_at"] = 0
+                self._save(data)
+                logger.error(f"[EmbySignup] 轮换 {wxid}/{rec.get('emby_username')} "
+                             f"连续失败 {fails} 次，标 failed：{reason}")
+                return
+            rec["rotate_state"] = "pending"
+            self._save(data)
+        logger.warning(f"[EmbySignup] 轮换 {wxid} 失败第 {fails} 次，下轮重试：{reason}")
+
+    def _finish(self, wxid: str, state: str, note: str) -> None:
+        with self._lock:
+            data = self._load()
+            rec = (data.get("bindings") or {}).get(wxid)
+            if not rec:
+                return
+            rec["rotate_state"] = state
+            if state in ("rotated", "skipped", "failed"):
+                rec["issued_password"] = ""
+                rec["issued_at"] = 0
+                rec["rotate_at"] = 0
+                rec["fail_count"] = 0
+            self._save(data)
+            username = str(rec.get("emby_username") or "?")
+        logger.info(f"[EmbySignup] 轮换 {wxid}/{username} → {state}（{note}）")
+
+
 class WxMovieBot(_PluginBase):
     """微信 ↔ MoviePilot 的桥。"""
 
     # ---- 元数据 ----
     plugin_name = "微信影视助手"
-    plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
+    plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.8.0"
+    plugin_version = "3.9.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -995,6 +2110,14 @@ class WxMovieBot(_PluginBase):
     # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
     _ai_server_session: bool = True
     _hooks_ok: bool = False
+    # Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
+    _emby_enabled: bool = True
+    _emby_template_user_id: str = ""
+    _emby_password_len: int = _EMBY_PW_DEFAULT
+    _emby_max_users: int = 0
+    _emby_rotate_minutes: int = 5
+    _emby_group_allow: bool = True
+    _emby: Optional[EmbySignup] = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -1171,15 +2294,46 @@ class WxMovieBot(_PluginBase):
         # 渠道令牌：不用宿主 API_TOKEN，插件自己发一个
         self._channel_secret = str(self.get_data("channel_secret") or "").strip()
         if not self._channel_secret:
-            import secrets
-
             self._channel_secret = secrets.token_urlsafe(24)
             self.save_data("channel_secret", self._channel_secret)
+
+        # ---- Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
+        # 每次 reload 都重建一次子模块：旧实例的轮换线程会被 stop() 停掉，
+        # 否则保存一次配置就多一个 60 秒扫描线程，同一个号被轮换好几次。
+        self._emby_enabled = self._as_bool(cfg.get("emby_enabled"), True)
+        self._emby_template_user_id = str(cfg.get("emby_template_user_id") or "").strip()
+        self._emby_group_allow = self._as_bool(cfg.get("emby_group_allow"), True)
+        try:
+            self._emby_password_len = max(8, min(64, int(
+                cfg.get("emby_password_len") if cfg.get("emby_password_len") is not None
+                else _EMBY_PW_DEFAULT)))
+        except (TypeError, ValueError):
+            self._emby_password_len = _EMBY_PW_DEFAULT
+        try:
+            self._emby_max_users = max(0, int(cfg.get("emby_max_users") or 0))
+        except (TypeError, ValueError):
+            self._emby_max_users = 0
+        try:
+            self._emby_rotate_minutes = max(0, min(1440, int(
+                cfg.get("emby_rotate_minutes") if cfg.get("emby_rotate_minutes") is not None
+                else 5)))
+        except (TypeError, ValueError):
+            self._emby_rotate_minutes = 5
+        previous = getattr(self, "_emby", None)
+        if previous is not None:
+            try:
+                previous.stop()
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 停旧轮换线程失败：{error!r}")
+        self._emby = EmbySignup(self)
+        self._emby.start()
 
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 初始化：enabled={self._enabled} "
             f"ai_first={self._ai_first}(timeout={self._ai_timeout}s,history={self._ai_history}) "
-            f"bridge=v{self._bridge.get('version')} 通知={self._notify_enabled}"
+            f"bridge=v{self._bridge.get('version')} 通知={self._notify_enabled} "
+            f"Emby命令={'开' if self._emby_enabled else '关'}"
+            f"(轮换{self._emby_rotate_minutes}分)"
         )
 
         if self._enabled:
@@ -1196,6 +2350,12 @@ class WxMovieBot(_PluginBase):
             self.unregister_module()
         finally:
             self._enabled = False
+            signup = getattr(self, "_emby", None)
+            if signup is not None:
+                try:
+                    signup.stop()
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(f"{self.plugin_name} 停轮换线程失败：{error!r}")
 
     # ------------------------------------------------------------------ 模块注入
 
@@ -1465,8 +2625,10 @@ class WxMovieBot(_PluginBase):
         result: Dict[str, Any] = {}
         try:
             result = self._bridge_enqueue(talker, str(content), quote=quote)
+            # 只记第一行：Emby 开号/重置的正文第二行就是明文密码，整段打日志等于泄露
+            preview = str(content).split("\n", 1)[0][:40]
             logger.info(
-                f"{self.plugin_name} 出站 → {talker}：{str(content)[:40]!r} "
+                f"{self.plugin_name} 出站 → {talker}：{preview!r} "
                 f"(id={result.get('id')}, pending={result.get('pending')})"
             )
         except Exception as error:  # noqa: BLE001
@@ -2175,6 +3337,33 @@ class WxMovieBot(_PluginBase):
         return any(t and any(t == x or x.endswith(t) for x in who)
                    for t in self._admin_talkers)
 
+    # ---- Emby 账号命令 ----
+
+    def emby_signup(self) -> Optional[EmbySignup]:
+        return getattr(self, "_emby", None)
+
+    def emby_commands_enabled(self) -> bool:
+        return bool(self._emby_enabled and getattr(self, "_emby", None) is not None)
+
+    def is_emby_command(self, text: str) -> bool:
+        """这条是不是 Emby 账号命令（只认命令词，别的斜杠命令一律放给宿主）。"""
+        raw = str(text or "").strip().replace("／", "/")
+        if not raw.startswith("/"):
+            return False
+        head = raw.split()[0].casefold() if raw.split() else ""
+        return head in _EMBY_COMMAND_ALIASES
+
+    def handle_emby_command(self, payload: Dict[str, Any], text: str) -> bool:
+        """命中就回消息并返回 True；调用方拿到 True 直接 return，不进 AI、不交宿主。"""
+        signup = getattr(self, "_emby", None)
+        if signup is None or not self._emby_enabled:
+            return False
+        try:
+            return signup.handle_command(payload, text)
+        except Exception as error:  # noqa: BLE001 - 命令面板不能因为一次异常哑掉
+            logger.error(f"{self.plugin_name} Emby 命令处理异常：{error!r}")
+            return True
+
     def member_command_blocked(self, text: str) -> bool:
         return bool(text and self._member_blocked_re
                     and self._member_blocked_re.search(text))
@@ -2566,7 +3755,7 @@ class WxMovieBot(_PluginBase):
                         "version": int(state.get("version") or 0),
                         "pending": len(state.get("cmds") or [])}
         elif self._dedupe_hit(talker, content):
-            logger.debug(f"{self.plugin_name} 出站去重：{talker} ← {content[:30]!r}")
+            logger.debug(f"{self.plugin_name} 出站去重：{talker} ← {content.split(chr(10), 1)[0][:30]!r}")
             state = self._bridge_state()
             return {"id": "", "deduped": True,
                     "version": int(state.get("version") or 0),
@@ -3496,6 +4685,41 @@ class WxMovieBot(_PluginBase):
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
+                                "model": "emby_enabled", "label": "启用 Emby 账号命令"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "emby_template_user_id",
+                                "label": "权限模板用户 ID（空=用新号默认权限）",
+                                "placeholder": "留空即可"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "emby_password_len", "label": "自动密码长度",
+                                "placeholder": "12"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "emby_max_users", "label": "Emby 用户数上限（0=不限）",
+                                "placeholder": "0"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "emby_rotate_minutes",
+                                "label": "密码轮换分钟数（0=关闭）",
+                                "placeholder": "5"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "emby_group_allow", "label": "群聊允许注册/发密码"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                            {"component": "VAlert", "props": {
+                                "type": "info", "variant": "tonal", "density": "compact",
+                                "text": "命令：/菜单 /注册 用户名 /重置密码 [用户名] "
+                                        "/绑定 用户名 [wxid] /解绑 [wxid] /我的账号 "
+                                        "/用户列表（管理员）。\n"
+                                        "Emby 地址与 API Key 不用配：取自 MoviePilot"
+                                        "「设置 → 媒体服务器」里那台启用的 Emby。\n"
+                                        "密码下发后 N 分钟未改会自动重置，只回一条提示（不含新密码）。"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
                                 "model": "bridge_enabled", "label": "允许收发"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 9}, "content": [
                             {"component": "VAlert", "props": {
@@ -3564,6 +4788,12 @@ class WxMovieBot(_PluginBase):
             "bridge_enabled": True,
             "bridge_auto_reply": True,
             "bridge_whitelist": "",
+            "emby_enabled": True,
+            "emby_template_user_id": "",
+            "emby_password_len": _EMBY_PW_DEFAULT,
+            "emby_max_users": 0,
+            "emby_rotate_minutes": 5,
+            "emby_group_allow": True,
         }
 
     def get_page(self) -> List[dict]:
@@ -3591,6 +4821,11 @@ class WxMovieBot(_PluginBase):
             f"（类型：{'全部' if not status.get('notifyTypeTitles') else '、'.join(status.get('notifyTypeTitles') or [])}）",
             "群消息：不要求 @（群里任何消息都进 AI / 命令）",
         ]
+        signup = getattr(self, "_emby", None)
+        try:
+            lines += signup.page_lines() if signup is not None else ["Emby 账号命令：未初始化"]
+        except Exception as error:  # noqa: BLE001 - 状态页不能因为一行读不出来整页空白
+            lines.append(f"Emby 账号命令：读取失败（{error}）")
         return [
             {"component": "VRow", "content": [
                 {"component": "VCol", "props": {"cols": 12}, "content": [

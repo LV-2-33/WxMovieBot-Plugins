@@ -1,14 +1,15 @@
 {
   "WxMovieBot": {
     "name": "微信影视助手",
-    "description": "把微信桥（WxBridge）接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。",
+    "description": "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "3.8.0",
+    "version": "3.9.0",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.9.0": "并入 Emby 账号命令（原 EmbyMCP 功能），不再有独立插件 / MCP / 跨插件 HTTP。命令：/菜单 /注册 用户名 /重置密码 [用户名] /绑定 用户名 [wxid] /解绑 [wxid] /我的账号 /用户列表（管理员）。密码一次性：下发后 N 分钟（默认 5，0=关）未改自动重置，只回提示不含新密码；判据是 AuthenticateByName 试登录（不带管理员 token）。绑定表 save_data('emby_bindings') 按 wxid 索引（私聊 sender 为空 → 取 sender or talker）。Emby 地址/Key 取自 MP 媒体服务器配置。列表超过 1500 字由插件侧切条（手机侧不分片）。新增 6 个配置项；不含限流（按需求不做）。",
       "v3.7.8": "同一条通知重复修复：宿主对同一条通知同时走事件总线 on_notice 和渠道 post_message，两路都入队；出站去重窗口只有 1.5 秒，两条路径差 1.8 秒时就漏成两条一模一样的。现在两路共用一套通知去重（按「会话+正文」，默认 30 秒，notice_dedupe_seconds 可调/0=关），聊天回复不受影响；status 增加 noticeDedupe。",
       "v3.4.1": "Web 用户身份补全：POST /message/web 只入队，改为轮询 GET /message/web 历史，按角色/action 提取助手回复；超时日志打印最后响应便于适配。",
       "v3.4.0": "AI 身份可选普通 MP 用户：web_username/web_password 登录拿 JWT，改走 /api/v1/message/web，由宿主按该用户实时权限执行；用户模式失败不回落管理员，避免越权。新增 ai_identity_mode。",
