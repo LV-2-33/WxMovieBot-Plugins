@@ -282,6 +282,11 @@ _AI_SYSTEM_PROMPT = (
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
+#: 流式读超时 = 空闲超时：这么久没有新数据就主动收工，不再干等总超时。
+#: 顺带就是「首字节超时」——一个字都没吐时，读超时先到，直接换临时会话重试。
+_AI_IDLE_TIMEOUT = 20.0
+#: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
+_AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
 #: 拒答重试时临时追加的一句（同会话重试也带它）
 _REFUSAL_RETRY_HINT = "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。"
 #: 拒答重试策略：off=不重试 / same=同会话带说明重试（保记忆） / two_stage=先同会话，仍拒再换会话
@@ -2101,7 +2106,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.8"
+    plugin_version = "3.9.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2184,6 +2189,9 @@ class WxMovieBot(_PluginBase):
     # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
     _ai_server_session: bool = True
     _ai_refusal_mode: str = "two_stage"
+    _ai_stop_reason: str = ""
+    _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
+    _ai_tool_events: List[str] = []
     _hooks_ok: bool = False
     # Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
     _emby_enabled: bool = True
@@ -2290,6 +2298,14 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             self._session_epochs = {}
         self._ai_last_debug = ""
+        self._ai_stop_reason = ""
+        self._ai_tool_events = []
+        try:
+            self._ai_idle_timeout = max(5.0, min(120.0, float(
+                cfg.get("ai_idle_timeout") if cfg.get("ai_idle_timeout") is not None
+                else _AI_IDLE_TIMEOUT)))
+        except (TypeError, ValueError):
+            self._ai_idle_timeout = _AI_IDLE_TIMEOUT
         try:
             self._turn_lock_wait = max(5.0, min(600.0,
                 float(cfg.get("turn_lock_wait") if cfg.get("turn_lock_wait") is not None else 180)))
@@ -2785,6 +2801,30 @@ class WxMovieBot(_PluginBase):
         return raw.strip()
 
     @staticmethod
+    def _looks_complete(text: str) -> bool:
+        """结尾像一句话说完了（流提前断掉时用它决定「要不要当成功发出去」）。"""
+        body = str(text or "").strip()
+        if len(body) < 6:
+            return False
+        return body[-1] in _AI_SENTENCE_END
+
+    def note_ai_tool_event(self, text: str) -> None:
+        """记录一条 Agent 工具进度（状态页 + 日志），下次卡住能看出卡在哪一步。"""
+        item = f"{time.strftime('%H:%M:%S')} {str(text or '').strip()[:60]}"
+        if not item.strip():
+            return
+        try:
+            events = list(getattr(self, "_ai_tool_events", []) or [])
+            events.append(item)
+            self._ai_tool_events = events[-10:]
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info(f"{self.plugin_name} AI 工具进度：{item}")
+
+    def last_ai_tool_events(self) -> List[str]:
+        return list(getattr(self, "_ai_tool_events", []) or [])
+
+    @staticmethod
     def _looks_unfinished(text: str) -> bool:
         """结尾停在括号/冒号/逗号/省略号上 = 大概率是流被截断。"""
         tail = (text or "").rstrip()
@@ -2833,19 +2873,20 @@ class WxMovieBot(_PluginBase):
                 )
             except Exception:  # noqa: BLE001
                 pass
+        tool_cb = progress_cb or self.note_ai_tool_event
         started = time.monotonic()
         try:
             try:
                 status, lines = self._ai_stream(
                     self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout,
-                    on_status=progress_cb, on_tick=on_tick,
+                    on_status=tool_cb, on_tick=on_tick,
                 )
             except TypeError:
                 # 测试/扩展里替换成旧签名的 _ai_stream 时也能跑
                 try:
                     status, lines = self._ai_stream(
                         self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout,
-                        on_status=progress_cb,
+                        on_status=tool_cb,
                     )
                 except TypeError:
                     status, lines = self._ai_stream(
@@ -2865,25 +2906,43 @@ class WxMovieBot(_PluginBase):
 
         raw = self.strip_agent_status(self._ai_collect(lines))
         elapsed = time.monotonic() - started
+        reason = str(getattr(self, "_ai_stop_reason", "") or "")
         hit_deadline = elapsed >= max(1.0, float(self._ai_timeout)) - 0.5
-        if hit_deadline:
+        if reason == "idle":
+            logger.warning(
+                f"{self.plugin_name} AI 流 {self._ai_idle_timeout:.0f}s 没有新数据，主动收工："
+                f"已收 {len(raw)} 字 / {elapsed:.1f}s"
+            )
+        elif hit_deadline:
             logger.warning(
                 f"{self.plugin_name} AI 到达超时上限（{elapsed:.1f}s/{self._ai_timeout}s），"
                 f"内容可能不完整：{len(raw)} 字"
             )
-        if not raw.strip() and not _retry and self._auto_session_reset and elapsed < 10:
+        if not raw.strip() and not _retry and self._auto_session_reset:
             # 原来这里写的是「重置该会话版本」，但 reset_session() 只清本地历史、
             # 不动 session nonce（服务端会话模式下等于空转）。改成换一条临时会话，
             # 不碰主会话，别人和后续对话的记忆都不受影响。
-            logger.warning(f"AI 返回空流（{elapsed:.1f}s），换临时会话重试（不动主会话）：{talker}")
+            logger.warning(
+                f"{self.plugin_name} AI 没有吐出正文（原因 {reason or 'unknown'}，{elapsed:.1f}s），"
+                f"立刻换临时会话重试（不动主会话）：{talker}"
+            )
             retry_text = self.ask_ai(talker, content, extra_system=extra_system,
                                      progress_cb=progress_cb, _retry=True,
                                      _session_suffix="#empty")
             if retry_text:
                 return retry_text
-        if not raw.strip() or self._looks_unfinished(raw):
+        partial_done = reason in ("idle", "deadline") and raw.strip() and self._looks_complete(raw)
+        # 提前收工但没说到句末 → 也按不完整处理（不能把半句话发出去）
+        partial_short = reason in ("idle", "deadline") and raw.strip() and not partial_done
+        if partial_done:
+            logger.info(
+                f"{self.plugin_name} 流提前结束（{reason}），但内容已是完整句，按成功收下："
+                f"{len(raw)} 字 / {elapsed:.1f}s"
+            )
+        elif partial_short or not raw.strip() or self._looks_unfinished(raw):
             self._ai_error = (
-                f"timeout-partial({len(raw)}字/{elapsed:.1f}s)" if hit_deadline
+                f"{reason or 'partial'}-partial({len(raw)}字/{elapsed:.1f}s)"
+                if (hit_deadline or reason in ("idle", "first_byte"))
                 else f"unfinished({len(raw)}字/{elapsed:.1f}s)"
             )
             logger.warning(f"{self.plugin_name} AI 回答不完整，按失败处理：{self._ai_error}")
@@ -3109,29 +3168,54 @@ class WxMovieBot(_PluginBase):
             "Content-Type": "application/json; charset=utf-8",
             "Accept": "text/event-stream",
         }
-        deadline = time.monotonic() + max(1.0, float(timeout or 45))
+        total = max(1.0, float(timeout or 45))
+        deadline = time.monotonic() + total
+        # 读超时 = 空闲超时：模型挂住时 20 秒就放我们走，而不是一直等到总超时。
+        # 一个字都还没吐的时候，这个超时就是「首字节超时」。
+        idle = max(1.0, min(float(getattr(self, "_ai_idle_timeout", _AI_IDLE_TIMEOUT)), total))
+        self._ai_stop_reason = ""
 
         import requests
 
-        pair = (min(5.0, max(1.0, float(timeout or 45))), max(1.0, float(timeout or 45)))
-        response = requests.post(url, data=body, headers=headers, timeout=pair, stream=True)
+        pair = (min(5.0, total), idle)
+        try:
+            response = requests.post(url, data=body, headers=headers, timeout=pair, stream=True)
+        except requests.exceptions.ReadTimeout:
+            self._ai_stop_reason = "first_byte"
+            logger.warning(f"AI 端点 {idle:.0f}s 没有响应头，放弃本轮")
+            return 0, []
+        except Exception as error:  # noqa: BLE001
+            self._ai_stop_reason = "connect"
+            logger.warning(f"AI 请求建立失败：{error!r}")
+            return 0, []
         status = int(getattr(response, "status_code", 0) or 0)
         if status >= 400:
             self._close_response(response)
             return status, []
-        lines = self._read_sse_lines(response, deadline, on_status, on_tick)
-        self._close_response(response)
+        state: Dict[str, Any] = {"reason": ""}
+        try:
+            lines = self._read_sse_lines(response, deadline, on_status, on_tick, state=state)
+        finally:
+            self._close_response(response)
+        reason = str(state.get("reason") or "")
+        if not reason:
+            reason = "deadline" if time.monotonic() >= deadline - 0.5 else "eof"
+        if not lines and reason == "eof":
+            reason = "first_byte"
+        self._ai_stop_reason = reason
         return status, lines
 
     @staticmethod
     def _read_sse_lines(response: Any, deadline: float, on_status: Any = None,
-                        on_tick: Any = None) -> List[str]:
+                        on_tick: Any = None, state: Any = None) -> List[str]:
         lines: List[str] = []
         iterator = getattr(response, "iter_lines", None)
         stream = iterator() if callable(iterator) else response
         try:
             for raw in stream:
                 if time.monotonic() > deadline:
+                    if state is not None:
+                        state["reason"] = "deadline"
                     logger.warning("AI 响应超时，使用已收到的部分内容")
                     break
                 if raw is None:
@@ -3150,7 +3234,10 @@ class WxMovieBot(_PluginBase):
                         except Exception:  # noqa: BLE001
                             pass
         except Exception as error:  # noqa: BLE001 - 读流中断不算致命
-            logger.warning(f"AI 流读取中断：{error!r}")
+            if state is not None:
+                has_content = any('"delta"' in line and '"content"' in line for line in lines)
+                state["reason"] = "idle" if has_content else "first_byte"
+            logger.warning(f"AI 流读取中断（{type(error).__name__}）：{error!r}")
         return lines
 
     @staticmethod
@@ -3991,6 +4078,9 @@ class WxMovieBot(_PluginBase):
             "aiEndpoint": self._ai_endpoint(),
             "aiServerSession": self._ai_server_session,
             "aiTimeout": self._ai_timeout,
+            "aiIdleTimeout": self._ai_idle_timeout,
+            "lastAiStopReason": self._ai_stop_reason,
+            "lastAiToolEvents": self.last_ai_tool_events(),
             "aiHistory": self._ai_history,
             "aiSessionEpoch": 0,
             "orderGuard": self._order_guard,
@@ -4596,8 +4686,13 @@ class WxMovieBot(_PluginBase):
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_timeout", "label": "AI 超时（秒，Agent 带工具常要 70s+）",
-                                "placeholder": "90"}}]},
+                                "model": "ai_timeout", "label": "AI 总超时（秒，Agent 带工具常要 70s+）",
+                                "placeholder": "120"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ai_idle_timeout",
+                                "label": "空闲超时（秒，这么久没新字就收工/重试）",
+                                "placeholder": "20"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
@@ -4871,6 +4966,7 @@ class WxMovieBot(_PluginBase):
             "enabled": False,
             "ai_first": True,
             "ai_timeout": 90,
+            "ai_idle_timeout": 20,
             "ai_history": 6,
             "ai_shared_session": True,
             "new_conversation": False,
@@ -4950,6 +5046,9 @@ class WxMovieBot(_PluginBase):
             f"入站忽略（服务器判断）：{'全部交给 AI' if not status.get('ingressSkip') else '、'.join(status.get('ingressSkip') or [])}"
             + (f"　已忽略 {sum((status.get('ingressSkips') or {}).values())} 条" if status.get('ingressSkips') else ""),
             f"长轮询请求：{status.get('pollCount')} 次（最近 since={status.get('lastPollSince')}）",
+            f"AI 流：总超时 {status.get('aiTimeout')}s / 空闲 {status.get('aiIdleTimeout')}s"
+            f"（上一轮收工原因：{status.get('lastAiStopReason') or '正常结束'}）",
+            f"AI 最近工具进度：{'；'.join((status.get('lastAiToolEvents') or [])[-3:]) or '（本轮没有工具调用）'}",
             f"MoviePilot 通知推微信：{'开' if status.get('notifyToWechat') else '关'}"
             f"（类型：{'全部' if not status.get('notifyTypeTitles') else '、'.join(status.get('notifyTypeTitles') or [])}）",
             "群消息：不要求 @（群里任何消息都进 AI / 命令）",

@@ -2120,3 +2120,75 @@ def test_legacy_silent_default_migrates_once():
     plugin.init_plugin({"enabled": True, "ai_fail_silent": True})
     assert plugin.ai_fail_silent() is True           # 迁完之后尊重用户明确设置
     plugin.emby_signup().stop()
+
+
+# ---------------------------------------------------------------- 3.9.9：三段式超时
+
+def _reasoned_stream(plugin, calls, replies, reasons):
+    """按顺序回放回答，并把这一轮的「收工原因」塞给插件。"""
+    def fake_stream(url, token, payload, timeout, on_status=None, on_tick=None):
+        index = min(len(calls), len(replies) - 1)
+        calls.append(payload)
+        plugin._ai_stop_reason = reasons[index]
+        text = replies[index]
+        line = json.dumps({"choices": [{"delta": {"content": text}}]}, ensure_ascii=False)
+        return 200, ["data: " + line]
+    return fake_stream
+
+
+def test_idle_with_complete_answer_counts_as_success():
+    """流 20 秒没新数据，但内容已经是完整句 → 当成功发出去，不丢。"""
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = _reasoned_stream(
+        plugin, calls, ["当前有 1 个下载任务，正在下载。"], ["idle"])
+    assert plugin.ask_ai("filehelper", "查下载") == "当前有 1 个下载任务，正在下载。"
+    assert plugin._ai_stop_reason == "idle"
+
+
+def test_idle_with_unfinished_answer_is_failure():
+    """没说完就断了 → 仍然按失败处理。"""
+    plugin = _plugin(auto_session_reset=False)
+    calls = []
+    plugin._ai_stream = _reasoned_stream(
+        plugin, calls, ["当前有 1 个下载任务，正在"], ["idle"])
+    assert plugin.ask_ai("filehelper", "查下载") is None
+    assert plugin._ai_error.startswith("idle-partial")
+
+
+def test_first_byte_timeout_retries_immediately():
+    """一个字都没吐（首字节超时）→ 立刻换 #empty 临时会话重试一次。"""
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = _reasoned_stream(
+        plugin, calls, ["", "现在有 2 个下载任务。"], ["first_byte", "eof"])
+    assert plugin.ask_ai("filehelper", "查下载") == "现在有 2 个下载任务。"
+    assert len(calls) == 2
+    assert calls[-1]["user"].endswith("#empty")
+
+
+def test_tool_events_are_recorded_and_exposed():
+    plugin = _plugin()
+    plugin.note_ai_tool_event("（查询了 1 个技能说明）")
+    plugin.note_ai_tool_event("（执行了 mp-downloader.py）")
+    events = plugin.last_ai_tool_events()
+    assert len(events) == 2 and "mp-downloader" in events[-1]
+    status = plugin._bridge_status()
+    assert status["lastAiToolEvents"] == events
+    assert status["aiIdleTimeout"] == plugin._ai_idle_timeout
+
+
+def test_tool_events_keep_only_last_ten():
+    plugin = _plugin()
+    for i in range(15):
+        plugin.note_ai_tool_event(f"（执行了第 {i} 步）")
+    events = plugin.last_ai_tool_events()
+    assert len(events) == 10 and "第 14 步" in events[-1]
+
+
+def test_looks_complete_only_for_sentence_endings():
+    f = WxMovieBotRef._looks_complete
+    assert f("当前有 1 个下载任务，正在下载。")
+    assert f("要我现在重试吗？")
+    assert not f("当前有 1 个下载任务，正在")
+    assert not f("短")
