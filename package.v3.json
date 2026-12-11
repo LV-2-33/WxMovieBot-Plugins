@@ -81,12 +81,13 @@
     "name": "Emby MCP",
     "description": "把 Emby 用户管理做成 MCP 工具：无需邀请码直接建号（复制模板权限）、改权限、封禁、踢会话、看统计；Emby 地址与 Key 自动取 MoviePilot 配置",
     "labels": "工具,MCP,Emby",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "https://raw.githubusercontent.com/LV-2-33/WxMovieBot-Plugins/main/icons/embymcp.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.2": "配置页去掉 5 个输入框（Emby 地址、API Key、权限模板用户 ID、登录地址、请求超时）：地址/Key 自动取 MoviePilot 媒体服务器配置，登录地址用它外网地址，新号权限以 Emby 自带的默认 Policy 为底再按开关覆盖，不需要模板用户。",
       "v1.0.1": "Emby 地址与 API Key 改为自动读取：插件配置留空时，V3 从「设置 → 媒体服务器」里取启用的 emby（config.host / config.apikey），V2 读 EMBY_HOST / EMBY_API_KEY；登录地址留空时用媒体服务器里的外网地址。新增 GET /emby-detect 诊断接口（Key 打码），emby_server_info 会显示配置来源。",
       "v1.0.0": "首个版本：纯标准库 MCP 服务（Streamable HTTP + SSE，Bearer 认证），17 个工具；注册不需要邀请码——建号→复制模板用户 Policy→设密码→登录验证；配额（用户数/每小时）、命名规则、保留名、管理员保护、操作审计；插件页可查状态、手动建号、重置令牌。"
     }

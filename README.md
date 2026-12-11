@@ -1200,10 +1200,13 @@ icons/embymcp.png                  图标
 MoviePilot → 设置 → 插件 → 插件市场 → 添加仓库
 `https://github.com/LV-2-33/WxMovieBot-Plugins` → 刷新 → 搜「Emby MCP」→ 安装 → 启用。
 
-启用后**只需要填一个**「权限模板用户 ID」（想复制谁的文件权限就填谁的 Emby 用户 ID），保存即起服务
-（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）。
+启用后**什么都不用填**，保存即起服务（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）：
 
-### 配置从哪来（v1.0.1 起）
+- Emby 地址 / API Key → 自动取 MoviePilot 媒体服务器配置
+- 登录地址 → 自动用那台 Emby 的外网地址
+- 新号权限 → 以 Emby 自带的默认权限为底，按插件里的开关（下载/转码/外网/直播/全库/并发）覆盖
+
+### 配置从哪来（v1.0.1 起，v1.0.2 起连模板都不用填）
 
 Emby 地址和 API Key **不用手填**：
 
@@ -1212,8 +1215,10 @@ Emby 地址和 API Key **不用手填**：
 | V3 | 「设置 → 媒体服务器」里第一台**启用**的 `emby`，读 `config.host` / `config.apikey` |
 | V2 | `EMBY_HOST` / `EMBY_API_KEY`（外网地址取 `EMBY_PLAY_HOST`） |
 
-登录地址留空时，自动用媒体服务器配置里的外网地址（`play_host`）；想连另一台 Emby 才在插件里手填，
-手填优先。诊断：`GET /api/v1/plugin/EmbyMCP/emby-detect?apikey=<MP令牌>`，会告诉你地址、来源、Key 打码。
+v1.0.2 起配置页里连「权限模板用户 ID」也删了：新号权限直接以 Emby 新建用户的默认 Policy（45 个字段）
+为底，再用插件里的默认开关覆盖，不需要挑一个模板号。
+
+诊断：`GET /api/v1/plugin/EmbyMCP/emby-detect?apikey=<MP令牌>`，返回地址、来源、Key 打码、登录地址。
 
 ## 接 MCP 客户端
 
