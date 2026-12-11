@@ -350,6 +350,7 @@ def test_bind_existing_account():
     assert rec["emby_username"] == "张三" and rec["emby_user_id"] == "u1"
     assert rec["nickname"] == "老王" and rec["rotate_state"] == "off"
     assert "已绑定：张三" in _reply(plugin)
+    assert "看全部命令" not in _reply(plugin)
 
 
 def test_bind_unknown_account():
@@ -663,7 +664,7 @@ def test_menu_works_while_ai_is_down():
 
 # ---------------------------------------------------------------- 配置页 / 状态页
 
-def test_form_exposes_six_emby_settings():
+def test_form_exposes_emby_settings():
     plugin = _plugin()
     plugin.emby_signup().stop()
     form, defaults = plugin.get_form()
@@ -681,7 +682,8 @@ def test_form_exposes_six_emby_settings():
 
     walk(form)
     for field in ("emby_enabled", "emby_template_user_id", "emby_password_len",
-                  "emby_max_users", "emby_rotate_minutes", "emby_group_allow"):
+                  "emby_max_users", "emby_rotate_minutes", "emby_group_allow",
+                  "emby_login_url"):
         assert field in models, field
         assert field in defaults, field
     assert defaults["emby_rotate_minutes"] == 5
@@ -754,3 +756,84 @@ def test_admin_reset_sends_password_to_owner_not_requester():
     assert to_owner and "新密码：" in to_owner[0]["content"]
     assert to_admin and "新密码：" not in to_admin[0]["content"]
     assert "已发到它的绑定会话" in to_admin[0]["content"]
+
+
+# ---------------------------------------------------------------- 3.9.1：登录地址 / 未绑定号的轮换
+
+def test_login_url_uses_custom_setting():
+    plugin, module = _module(emby_login_url="https://emby.example.com/")
+    signup = plugin.emby_signup()
+    signup.stop()
+    signup._host_emby = lambda refresh=False: {"url": "host.docker.internal:8097",
+                                              "api_key": "k", "play_host": None}
+    assert signup.login_url() == "https://emby.example.com"
+
+
+def test_login_url_falls_back_to_host_config():
+    plugin, module = _module()
+    signup = plugin.emby_signup()
+    signup.stop()
+    signup._host_emby = lambda refresh=False: {"url": "host.docker.internal:8097",
+                                              "api_key": "k", "play_host": None}
+    assert signup.login_url() == "http://host.docker.internal:8097"
+
+
+def test_replies_have_no_menu_hint():
+    """注册 / 绑定 / 重置的回复都不带「发 /菜单 看全部命令」这行尾巴。"""
+    plugin, module, signup, fake = _with_fake(users=[{"Id": "u1", "Name": "张三"}])
+    _parse(module, _payload(talker="wxid_a", content="/注册 李四"))
+    assert "看全部命令" not in _reply(plugin)
+    _seed(signup, wxid="wxid_a", username="张三", user_id="u1")
+    _parse(module, _payload(talker="wxid_a", msgId=2, content="/重置密码"))
+    assert "看全部命令" not in _reply(plugin)
+    _parse(module, _payload(talker="wxid_a", msgId=3, content="/绑定 张三"))
+    assert "看全部命令" not in _reply(plugin)
+
+
+def test_reset_unbound_schedules_rotation_and_hints():
+    """老账号没绑定任何微信：重置也要排轮换，并且当场提示 5 分钟内改密码。"""
+    plugin, module, signup, fake = _with_fake(
+        users=[{"Id": "u1", "Name": "老账号"}], admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/重置密码 老账号"))
+    text = _reply(plugin)
+    assert "5 分钟内请登录并改成自己的密码" in text
+    assert "看全部命令" not in text
+    rec = _binding(signup, MS.EmbySignup.STANDALONE_PREFIX + "u1")
+    assert rec and rec["standalone"] is True
+    assert rec["rotate_state"] == "pending" and rec["talker"] == "wxid_admin"
+
+
+def test_standalone_rotation_prompts_with_username():
+    plugin, module, signup, fake = _with_fake(
+        users=[{"Id": "u1", "Name": "老账号"}], admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/重置密码 老账号"))
+    plugin._bridge.setdefault("cmds", []).clear()
+    _parse  # noqa: B018 - 只为可读性
+    rec = _binding(signup, MS.EmbySignup.STANDALONE_PREFIX + "u1")
+    fake.auth["老账号"] = rec["issued_password"]        # 到点还没改
+    signup.rotate_tick(now=time.time() + 600)            # 把「现在」推到窗口之后
+    text = _reply(plugin)
+    assert "老账号 的密码 5 分钟未修改" in text
+    assert "/重置密码 老账号" in text                   # 未绑定的号要带用户名
+    assert plugin._bridge_payload()["commands"][-1]["talker"] == "wxid_admin"
+
+
+def test_bind_clears_standalone_record():
+    plugin, module, signup, fake = _with_fake(
+        users=[{"Id": "u1", "Name": "老账号"}], admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/重置密码 老账号"))
+    assert _binding(signup, MS.EmbySignup.STANDALONE_PREFIX + "u1")
+    _parse(module, _payload(talker="wxid_admin", msgId=2, content="/绑定 老账号 wxid_b"))
+    assert _binding(signup, MS.EmbySignup.STANDALONE_PREFIX + "u1") is None
+    assert _binding(signup, "wxid_b")
+
+
+def test_user_list_does_not_count_standalone_as_bound():
+    plugin, module, signup, fake = _with_fake(
+        users=[{"Id": "u1", "Name": "老账号"}], admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/重置密码 老账号"))
+    plugin._bridge.setdefault("cmds", []).clear()
+    _parse(module, _payload(talker="wxid_admin", msgId=2, content="/用户列表"))
+    text = _reply(plugin)
+    assert "已绑定 0" in text and "未绑定 1" in text
+    assert "1. 老账号" in text

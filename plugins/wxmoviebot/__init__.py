@@ -1218,8 +1218,14 @@ class EmbySignup:
         return _EmbyClient(str(creds["url"]), str(creds["api_key"]))
 
     def login_url(self) -> str:
+        """登录地址：配置页填了就用它，否则用宿主的 play_host / 媒体服务器地址。
+
+        宿主读到的常是 `host.docker.internal:8097` 这类容器内地址，成员在微信里
+        根本打不开，所以这里给一个显式覆盖项。
+        """
+        custom = str(getattr(self._plugin, "_emby_login_url", "") or "").strip()
         creds = self._host_emby()
-        host = str(creds.get("play_host") or creds.get("url") or "").strip()
+        host = custom or str(creds.get("play_host") or creds.get("url") or "").strip()
         if not host:
             return _EMBY_LOGIN_URL_FALLBACK
         if "://" not in host:
@@ -1257,6 +1263,26 @@ class EmbySignup:
             })
         except Exception as error:  # noqa: BLE001
             logger.error(f"[EmbySignup] 绑定表写盘失败：{error!r}")
+
+    #: 管理员重置「没绑定任何微信」的账号时，用一个不冲突的键在绑定表里挂临时轮换记录
+    STANDALONE_PREFIX = "emby:"
+
+    @staticmethod
+    def _is_standalone(rec: Dict[str, Any]) -> bool:
+        return bool(rec.get("standalone"))
+
+    @staticmethod
+    def _bindings_of(data: Dict[str, Any]) -> Dict[str, Any]:
+        """取出（必要时补上）data 里那个 bindings 字典。
+
+        注意：不能写 `data.get("bindings") or {}` —— 空表时 `or {}` 会返回一个新字典，
+        往里面加记录再 `_save(data)` 等于白改（这一坑踩过：未绑定号的轮换记录存不进去）。
+        """
+        bindings = data.get("bindings")
+        if not isinstance(bindings, dict):
+            bindings = {}
+            data["bindings"] = bindings
+        return bindings
 
     @staticmethod
     def _binding_by_username(bindings: Dict[str, Any], username: str,
@@ -1451,7 +1477,7 @@ class EmbySignup:
         name = self.validate_name(username)
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             mine = bindings.get(wxid)
             other = self._binding_by_username(bindings, name)
         if mine:
@@ -1530,7 +1556,6 @@ class EmbySignup:
             lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码，否则这个密码会自动失效。")
         else:
             lines.append("密码长期有效，建议登录后自己改一次。")
-        lines.append("发 /菜单 看全部命令")
         return ["\n".join(lines)]
 
     def _policy_for(self, client: _EmbyClient, created: Dict[str, Any],
@@ -1575,7 +1600,7 @@ class EmbySignup:
         target = str(username or "").strip()
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             mine = bindings.get(wxid)
         if not target:
             if not mine:
@@ -1602,19 +1627,23 @@ class EmbySignup:
             raise self._fail(error) from error
         self._last_result = f"重置 {target}（{user_id}）"
 
-        # 这个号绑在谁身上：轮换按那条绑定的会话发提示；没绑定就只回本次请求者
+        # 这个号绑在谁身上：轮换按那条绑定的会话发提示。
+        # 没绑定的号（老账号、管理员代改）也要轮换 —— 否则密码永久有效，
+        # 「一次性」就名不副实；给它挂一条 standalone 记录，提示发回请求者的会话。
         now = time.time()
         minutes = self.rotate_minutes()
         owner_talker = ""
         owner_wxid = ""
+        standalone = False
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             found = self._binding_by_user_id(bindings, user_id)
             if not found:
                 found = self._binding_by_username(bindings, str(user.get("Name") or target))
             if found:
                 owner_wxid, rec = found
+                standalone = self._is_standalone(rec)
                 if minutes > 0:
                     rec["issued_password"] = password
                     rec["issued_at"] = int(now)
@@ -1627,16 +1656,31 @@ class EmbySignup:
                     rec["talker"] = owner_wxid
                 self._save(data)
                 owner_talker = str(rec.get("talker") or owner_wxid)
+            elif minutes > 0:
+                key = f"{self.STANDALONE_PREFIX}{user_id}"
+                bindings[key] = {
+                    "wxid": "", "nickname": "", "talker": talker,
+                    "emby_username": str(user.get("Name") or target),
+                    "emby_user_id": user_id,
+                    "bound_at": 0, "bound_by": f"reset:{wxid}",
+                    "issued_password": password, "issued_at": int(now),
+                    "rotate_at": int(now + minutes * 60),
+                    "rotate_state": "pending", "fail_count": 0,
+                    "standalone": True,
+                }
+                self._save(data)
+                owner_talker = talker
+                standalone = True
 
         lines = [f"🔑 密码已重置（{target}）",
                  f"新密码：{password}",
                  f"登录地址：{self.login_url()}"]
-        if minutes > 0 and found:
-            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码。")
-        lines.append("发 /菜单 看全部命令")
+        if minutes > 0:
+            lines.append(f"⏱ {minutes} 分钟内请登录并改成自己的密码，否则这个密码会自动失效。")
 
         # 管理员替别人重置：密码只发到那个号绑定的会话，请求者只收到一句「已发过去」
-        if owner_talker and owner_wxid and owner_wxid != wxid and owner_talker != talker:
+        if (not standalone and owner_talker and owner_wxid
+                and owner_wxid != wxid and owner_talker != talker):
             self.send(owner_talker, "\n".join(lines))
             return [f"🔑 已重置 {target}，新密码已发到它的绑定会话（{owner_talker}）。"]
         return ["\n".join(lines)]
@@ -1657,7 +1701,7 @@ class EmbySignup:
 
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             mine = bindings.get(target_wxid)
         if mine:
             raise _CommandError(f"本微信已绑定 {mine.get('emby_username')}，要换号先 /解绑")
@@ -1673,11 +1717,15 @@ class EmbySignup:
 
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             other = (self._binding_by_user_id(bindings, user_id)
                      or self._binding_by_username(bindings, user_name))
-            if other and other[0] != target_wxid:
+            if other and not self._is_standalone(other[1]) and other[0] != target_wxid:
                 raise _CommandError(f"{user_name} 已绑定其他微信，找管理员处理")
+            for key in [k for k, item in bindings.items()
+                        if self._is_standalone(item)
+                        and str(item.get("emby_user_id") or "") == user_id]:
+                bindings.pop(key, None)
             rec = {
                 "wxid": target_wxid,
                 "nickname": nickname or "",
@@ -1696,7 +1744,7 @@ class EmbySignup:
             self._save({"version": self.DATA_VERSION, "bindings": bindings})
         self._last_result = f"绑定 {user_name} → {target_wxid}"
         if target_wxid == wxid:
-            return [f"✅ 已绑定：{user_name}（本微信）\n发 /菜单 看全部命令"]
+            return [f"✅ 已绑定：{user_name}（本微信）"]
         return [f"✅ 已绑定：{user_name} → {target_wxid}（代绑）"]
 
     def unbind(self, target: str, *, wxid: str, is_admin: bool) -> List[str]:
@@ -1708,7 +1756,7 @@ class EmbySignup:
                 raise _CommandError(f"「{target_wxid}」不像一个 wxid / 群 id")
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             rec = bindings.get(target_wxid)
             if not rec:
                 raise _CommandError("这个微信还没绑定 Emby 账号" if target_wxid == wxid
@@ -1757,6 +1805,9 @@ class EmbySignup:
         bound_rows: List[Tuple[str, str]] = []
         used_ids = set()
         for wxid, rec in bindings.items():
+            if self._is_standalone(rec):
+                # 管理员代重置挂的临时轮换记录：账号本身没绑定任何微信，归到「未绑定」
+                continue
             user = by_id.get(str(rec.get("emby_user_id") or ""))
             if user is None:
                 name_wanted = str(rec.get("emby_username") or "").casefold()
@@ -1835,7 +1886,8 @@ class EmbySignup:
             if index >= _EMBY_PAGE_MAX_ROWS:
                 lines.append(f"…另有 {len(bindings) - _EMBY_PAGE_MAX_ROWS} 条，发 /用户列表 看全部")
                 break
-            lines.append(f"· {rec.get('emby_username') or '?'} · {wxid} · {self._state_text(rec)}")
+            who = "未绑定（管理员代重置）" if self._is_standalone(rec) else wxid
+            lines.append(f"· {rec.get('emby_username') or '?'} · {who} · {self._state_text(rec)}")
         if self._last_tick:
             lines.append(f"上次轮换扫描：{time.strftime('%H:%M:%S', time.localtime(self._last_tick))}")
         if self._last_result:
@@ -1867,7 +1919,7 @@ class EmbySignup:
         """
         with self._lock:
             data = self._load()
-            bindings = data.get("bindings") or {}
+            bindings = self._bindings_of(data)
             stale = [wxid for wxid, rec in bindings.items()
                      if str(rec.get("rotate_state") or "") == "processing"]
             if not stale:
@@ -1975,8 +2027,12 @@ class EmbySignup:
 
         self._finish(wxid, "rotated", "已自动重置")
         self._last_result = f"轮换 {username}"
+        if self._is_standalone(rec):
+            ask = f"/重置密码 {username}"
+        else:
+            ask = "/重置密码"
         self.send(talker, f"⏱ {username} 的密码 {self.rotate_minutes()} 分钟未修改，已自动重置。\n"
-                          "要新密码请发：/重置密码")
+                          f"要新密码请发：{ask}")
 
     def _retry(self, wxid: str, reason: str) -> None:
         with self._lock:
@@ -2027,7 +2083,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.0"
+    plugin_version = "3.9.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2117,6 +2173,7 @@ class WxMovieBot(_PluginBase):
     _emby_max_users: int = 0
     _emby_rotate_minutes: int = 5
     _emby_group_allow: bool = True
+    _emby_login_url: str = ""
     _emby: Optional[EmbySignup] = None
 
     # ------------------------------------------------------------------ 生命周期
@@ -2303,6 +2360,7 @@ class WxMovieBot(_PluginBase):
         self._emby_enabled = self._as_bool(cfg.get("emby_enabled"), True)
         self._emby_template_user_id = str(cfg.get("emby_template_user_id") or "").strip()
         self._emby_group_allow = self._as_bool(cfg.get("emby_group_allow"), True)
+        self._emby_login_url = str(cfg.get("emby_login_url") or "").strip()
         try:
             self._emby_password_len = max(8, min(64, int(
                 cfg.get("emby_password_len") if cfg.get("emby_password_len") is not None
@@ -4708,6 +4766,17 @@ class WxMovieBot(_PluginBase):
                             {"component": "VSwitch", "props": {
                                 "model": "emby_group_allow", "label": "群聊允许注册/发密码"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "emby_login_url",
+                                "label": "登录地址（发给用户的那个，如 https://emby.example.com）",
+                                "placeholder": "留空 = 用 MoviePilot 媒体服务器里的地址"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                            {"component": "VAlert", "props": {
+                                "type": "info", "variant": "tonal", "density": "compact",
+                                "text": "MoviePilot 里常填的是容器内地址（host.docker.internal:8097），"
+                                        "微信里的人打不开；这里填外网地址，注册/重置回复里的"
+                                        "「登录地址」就用它。"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VAlert", "props": {
                                 "type": "info", "variant": "tonal", "density": "compact",
                                 "text": "命令：/菜单 /注册 用户名 /重置密码 [用户名] "
@@ -4794,6 +4863,7 @@ class WxMovieBot(_PluginBase):
             "emby_max_users": 0,
             "emby_rotate_minutes": 5,
             "emby_group_allow": True,
+            "emby_login_url": "",
         }
 
     def get_page(self) -> List[dict]:
