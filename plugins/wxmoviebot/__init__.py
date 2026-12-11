@@ -808,9 +808,12 @@ class WxBridgeModule(_ModuleBase):
             # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
             plugin.enqueue_hint_stop(talker)
             if plugin.ai_fail_silent():
-                logger.info(f"WxBridge AI 未命中，按配置静默：{content!r}")
+                logger.info(f"WxBridge AI 未命中，按配置完全静默：{content!r}")
                 return None
-            logger.info(f"WxBridge AI 未命中，直接回失败提示：{content!r}")
+            if is_group and not at_hit:
+                logger.info(f"WxBridge AI 未命中；群里没被 @，不发失败提示：{content!r}")
+                return None
+            logger.info(f"WxBridge AI 未命中，回一句提示：{content!r}")
             self._reply(talker, plugin.ai_failed_reply())
             return None
 
@@ -2098,7 +2101,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.7"
+    plugin_version = "3.9.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2247,7 +2250,14 @@ class WxMovieBot(_PluginBase):
         self._pending_payloads = {}
         self._order_guard = self._as_bool(cfg.get("order_guard"), True)
         self._drop_stale = self._as_bool(cfg.get("drop_stale_answer"), False)
-        self._ai_fail_silent = self._as_bool(cfg.get("ai_fail_silent"), True)
+        _fail_silent = self._as_bool(cfg.get("ai_fail_silent"), False)
+        if _fail_silent and not self.get_data("ai_fail_hint_migrated"):
+            # 旧版本默认「答不上来就完全不回」，用户只看到「发了没反应」；
+            # 新默认改成回一句提示，这里对老配置迁一次（之后按开关说话）。
+            logger.info("检测到旧的「AI 失败完全不回」默认值，已改为回一句提示；可在配置页改回")
+            self.save_data("ai_fail_hint_migrated", True)
+            _fail_silent = False
+        self._ai_fail_silent = _fail_silent
         self._auto_session_reset = self._as_bool(cfg.get("auto_session_reset"), True)
         self._ai_block_admin = self._as_bool(cfg.get("ai_block_admin"), True)
         self._suppress_ai_action = self._as_bool(cfg.get("suppress_ai_action_result"), True)
@@ -2765,13 +2775,6 @@ class WxMovieBot(_PluginBase):
         return _AI_FAILED_REPLY
 
     @staticmethod
-    def _now_line() -> str:
-        """告诉模型「现在几点」：查「这周更新」「播到第几集」全靠它。"""
-        now = time.localtime()
-        weekday = "一二三四五六日"[now.tm_wday]
-        return f"[当前时间] {time.strftime('%Y-%m-%d %H:%M', now)} 星期{weekday}"
-
-    @staticmethod
     def strip_agent_status(text: str) -> str:
         """剥掉 Agent 的进度行和未闭合的进度尾巴，避免把「（执行了」这种半截话发给微信。"""
         raw = str(text or "")
@@ -2798,9 +2801,7 @@ class WxMovieBot(_PluginBase):
             return None
 
         history = self._ai_messages(talker)
-        system_text = _AI_SYSTEM_PROMPT + "\n\n" + self._now_line()
-        if extra_system:
-            system_text += "\n\n" + extra_system
+        system_text = _AI_SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
         messages.extend(history)
         messages.append({"role": "user", "content": content})
@@ -2877,7 +2878,7 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"AI 返回空流（{elapsed:.1f}s），换临时会话重试（不动主会话）：{talker}")
             retry_text = self.ask_ai(talker, content, extra_system=extra_system,
                                      progress_cb=progress_cb, _retry=True,
-                                     _session_suffix="#empty" + str(int(time.time())))
+                                     _session_suffix="#empty")
             if retry_text:
                 return retry_text
         if not raw.strip() or self._looks_unfinished(raw):
@@ -2908,7 +2909,7 @@ class WxMovieBot(_PluginBase):
                 retry_text = self.ask_ai(
                     talker, content, extra_system=hint_extra,
                     progress_cb=progress_cb, _retry=True,
-                    _session_suffix="#retry" + str(int(time.time())),
+                    _session_suffix="#retry",
                 )
             if retry_text:
                 return retry_text
@@ -4668,6 +4669,10 @@ class WxMovieBot(_PluginBase):
                                     {"title": "先同会话重试，仍拒再换会话", "value": "two_stage"},
                                     {"title": "只同会话重试（保记忆）", "value": "same"},
                                     {"title": "不重试", "value": "off"}]}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "ai_fail_silent",
+                                "label": "答不上来时完全不回（默认回一句提示）"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "slow_ack_text",
@@ -4902,7 +4907,7 @@ class WxMovieBot(_PluginBase):
             "mirror_guard": True,
             "order_guard": True,
             "drop_stale_answer": False,
-            "ai_fail_silent": True,
+            "ai_fail_silent": False,
             "auto_session_reset": True,
             "ai_block_admin": True,
             "suppress_ai_action_result": True,

@@ -1813,13 +1813,25 @@ def test_new_message_queues_and_old_answer_kept_by_default():
     assert "答-第二问" in contents
 
 
-def test_ai_failure_silent_by_default():
+def test_ai_failure_hint_by_default_and_silent_switch():
+    """3.9.8：默认回一句提示；把「完全不回」打开才真的静默。"""
     plugin, module = _module()
     plugin.ask_ai = lambda *a, **k: None
     _parse(module, _payload(content="查一下"))
     payload = plugin._bridge_payload()
-    assert not [c for c in payload["commands"] if c.get("content")]
+    assert any("没答上来" in c.get("content", "") for c in payload["commands"])
     assert [c for c in payload["commands"] if c.get("kind") == "hint_stop"]
+
+    # 首次带 True 会被当成旧默认迁掉，所以要静默得先让迁移标记落地、再设一次
+    silent, module2 = _module(ai_fail_silent=True)
+    silent.save_data("ai_fail_hint_migrated", True)
+    silent.init_plugin({"enabled": True, "ai_fail_silent": True})
+    silent.emby_signup().stop()
+    silent.ask_ai = lambda *a, **k: None
+    _parse(module2, _payload(content="查一下"))
+    payload2 = silent._bridge_payload()
+    assert not [c for c in payload2["commands"] if c.get("content")]
+    assert [c for c in payload2["commands"] if c.get("kind") == "hint_stop"]
 
 
 def test_session_key_is_per_talker_without_epoch():
@@ -2045,15 +2057,66 @@ def test_session_key_shared_across_talkers():
     assert plugin._ai_user_key("filehelper") == plugin._ai_user_key("123@chatroom") == "__shared__"
 
 
-def test_system_prompt_has_current_time_and_no_fabrication_clause():
-    """3.9.7：system 里带当前时间，并明确「查不到就说没查到，不要编」。"""
+def test_system_prompt_has_no_time_line_but_has_no_fabrication_clause():
+    """3.9.8：时间由 MoviePilot 智能体自己读，插件不再往 system 里塞时间行。"""
     plugin = _plugin()
     calls = []
     plugin._ai_stream = _scripted_stream(calls, [GOOD])
     plugin.ask_ai("filehelper", "这周更新了什么",
                   extra_system="[当前会话身份]\n会话类型：私聊")
     system = calls[0]["messages"][0]["content"]
-    assert "[当前时间]" in system and "星期" in system
+    assert "[当前时间]" not in system
     assert "不要编" in system and "没发生的结果" in system
-    # 时间行和身份段都在，顺序是「固定段 → 时间 → 追加段」
-    assert system.index("[当前时间]") < system.index("[当前会话身份]")
+
+
+def test_temp_session_keys_are_fixed():
+    """3.9.8：重试走固定的 #retry / #empty 旁路会话，不再按时间戳新建。"""
+    plugin = _plugin(ai_refusal_retry_mode="two_stage", auto_session_reset=True)
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [REFUSAL, REFUSAL, GOOD])
+    plugin.ask_ai("filehelper", "查询下载任务")
+    assert calls[-1]["user"].endswith("#retry") and "#retry1" not in str(calls[-1]["user"])
+
+    plugin2 = _plugin(auto_session_reset=True)
+    calls2 = []
+    plugin2._ai_stream = _scripted_stream(calls2, ["", GOOD])
+    plugin2.ask_ai("filehelper", "查下载")
+    assert calls2[-1]["user"].endswith("#empty")
+
+
+def test_ai_failure_sends_hint_by_default():
+    """3.9.8：AI 答不上来默认回一句提示，不再无声无息。"""
+    plugin, module = _module()
+    plugin.ask_ai = lambda *a, **k: None
+    assert _parse(module, _payload(content="这周的更新呢")) is None
+    assert any("没答上来" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_ai_failure_silent_in_group_without_at():
+    """群里没被 @ 就不刷失败提示，免得当噪音。"""
+    plugin, module = _module(admin_talkers="wxid_admin", group_cooldown=0)
+    plugin.ask_ai = lambda *a, **k: None
+    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_member",
+                                   content="这周的更新呢")) is None
+    assert not [c for c in plugin._bridge_payload()["commands"]
+                if "没答上来" in c.get("content", "")]
+
+
+def test_ai_failure_hint_in_group_when_at():
+    plugin, module = _module(admin_talkers="wxid_admin", group_cooldown=0)
+    plugin.ask_ai = lambda *a, **k: None
+    payload = _payload(talker="123@chatroom", sender="wxid_member",
+                       content="@文件助手 这周的更新呢", atText="@文件助手")
+    assert _parse(module, payload) is None
+    assert any("没答上来" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_legacy_silent_default_migrates_once():
+    """老配置里 ai_fail_silent=True 是旧默认：迁一次，之后按开关说话。"""
+    plugin = _plugin(ai_fail_silent=True)
+    assert plugin.ai_fail_silent() is False          # 旧默认迁过一次 → 改成回提示
+    plugin.init_plugin({"enabled": True, "ai_fail_silent": True})
+    assert plugin.ai_fail_silent() is True           # 迁完之后尊重用户明确设置
+    plugin.emby_signup().stop()
