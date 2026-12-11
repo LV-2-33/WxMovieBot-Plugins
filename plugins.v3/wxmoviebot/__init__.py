@@ -40,13 +40,18 @@ WxMovieBot —— 把手机上的微信桥（WxBridge）接成 MoviePilot 的正
 from __future__ import annotations
 
 import asyncio
+import hmac
+import html
 import json
+import os
 import re
+import threading
+import random
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Body, Request
-from fastapi.responses import StreamingResponse
 
 from app import schemas
 
@@ -163,19 +168,122 @@ except ImportError:  # pragma: no cover
         WebPush = "WebPush"
 
 
+# ---- 通知类型（消息类型）
+#
+# 配置页的「通知类型」下拉照 jxxghp/MoviePilot-Plugins 的 iyuumsg 做：
+# 用宿主枚举生成选项、把枚举 *名字*（Download / Organize / …）存进配置，
+# 收到通知时按 `NotificationType.name` 比对。
+# 宿主 v3 把 NotificationType 改名成 MessageType（成员名不变），这里两种都认。
+_NOTIFY_TYPE_FALLBACK: tuple = (
+    "Download", "Organize", "Subscribe", "SiteMessage", "MediaServer",
+    "Manual", "Plugin", "Agent", "Other",
+)
+# ---- 入站忽略策略（服务器判断用）
+#
+# 模块（WxBridge 0.4）把收到的消息**原样**转发过来，并在 ``flags`` 里带上判断依据：
+# botEcho / nonText / unlisted / selfSent / throttled / localCommand。
+# 回不回、忽略哪种，由这张「入站忽略」清单决定 —— 勾上的才在服务器这边丢掉，
+# 全不勾 = 连自己的回读都交给 AI（会自激，慎用）。
+_INGRESS_FLAGS: tuple = (
+    ("echo", "机器人回复被回读（硬拦截，不可放开）"),
+    ("self", "本机发出的消息（硬拦截，不可放开）"),
+    ("command", "模块本地指令（/wx …）"),
+    ("nontext", "非文本、非名片"),
+    ("unlisted", "白名单外的会话"),
+    ("throttled", "模块标记的刷屏"),
+)
+_INGRESS_DEFAULT: tuple = ("echo", "self", "command", "nontext", "unlisted")
+_NOTIFY_TYPE_TITLES: Dict[str, str] = {
+    "Download": "资源下载",
+    "Organize": "整理入库",
+    "Subscribe": "订阅",
+    "SiteMessage": "站点",
+    "MediaServer": "媒体服务器",
+    "Manual": "手动处理",
+    "Plugin": "插件",
+    "Agent": "智能体",
+    "Other": "其它",
+}
+
+
+def _notify_status(line: str, callback: Any) -> None:
+    """SSE 行里若是 Agent 的进度片段（（查询了…）（执行了…）），回调一次。"""
+    text = (line or "").strip()
+    if text.startswith("data:"):
+        text = text[5:].strip()
+    if not text or text == "[DONE]":
+        return
+    try:
+        chunk = json.loads(text)
+    except (ValueError, TypeError):
+        return
+    choices = chunk.get("choices") if isinstance(chunk, dict) else None
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        piece = delta.get("content")
+        if not isinstance(piece, str) or not piece:
+            continue
+        probe = piece.strip()
+        if probe and (
+            _RE_AGENT_STATUS_LINE.match(probe)
+            or "（查询" in probe or "（执行" in probe
+            or "(查询" in probe or "(执行" in probe
+        ):
+            callback(probe)
+            return
+
+
+def _notify_type_enum() -> Any:
+    """
+    取宿主的消息类型枚举：v2 / 老 v3 是 `NotificationType`，新 v3 是 `MessageType`。
+
+    两种都找不到就返回 None，选项退化成内置成员表，插件照常加载。
+    """
+    import importlib
+
+    for module_name in ("app.schemas.types", "app.schemas.message"):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:  # noqa: BLE001 - 宿主版本差异，找下一个
+            continue
+        for attr in ("NotificationType", "MessageType"):
+            enum = getattr(module, attr, None)
+            if enum is not None and hasattr(enum, "__members__"):
+                return enum
+    return None
+
+
 # ---------------------------------------------------------------- 常量
 
 _AI_OPENAI_PATH = "/api/v1/openai/v1/chat/completions"
-_AI_MODEL_DEFAULT = "moviepilot-agent"
+# 宿主 OpenAI 兼容层只认这一个模型 ID（app/api/endpoints/openai.py 的 MODEL_ID）。
+# 它代表「MoviePilot 内置 Agent」，不是可切换的 LLM —— 请求里的 model 字段宿主不做任何分发，
+# 响应也一律回写这个名字，所以不再做成设置项。
+_AI_MODEL_ID = "moviepilot-agent"
 _AI_SYSTEM_PROMPT = (
     "你在微信里跟用户对话，用户看不到网页，只能看纯文本。"
     "用简体中文，直接给结论；不要用 Markdown 表格、代码块、标题或 ** 粗体，"
     "需要列点就用「· 」。默认 300 字以内，除非用户明确要求详细。"
     "需要片库/站点/订阅/下载信息时，直接用 MoviePilot 的工具去查，不要猜。"
+    "如果用户消息和你上一轮的回复几乎一样，那多半是回声：直接忽略，不要复读、"
+    "不要分析，也不要主动追问。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
 _AI_TEXT_LIMIT = 900
+# MoviePilot Agent 会在正文里夹带「（查询了 1 个技能说明）」「（执行了 …）」这类进度行，
+# 直接发给微信就是半截废话；统一剥掉。
+_RE_AGENT_STATUS_LINE = re.compile(
+    r"^\s*[（(][^（()）\n]{0,40}?(?:查询|执行|调用|使用|读取|搜索|技能)[^（()）\n]{0,80}?[）)]\s*$",
+    re.M,
+)
+_RE_AGENT_STATUS_TAIL = re.compile(
+    r"[（(]\s*(?:查询|执行|调用|使用|读取|搜索)[^）)\n]*$"
+)
 _AI_FAILED_REPLY = (
     "AI 这次没答上来（超时或服务繁忙）。\n"
     "换个说法再试一次；要直接查片就用「搜索 片名」。"
@@ -194,22 +302,100 @@ _TITLE_STOPWORDS = (
     "？", "?", "吗", "呢", "怎么", "为什么", "什么", "哪", "记住", "你", "我",
     "请", "帮", "能不能", "可以", "说说",
 )
-# 群消息的 @ 结束符（4-per-em SPACE），微信专用
-_AT_END = "\u2005"
+# 通知里常见的“详情链接”行：整行只有 URL，或结尾挂一条 URL
+_RE_URL_LINE = re.compile(r"(?m)^\s*https?://\S+\s*$")
+_RE_URL_TAIL = re.compile(r"\s*https?://\S+\s*$")
+# 通知里更激进的清洗：markdown 链接、任意位置的裸 URL、删完 URL 后悬空的标签行
+_RE_MD_LINK = re.compile(r"\[([^\]]*)\]\(\s*https?://[^)]*\)")
+_RE_URL_ANY = re.compile(r"<?https?://[^\s<>]+>?")
+_RE_DANGLING_LABEL = re.compile(
+    r"(?m)^\s*(?:详情|查看详情|详情链接|链接|下载地址|下载链接|原文)\s*[:：]?\s*$")
 _RE_WECHAT_TALKER = re.compile(
     r"^(?:wxid_[0-9a-zA-Z_-]+|gh_[0-9a-zA-Z_-]+|\d+@chatroom|filehelper|weixin)$"
 )
 
 # 微信桥（WxBridge）契约
 _MAX_BRIDGE_CMDS = 50
-_SSE_KEEPALIVE_SECONDS = 25
-_BRIDGE_KEYS = ("enabled", "autoReply", "whitelist", "groupAtOnly", "atNames", "aiFirst")
+# 长轮询：默认 hold 25 秒，最长 30；每 0.2 秒醒一次看版本，每 0.5 秒从存储重读一次（跨 worker 一致）
+_POLL_WAIT_DEFAULT = 25
+_POLL_WAIT_MAX = 30
+_POLL_TICK = 0.2
+_POLL_DISK_EVERY = 1.0
+# 长轮询一次最多接受多长的 ack（50 个 id 约 700B，留足余量防拼长）
+_ACK_MAX_LEN = 4000
+# 同一条出站内容在这个窗口内重复入队 = 两条出站路径撞车，丢掉后一条
+_OUTBOUND_DEDUPE_SECONDS = 1.5
+# 同一条系统通知重复推给同一会话的拦截窗口。MP 偶尔把同一条订阅/整理通知派发两次
+# （间隔 1~3 秒，出站去重窗口挡不住），通知侧单独用一个更长的窗口。
+_NOTICE_DEDUPE_SECONDS = 30.0
+# 回读相似度保护：记住每个会话最近说过的回复，入站和它高度相似就按回声丢掉
+_REPLY_MEMORY_MAX = 12
+_REPLY_MEMORY_TTL = 600.0
+_MIRROR_MIN_LEN = 10
+_MIRROR_RATIO = 0.85
+# 每个会话的 AI 轮次串行化：一次只跑一个，回答晚于新消息就丢弃（避免「回复旧消息」）
+_TURN_LOCK_WAIT = 60.0
+_TURN_LOCK_MAX_TALKERS = 300
+# /inbox 同时跑几个 AI 请求（超了就回「忙」，别把宿主线程池占满）
+_INBOX_CONCURRENCY = 4
+_INBOX_BUSY_REPLY = "消息有点多，刚才那条还在处理，缓一下再发。"
+# 最近入站信息只给状态页看，最多每 30 秒落一次盘
+_INCOMING_SAVE_EVERY = 30.0
+# 入站去重：模块网络抖动会重试推送，同一条消息不能触发两次 AI
+_INBOUND_SEEN_TTL = 600.0
+_INBOUND_SEEN_MAX = 2000
+# 群聊策略：smart（默认，AI 自己判断要不要回）/ at（只有被 @ 才回）/ all（全都回）
+_GROUP_POLICIES = ("smart", "at", "all")
+_GROUP_SMART_PROMPT = (
+    "这条消息来自微信群。默认不要回复：只有明确 @你、点名找你、"
+    "或者问片库/订阅/下载/站点/片源这类跟你职责相关的事，才正常回答；"
+    "其余闲聊、表情、别人的对话一律只输出 <SKIP>，不要解释，不要复述，不要评论。"
+)
+_ACTION_RESULT_RE = re.compile(
+    r"(已添加订阅|订阅成功|已订阅|订阅已创建|已加入下载|开始下载|下载任务已添加|"
+    r"已入库|整理完成|已整理|已删除订阅|已取消订阅)",
+    re.IGNORECASE,
+)
+_ADMIN_INTENT_RE = re.compile(
+    r"(重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s|"
+    r"执行(命令|脚本)|运行(命令|脚本)|shell|bash|ssh\s|rm\s+-|删除(文件|目录|配置)|"
+    r"安装插件|卸载插件|重载插件|reload\s+plugin|修改(系统)?配置|计划任务|crontab|工作流)",
+    re.IGNORECASE,
+)
+_REFUSAL_RE = re.compile(
+    r"(sorry[,，]?\s*i\s*(can'?t|cannot|am unable to)\s*(respond|answer|help)"
+    r"|i'?m sorry[,，]?\s*(but\s*)?i\s*(can'?t|cannot)"
+    r"|无法(回答|回应|提供|协助)|不能(回答|回应|提供)|抱歉[，,].{0,20}(无法|不能))",
+    re.IGNORECASE,
+)
+_PROGRESS_TEXTS = [
+    "还在查，稍等一下…（{elapsed}s）",
+    "正在检索片库，马上好…（{elapsed}s）",
+    "AI 正在翻数据，再等等…（{elapsed}s）",
+    "查询进行中，别急…（{elapsed}s）",
+    "还在跑，快好了…（{elapsed}s）",
+    "稍等，正在整理结果…（{elapsed}s）",
+    "再等一下，马上给你…（{elapsed}s）",
+    "正在核对信息…（{elapsed}s）",
+    "仍在处理，请稍候…（{elapsed}s）",
+    "AI 还在忙，马上回你…（{elapsed}s）",
+]
+_GROUP_AT_PROMPT = (
+    "这条消息明确在叫你（@你或引用了你的话），必须给出回答，"
+    "不要输出 <SKIP>，也不要只回一个表情。"
+)
+_SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
+# 微信「引用回复」是 type=49 的 appmsg，正文 XML 里有 <refermsg>；只有带它的才算引用
+_RE_REFERMSG = re.compile(r"<refermsg>(.*?)</refermsg>", re.S | re.I)
+# 群聊不再要求 @（v2.4.0）：groupAtOnly 恒为 false 下发给 WxBridge ——
+# 手机侧 MsgHook 只有 groupAtOnly=false 才会放行「没 @ 我」的群消息。
+# atNames 一并废弃，设备上残留的值不再下发。
+_BRIDGE_KEYS = ("enabled", "autoReply", "whitelist", "aiFirst")
 _BRIDGE_DEFAULTS: Dict[str, Any] = {
     "enabled": True,
     "autoReply": True,
     "whitelist": "",
-    "groupAtOnly": True,
-    "atNames": "",
+    "groupAtOnly": False,
     "aiFirst": True,
 }
 
@@ -279,6 +465,16 @@ class WxBridgeModule(_ModuleBase):
     def get_name(cls) -> str:
         return cls.CHANNEL_NAME
 
+    def _handle_new_conversation_flag(self, cfg: Dict[str, Any]) -> None:
+        enabled = self._as_bool(cfg.get("new_conversation"), False)
+        done = bool(self.get_data("new_conversation_done"))
+        if enabled and not done:
+            self.start_new_conversation()
+            self.save_data("new_conversation_done", True)
+            logger.info("配置页勾选“新开对话”，已清空上下文并切换 session")
+        elif not enabled and done:
+            self.save_data("new_conversation_done", False)
+
     def stop(self) -> None:
         self._plugin = None
 
@@ -293,18 +489,17 @@ class WxBridgeModule(_ModuleBase):
                        form: Any = None, args: Any = None) -> Optional[CommingMessage]:
         """
         签名与 ``QQModule`` 对齐：第一个关键字参数是 ``source``。
-
         宿主调用是 ``run_module("message_parser", body=..., form=..., args=...)``，
         所以 ``source`` 用默认值即可；旧宿主按位置传也兼容。
-        """
-        """
+
         MoviePilot 消息入口（``POST /api/v1/message/?source=wxbridge``）会把请求体丢给所有模块，
         谁的 ``message_parser`` 先返回非 None 就用谁的。
 
         这里的处理顺序：
           1. 只认 ``source=wxbridge``，别的渠道的请求原样放行（返回 None）
           2. 校验渠道令牌（不用宿主的 API_TOKEN，插件自己发一个）
-          3. 解析载荷 → 过滤（自己发的 / 群消息没 @）
+          3. 解析载荷 → **服务器侧**入站判断（ingress_skip：回读 / 本机发出 / 本地指令 /
+             非文本 / 白名单外 / 刷屏）。模块（WxBridge 0.4）一律原样转发，不再本地丢。
           4. ``/命令`` → 返回 CommingMessage，交给 MoviePilot 执行
           5. 其它 → 先问 AI；AI 有答案就直接回，没有才让 MoviePilot 去搜
         """
@@ -319,7 +514,7 @@ class WxBridgeModule(_ModuleBase):
             return None
 
         query = args or {}
-        logger.info(
+        logger.debug(
             f"WxBridge message_parser 收到请求：source={query.get('source')!r} "
             f"has_token={bool(query.get('channel_token'))} keys={list(query)[:6]}"
         )
@@ -337,15 +532,65 @@ class WxBridgeModule(_ModuleBase):
 
         talker = str(payload.get("talker") or "").strip()
         content = str(payload.get("content") or "").strip()
-        if not talker or not content:
+        if not talker:
+            return None
+        quote = plugin.parse_quote(content) if str(payload.get("type")) == "49" else {}
+        if quote and quote.get("title"):
+            # 引用消息的 M1 是整段 XML，本轮真正说的话在 <title> 里
+            payload = dict(payload)
+            payload["rawContent"] = content
+            payload["content"] = quote["title"]
+            content = quote["title"].strip()
+        msg_id = str(payload.get("msgId") or "").strip()
+        if msg_id and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
+            logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
             return None
 
-        # 自己发出去的消息回读：不处理
+        logger.info(
+            f"入站消息 talker={talker} type={payload.get('type')} "
+            f"isSelf={payload.get('isSelf')} sender={payload.get('sender')!r} "
+            f"quote_from={quote.get('sender')!r} content={content[:200]!r}"
+        )
+
+        # ---- 服务器侧的入站判断（WxBridge 0.4 原样转发 + flags，模块不再本地丢消息）
+        # 勾了「入站忽略」对应项才丢；细节见 ingress_reason()。
+        flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
+        reason = plugin.ingress_reason(payload, flags)
+        if reason:
+            plugin.note_ingress_skip(reason)
+            logger.info(
+                f"入站消息按服务器策略忽略：{reason} talker={talker} "
+                f"type={payload.get('type')} isSelf={payload.get('isSelf')} "
+                f"content={content[:30]!r}"
+            )
+            return None
+
+        # 相似度回读保护：内容和本会话最近的回复高度相似 = 微信把我们的回复丢回来了
+        if plugin.is_mirror(talker, content):
+            plugin.note_ingress_skip("mirror")
+            logger.info(
+                f"入站内容与本会话最近的回复高度相似，按回读忽略："
+                f"talker={talker} content={content[:60]!r}"
+            )
+            return None
+
+        # 策略没拦，但确实没正文（非文本 / 空消息）：没什么可答的，记一笔放行
+        if not content and not payload.get("cardUser"):
+            logger.info(f"空正文且非名片，跳过：talker={talker} type={payload.get('type')}")
+            return None
+
+        # 断网重连时微信会补推几小时前的旧消息，跳过，避免把历史当新消息刷屏
         try:
-            if int(payload.get("isSelf") or 0) == 1:
-                return None
+            ts_ms = int(payload.get("ts") or payload.get("createTime") or 0)
         except (TypeError, ValueError):
-            pass
+            ts_ms = 0
+        if ts_ms > 0 and time.time() * 1000 - ts_ms > 300000:
+            plugin.note_ingress_skip("stale")
+            logger.info(
+                f"入站消息过旧（{int((time.time()*1000-ts_ms)/1000)}s 前），忽略："
+                f"talker={talker} content={content[:40]!r}"
+            )
+            return None
 
         msg_type = payload.get("type")
         nickname = str(payload.get("sender") or payload.get("cardNick") or "").strip() or talker
@@ -354,12 +599,18 @@ class WxBridgeModule(_ModuleBase):
         if msg_type == 42 or payload.get("cardUser"):
             return self._handle_card(plugin, talker, payload)
 
-        # ---- 群消息：只有 @ 我才处理
-        if not self._pass_group_filter(plugin, payload, talker):
-            return None
+        # ---- 群消息：不再看有没有 @，一律处理（v2.4.0 取消 @ 门槛）
 
         # ---- 宿主斜杠命令：直接交给 MoviePilot（/sh /redo /p115_checkin …）
         if content.startswith("/") and not content.startswith("/wx"):
+            if (plugin.is_admin_intent(content) or plugin.member_command_blocked(content)) \
+                    and not plugin.is_admin_talker(talker, str(payload.get("sender") or "")):
+                plugin._admin_blocked += 1
+                self._reply(talker, plugin._admin_block_reply)
+                return None
+            _is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
+            plugin._hint_for(talker, _is_group,
+                             plugin.group_at_hit(payload, quote) if _is_group else False)
             logger.info(f"WxBridge 入站命令 {content!r} -> MoviePilot")
             return CommingMessage(
                 channel=self.CHANNEL,
@@ -368,20 +619,151 @@ class WxBridgeModule(_ModuleBase):
                 text=content,
             )
 
-        # ---- 其余：一律 AI 优先
+        # ---- 群聊触发策略：smart（AI 自己判断）/ at（只有被叫才回）/ all
+        is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
+        group_extra = ""
+        at_hit = plugin.group_at_hit(payload, quote) if is_group else False
+        if is_group:
+            policy = plugin.group_policy()
+            if policy == "at" and not at_hit:
+                logger.info(f"群聊未被 @，静默：talker={talker} content={content[:40]!r}")
+                return None
+            if policy == "smart":
+                if not at_hit and plugin.group_in_cooldown(talker):
+                    logger.info(f"群聊冷却中，静默：talker={talker}")
+                    return None
+                if at_hit:
+                    # 被 @/引用：和私聊一样，必须回答
+                    group_extra = _GROUP_AT_PROMPT
+                    if quote and quote.get("content"):
+                        group_extra += (
+                            f"\n这条消息引用了你说过的话：「{quote['content'][:200]}」，"
+                            "可以据此理解上下文，但不要复述它。"
+                        )
+                else:
+                    group_extra = _GROUP_SMART_PROMPT
+
+        # ---- 固定回复：命中关键词直接回，不调 AI（群里只在被 @/引用时生效）
+        if not is_group or at_hit:
+            fixed = plugin.match_fixed_reply(content)
+            if fixed:
+                plugin.note_incoming(talker, content)
+                if is_group:
+                    plugin.note_group_reply(talker)
+                self._reply(talker, fixed)
+                return None
+
+        # ---- 权限：只有 admin_talkers 里的会话允许管理员操作；普通成员一律拦截
+        sender = str(payload.get("sender") or "")
+        is_admin = plugin.is_admin_talker(talker, sender)
+        if plugin.is_admin_intent(content) and not is_admin:
+            plugin._admin_blocked += 1
+            logger.warning(f"拦截管理员操作意图：talker={talker} content={content[:60]!r}")
+            self._reply(talker, plugin._admin_block_reply)
+            return None
+        if not is_admin and plugin.member_command_blocked(content):
+            plugin._admin_blocked += 1
+            logger.warning(f"拦截成员高危命令：talker={talker} content={content[:60]!r}")
+            self._reply(talker, plugin._admin_block_reply)
+            return None
+
+        # ---- 其余：一律 AI 优先（同一会话串行，回答过期就丢）
         plugin.note_incoming(talker, content)
-        if plugin.ai_first_enabled() and not plugin.is_deterministic_command(content):
-            answer = plugin.ask_ai(talker, content)
+        if plugin.ai_first_enabled() and not plugin.is_deterministic_command(content) \
+                and (plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
+                     or plugin._member_ai):
+            seq = plugin.begin_turn(talker)
+            turn_lock = plugin.talker_lock(talker)
+            if not turn_lock.acquire(timeout=1.0):
+                # 不阻塞新消息：只保留每个会话最新一条，当前回合结束后自动处理
+                plugin._pending_payloads[talker] = payload
+                logger.info(f"同会话忙，已排队最新一条：talker={talker}")
+                return None
+            # 进度提示交给模块（Java 线程）调度：3s/8s/每5s，发新提示前撤回上一条；
+            # 模块收到正文命令时会先停止调度并撤回最后一条提示。
+            plugin._hint_for(talker, is_group, at_hit)
+            identity_extra = plugin.identity_extra(
+                talker, str(payload.get("sender") or ""), is_group,
+                str(payload.get("senderName") or ""))
+
+            try:
+                try:
+                    answer = plugin.ask_ai(
+                        talker, content,
+                        extra_system=(group_extra + "\n" + identity_extra).strip(),
+                        progress_cb=None,
+                    )
+                except TypeError:
+                    try:
+                        answer = plugin.ask_ai(
+                            talker, content,
+                            extra_system=(group_extra + "\n" + identity_extra).strip())
+                    except TypeError:
+                        try:
+                            answer = plugin.ask_ai(
+                                talker, content, extra_system=group_extra,
+                                progress_cb=None)
+                        except TypeError:
+                            try:
+                                answer = plugin.ask_ai(talker, content,
+                                                      extra_system=group_extra)
+                            except TypeError:
+                                # 测试/扩展里替换成两参数 ask_ai 时也能跑
+                                answer = plugin.ask_ai(talker, content)
+            finally:
+                turn_lock.release()
+                pending = plugin._pending_payloads.pop(talker, None)
+                if pending:
+                    threading.Timer(1.0, lambda p=pending: self.message_parser("WxBridge", p)).start()
+            if answer and answer.strip().lower() in _SILENT_TOKENS:
+                if is_group and at_hit:
+                    logger.info(f"被 @ 但模型想沉默，改成正常应答：talker={talker}")
+                    answer = "在的，你说。"
+                elif not is_group:
+                    logger.info(f"私聊模型想沉默，改成正常应答：talker={talker}")
+                    answer = "在的，你说。"
+                else:
+                    logger.info(f"群聊判定无需回复（<SKIP>）：talker={talker} content={content[:40]!r}")
+                    return None
+            if answer and plugin.drop_stale_answer() and plugin.is_stale_turn(talker, seq):
+                logger.info(
+                    f"回答已过期（期间有新消息），丢弃：talker={talker} "
+                    f"content={content[:30]!r}"
+                )
+                return None
             if answer:
-                # 直接回微信，不再进 MessageChain
-                self._reply(talker, answer)
+                if plugin.should_suppress_ai_action(answer):
+                    plugin.enqueue_hint_stop(talker)
+                    logger.info(f"AI 动作结果与通知重复，已抑制 AI 回复：{answer[:60]!r}")
+                    return None
+                plugin._last_answer_at[talker] = time.monotonic()
+                if is_group:
+                    plugin.note_group_reply(talker)
+                quote = None
+                try:
+                    qid = int(payload.get("msgId") or 0)
+                    if qid > 0 and content:
+                        quote = {
+                            "sender": str(payload.get("sender") or ""),
+                            "msgId": qid,
+                            "content": str(content)[:500],
+                            "name": str(payload.get("senderName") or ""),
+                        }
+                except Exception:
+                    quote = None
+                self._reply(talker, answer, quote=quote)
                 return None
             # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
+            plugin.enqueue_hint_stop(talker)
+            if plugin.ai_fail_silent():
+                logger.info(f"WxBridge AI 未命中，按配置静默：{content!r}")
+                return None
             logger.info(f"WxBridge AI 未命中，直接回失败提示：{content!r}")
             self._reply(talker, plugin.ai_failed_reply())
             return None
 
-        # 走到这里只剩 `/斜杠命令`：交给 MoviePilot 执行（结果以文本通知回来）
+        # 走到这里只剩确定性命令（搜索/订阅/下载…）：也先下发进度提示
+        plugin._hint_for(talker, is_group, at_hit)
         return CommingMessage(
             channel=self.CHANNEL,
             userid=talker,
@@ -397,13 +779,25 @@ class WxBridgeModule(_ModuleBase):
         plugin = self._plugin
         if plugin is None or not self._enabled():
             return
-        talker = self._target_of(plugin, message)
-        if not talker:
+        talkers = self._targets_of(plugin, message)
+        if not talkers:
             return
+        image = str(getattr(message, "image", "")
+                    or getattr(message, "poster", "") or "").strip()
+        if image and plugin.notify_images():
+            for talker in talkers:
+                plugin.enqueue_image_for_wechat(talker, image)
         text = self._compose(message.title, message.text, message.link)
         if not text:
             return
-        plugin.enqueue_for_wechat(talker, text)
+        for talker in talkers:
+            if plugin.notice_duplicate(talker, text):
+                logger.info(
+                    f"{getattr(plugin, 'plugin_name', 'WxMovieBot')} "
+                    f"同一条通知重复，已跳过：{talker} ← {text[:40]!r}"
+                )
+                continue
+            plugin.enqueue_for_wechat(talker, text)
 
 
 
@@ -450,20 +844,27 @@ class WxBridgeModule(_ModuleBase):
         plugin = self._plugin
         return bool(plugin is not None and plugin.is_enabled())
 
-    def _target_of(self, plugin: Any, message: Notification) -> str:
+    def _targets_of(self, plugin: Any, message: Notification) -> List[str]:
         """
-        这条通知该发到哪个微信会话。
+        这条通知该发到哪些微信会话。
 
-        ``userid`` 是会话就用它；为空时按配置的兜底会话（默认 filehelper）。
+        ``userid`` 是会话就只发它；为空（广播通知）就发配置里的全部落点
+        （``notify_talker`` 支持逗号分隔多个，默认 filehelper）。
         """
         userid = str(getattr(message, "userid", "") or "").strip()
         if userid and _RE_WECHAT_TALKER.match(userid):
-            return userid
-        if not userid:
-            fallback = plugin.notify_talker()
-            if plugin.notify_enabled() and fallback:
-                return fallback
-        return ""
+            return [userid]
+        if not userid and plugin.notify_enabled():
+            # 广播通知：按「通知类型」过滤（会话内回复不走这里）
+            if not plugin.allow_notify_type(getattr(message, "mtype", None)):
+                return []
+            return plugin.notify_talkers()
+        return []
+
+    def _target_of(self, plugin: Any, message: Notification) -> str:
+        """兼容旧调用：单个落点（取第一个）。"""
+        targets = self._targets_of(plugin, message)
+        return targets[0] if targets else ""
 
     def _compose(self, title: Any, text: Any, link: Any) -> str:
         """title + text + link 拼成一条微信文本，洗掉 markdown。"""
@@ -476,21 +877,24 @@ class WxBridgeModule(_ModuleBase):
         if body:
             parts.append(body)
         url = str(link or "").strip()
-        if url:
+        strip = bool(plugin is not None and plugin.notify_strip_link())
+        if url and not strip:
             parts.append(url)
         if not parts:
             return ""
         merged = "\n".join(parts)
+        if strip and plugin is not None:
+            merged = plugin.strip_links(merged)
         if plugin is not None:
             merged = plugin.plain_text(merged, _MAX_TEXT)
         return merged[:_MAX_TEXT]
 
-    def _reply(self, talker: str, text: str) -> None:
-        """直接回一条（AI 回答 / 失败提示），不经过 MessageChain。"""
+    def _reply(self, talker: str, text: str, quote: Optional[Dict[str, Any]] = None) -> str:
+        """直接回一条（AI 回答 / 失败提示），返回 command id；quote 非空时带引用。"""
         plugin = self._plugin
         if plugin is None or not text:
-            return
-        plugin.enqueue_for_wechat(talker, text[:_MAX_TEXT])
+            return ""
+        return plugin.enqueue_for_wechat(talker, text[:_MAX_TEXT], quote=quote)
 
     def _handle_card(self, plugin: Any, talker: str, payload: Dict[str, Any]) -> Optional[CommingMessage]:
         """
@@ -501,16 +905,6 @@ class WxBridgeModule(_ModuleBase):
             self._reply(talker, notice)
         return None
 
-    @staticmethod
-    def _pass_group_filter(plugin: Any, payload: Dict[str, Any], talker: str) -> bool:
-        """群消息只在被 @ 时放行；私聊直接过。"""
-        if not (talker or "").endswith("@chatroom"):
-            return True
-        if not plugin.group_at_only():
-            return True
-        return plugin.is_at_me(payload)
-
-
 class WxMovieBot(_PluginBase):
     """微信 ↔ MoviePilot 的桥。"""
 
@@ -518,7 +912,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "2.2.0"
+    plugin_version = "3.8.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -532,19 +926,61 @@ class WxMovieBot(_PluginBase):
     _ai_first: bool = True
     _ai_timeout: int = 45
     _ai_history: int = 6
-    _ai_model: str = _AI_MODEL_DEFAULT
-    _ai_base_url: str = ""
+    _session_nonce: int = 0
+    _ai_shared_session: bool = True
+    # 宿主 Agent 会话版本：+1 就换一个 session，用来甩掉被污染/太长的旧记忆
+    # 排查用：把发给宿主 AI 的完整请求体打进日志（默认关，含聊天内容）
+    _ai_log_payload: bool = False
     _ai_token: str = ""
     # 微信桥
     _bridge: Dict[str, Any] = {}
+    # 所有桥状态读改写都走这把可重入锁（inbox 线程 / 事件线程 / 长轮询并发）
+    _bridge_lock: Any = None
+    _cmd_seq: int = 0
+    _dropped_cmds: int = 0
+    _dedupe: Dict[Any, float] = {}
+    _notice_seen: Dict[Any, float] = {}
+    _notice_dedupe: float = _NOTICE_DEDUPE_SECONDS
+    _inbox_sem: Any = None
+    _recent_replies: Dict[str, List[Any]] = {}
+    _mirror_guard: bool = True
+    # 每会话轮次：seq 用于判断「回答是否已经过期」，lock 保证同一会话按顺序处理
+    _turn_seq: Dict[str, int] = {}
+    _turn_locks: Dict[str, Any] = {}
+    _pending_payloads: Dict[str, Dict[str, Any]] = {}
+    _order_guard: bool = True
+    # 群聊：smart / at / all；@ 名字；冷却秒数（防刷屏）
+    _group_policy: str = "smart"
+    _group_at_names: List[str] = []
+    _group_cooldown: int = 8
+    _last_group_reply: Dict[str, float] = {}
+    # 进度提示：AI 迟迟不回时，按间隔反复告诉用户「还在查」，避免以为死了
+    _slow_ack_after: float = 10.0     # 没有工具事件时的兜底等待
+    _progress_on_tool: bool = True    # 真实工具进度行一出现就发（不等兜底）
+    _slow_ack_second: float = 8.0     # 第二条提示（0=关）
+    _slow_ack_text: str = "正在查询…（已 {elapsed} 秒）"
+    _last_incoming: Dict[str, Any] = {}
+    _last_incoming_saved: float = 0.0
+    _seen_inbound: Dict[str, float] = {}
+    _api_workers: int = 1
     _plugin_config: Dict[str, Any] = {}
     _channel_secret: str = ""
     # 通知落点
     _notify_enabled: bool = False
-    _notify_talker: str = "filehelper"
-    # SSE
-    _sse_subscribers: set = set()
-    _sse_loop: Any = None
+    _notify_talkers: List[str] = ["filehelper"]
+    # 允许推到微信的通知类型（枚举名，空 = 全部）
+    _notify_types: List[str] = []
+    # 通知里是否去掉链接（入库/下载通知常带 ?#/history 这种详情页，微信里没用）
+    _notify_strip_link: bool = True
+    # 通知里的配图（海报）是否一起发到微信
+    _notify_images: bool = True
+    # 入站忽略清单（模块全转发，这里决定服务器忽略哪些）
+    _ingress_skip: List[str] = list(_INGRESS_DEFAULT)
+    _ingress_skips: Dict[str, int] = {}
+    # 长轮询统计（状态页 / 排查用）
+    _poll_count: int = 0
+    _poll_last_at: int = 0
+    _poll_last_since: int = 0
     # 模块实例
     _module: Optional[WxBridgeModule] = None
     _module_id: str = ""
@@ -552,6 +988,9 @@ class WxMovieBot(_PluginBase):
     _parser_hits: int = 0
     _self_test: str = ""
     _ai_error: str = ""
+    _ai_last_elapsed: float = 0.0
+    _ai_last_text: str = ""
+    _ai_last_chars: int = 0
     # 是否用 MoviePilot 的服务端会话（payload.user / x-session-id）。
     # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
     _ai_server_session: bool = True
@@ -567,23 +1006,167 @@ class WxMovieBot(_PluginBase):
         # AI
         self._ai_first = self._as_bool(cfg.get("ai_first"), True)
         try:
-            self._ai_timeout = max(5, min(180, int(cfg.get("ai_timeout") or 45)))
+            self._ai_timeout = max(5, min(180, int(cfg.get("ai_timeout") or 90)))
         except (TypeError, ValueError):
-            self._ai_timeout = 45
+            self._ai_timeout = 90
         try:
             self._ai_history = max(0, min(50, int(cfg.get("ai_history") or 6)))
+            self._session_nonce = max(0, int(self.get_data("session_nonce") or 0))
+            self._ai_shared_session = self._as_bool(cfg.get("ai_shared_session"), True)
         except (TypeError, ValueError):
-            self._ai_history = 12
-        self._ai_model = str(cfg.get("ai_model") or _AI_MODEL_DEFAULT).strip()
-        self._ai_base_url = str(cfg.get("ai_base_url") or "").strip()
+            self._ai_history = 6
+        self._ai_log_payload = self._as_bool(cfg.get("ai_log_payload"), False)
         self._ai_token = str(cfg.get("ai_token") or "").strip()
         self._ai_server_session = self._as_bool(cfg.get("ai_server_session"), True)
         # 通知落点
         self._notify_enabled = self._as_bool(cfg.get("notify_enabled"), False)
-        self._notify_talker = str(cfg.get("notify_talker") or "filehelper").strip() or "filehelper"
-        # 桥
+        raw_targets = self._as_types(cfg.get("notify_talker") or "filehelper")
+        valid_targets = [t for t in raw_targets if _RE_WECHAT_TALKER.match(t)]
+        if raw_targets and len(valid_targets) != len(raw_targets):
+            logger.warning(
+                f"{self.plugin_name} 系统通知会话里有不合法项，已忽略："
+                f"{[t for t in raw_targets if t not in valid_targets]}"
+            )
+        self._notify_talkers = valid_targets if valid_targets else (
+            ["filehelper"] if not raw_targets else []
+        )
+        self._notify_types = self._as_types(cfg.get("notify_types"))
+        self._notify_strip_link = self._as_bool(cfg.get("notify_strip_link"), True)
+        self._notify_images = self._as_bool(cfg.get("notify_images"), True)
+        ingress = self._as_types(cfg.get("ingress_skip"))
+        self._ingress_skip = ingress if "ingress_skip" in cfg else list(_INGRESS_DEFAULT)
+        # 桥：先建锁再读状态（_load_bridge / _save_bridge 都要求锁在）
+        self._bridge_lock = threading.RLock()
+        self._cmd_seq = 0
+        self._dropped_cmds = 0
+        self._dedupe = {}
+        self._notice_seen = {}
+        self._notice_dedupe = self._as_float(
+            cfg.get("notice_dedupe_seconds"), _NOTICE_DEDUPE_SECONDS)
+        self._inbox_sem = threading.Semaphore(_INBOX_CONCURRENCY)
+        self._recent_replies = {}
+        self._mirror_guard = self._as_bool(cfg.get("mirror_guard"), True)
+        self._turn_seq = {}
+        self._turn_locks = {}
+        self._pending_payloads = {}
+        self._order_guard = self._as_bool(cfg.get("order_guard"), True)
+        self._drop_stale = self._as_bool(cfg.get("drop_stale_answer"), False)
+        self._ai_fail_silent = self._as_bool(cfg.get("ai_fail_silent"), True)
+        self._auto_session_reset = self._as_bool(cfg.get("auto_session_reset"), True)
+        self._ai_block_admin = self._as_bool(cfg.get("ai_block_admin"), True)
+        self._suppress_ai_action = self._as_bool(cfg.get("suppress_ai_action_result"), True)
+        self._patch_thread_id_compat()
+        try:
+            self._handle_new_conversation_flag(cfg)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"处理“新开对话”开关失败：{error!r}")
+        self._admin_block_reply = str(
+            cfg.get("admin_block_reply") or "这个操作需要管理员在 MoviePilot 网页端执行。"
+        )
+        self._admin_blocked = 0
+        self._last_answer_at: Dict[str, float] = {}
+        self._admin_talkers = [
+            x.strip() for x in str(cfg.get("admin_talkers") or "").replace("，", ",").split(",")
+            if x.strip()
+        ]
+        self._member_ai = self._as_bool(cfg.get("member_ai"), True)
+        _blocked = str(cfg.get("member_blocked_commands") or "").strip()
+        # 兼容旧默认值：用户没改过的话，旧配置会把订阅/下载也拦掉，这里自动视为空
+        _legacy_block = "(订阅|下载|删除|整理|重命名|/sh|/sub|/down|/transfer|/cookie)"
+        if _blocked == _legacy_block:
+            logger.info("检测到旧的成员禁用命令默认值，已自动忽略（搜索/订阅/下载放行）")
+            _blocked = ""
+        self._member_blocked_re = re.compile(_blocked, re.IGNORECASE) if _blocked else None
+        try:
+            self._session_epochs = {
+                str(k): int(v) for k, v in (self.get_data("session_epochs") or {}).items()
+            }
+        except Exception:  # noqa: BLE001
+            self._session_epochs = {}
+        self._ai_last_debug = ""
+        try:
+            self._turn_lock_wait = max(5.0, min(600.0,
+                float(cfg.get("turn_lock_wait") if cfg.get("turn_lock_wait") is not None else 180)))
+        except (TypeError, ValueError):
+            self._turn_lock_wait = 180.0
+        policy = str(cfg.get("group_policy") or "smart").strip().lower()
+        self._group_policy = policy if policy in _GROUP_POLICIES else "smart"
+        self._group_at_names = self._as_types(cfg.get("group_at_names"))
+        fixed_value = cfg.get("fixed_replies")
+        if isinstance(fixed_value, (list, tuple)):
+            fixed_value = "\n".join(str(item) for item in fixed_value if str(item).strip())
+        self._fixed_replies_raw = str(
+            fixed_value
+            or self.get_data("fixed_replies")
+            or ""
+        )
+        self._fixed_rules = self._parse_fixed_rules(self._fixed_replies_raw)
+        self._fixed_last = ""
+        try:
+            _gc = cfg.get("group_cooldown")
+            self._group_cooldown = max(0, min(120, int(_gc if _gc is not None else 8)))
+        except (TypeError, ValueError):
+            self._group_cooldown = 8
+        self._last_group_reply = {}
+        try:
+            self._slow_ack_after = max(0.0, min(300.0,
+                float(cfg.get("slow_ack_after") if cfg.get("slow_ack_after") is not None else 3)))
+        except (TypeError, ValueError):
+            self._slow_ack_after = 3.0
+        self._progress_on_tool = self._as_bool(cfg.get("progress_on_tool"), True)
+        self._progress_recall = self._as_bool(cfg.get("progress_recall"), True)
+        self._ai_refusal_retry = self._as_bool(cfg.get("ai_refusal_retry"), True)
+        try:
+            self._slow_ack_interval = max(1.0, min(120.0,
+                float(cfg.get("slow_ack_interval") if cfg.get("slow_ack_interval") is not None else 5)))
+        except (TypeError, ValueError):
+            self._slow_ack_interval = 5.0
+        try:
+            self._slow_ack_max = max(1, min(200,
+                int(cfg.get("slow_ack_max") or 60)))
+        except (TypeError, ValueError):
+            self._slow_ack_max = 60
+        raw_texts = str(cfg.get("slow_ack_texts") or "").strip()
+        self._slow_ack_texts = ([t.strip() for t in raw_texts.split("||") if t.strip()]
+                                if raw_texts else list(_PROGRESS_TEXTS))
+        self._last_progress_text = ""
+        try:
+            self._slow_ack_second = max(0.0, min(600.0,
+                float(cfg.get("slow_ack_second") if cfg.get("slow_ack_second") is not None else 8)))
+        except (TypeError, ValueError):
+            self._slow_ack_second = 8.0
+        self._slow_ack_text = str(
+            cfg.get("slow_ack_text") or "正在查询…（已 {elapsed} 秒）").strip() or "正在查询…（已 {elapsed} 秒）"
+        self._last_incoming = {}
+        self._last_incoming_saved = 0.0
+        self._seen_inbound = {}
         self._bridge = self._load_bridge(cfg)
-        self._sse_subscribers = set()
+        # 每次插件加载（首次启动 / 保存配置触发的 reload）都 bump 一次配置版本：
+        # 模块侧带着 cfg=<旧版本> 来 poll，服务端就知道该给它完整配置了。
+        try:
+            state = self._bridge_state()
+            state["configVersion"] = int(state.get("configVersion") or 0) + 1
+            self._save_bridge()
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 初始化 bump configVersion 失败：{error!r}")
+        # 多 worker 时插件内存状态会互相覆盖（enqueue/ack 是「内存读-改-整份写盘」），
+        # 只告警不阻断：默认 API_WORKERS=1 时不会发生。
+        self._api_workers = 1
+        try:
+            from app.core.config import settings as _settings  # noqa: PLC0415
+
+            self._api_workers = int(getattr(_settings, "API_WORKERS", 1) or 1)
+        except Exception:  # noqa: BLE001
+            try:
+                self._api_workers = int(os.environ.get("API_WORKERS") or 1)
+            except (TypeError, ValueError):
+                self._api_workers = 1
+        if self._api_workers > 1:
+            logger.warning(
+                f"{self.plugin_name} 检测到 API_WORKERS={self._api_workers}："
+                "微信桥状态是「内存读改写 + 整份落盘」，多 worker 会互相覆盖，"
+                "建议 API_WORKERS=1 或只在一个 worker 上跑本插件"
+            )
 
         # 渠道令牌：不用宿主 API_TOKEN，插件自己发一个
         self._channel_secret = str(self.get_data("channel_secret") or "").strip()
@@ -728,29 +1311,167 @@ class WxMovieBot(_PluginBase):
     def notify_enabled(self) -> bool:
         return bool(self._notify_enabled)
 
+    def notify_talkers(self) -> List[str]:
+        """广播通知的落点（可多个）。"""
+        return list(self._notify_talkers)
+
     def notify_talker(self) -> str:
-        return self._notify_talker
+        """兼容旧调用：返回第一个落点。"""
+        return self._notify_talkers[0] if self._notify_talkers else ""
+
+    def notify_types(self) -> List[str]:
+        return list(self._notify_types)
+
+    def ingress_skip(self) -> List[str]:
+        """服务器侧「入站忽略」清单（模块全转发，这里决定丢哪些）。"""
+        return list(self._ingress_skip)
+
+    @staticmethod
+    def _ingress_flag_options() -> List[Dict[str, str]]:
+        """配置页「入站忽略」多选的选项：模块 flags 的键 → 中文说明。"""
+        return [{"title": title, "value": key} for key, title in _INGRESS_FLAGS]
+
+    @staticmethod
+    def _flag(flags: Any, key: str) -> bool:
+        """读模块发来的 flags，兼容 dict / 字符串 'true' / 缺失。"""
+        if not isinstance(flags, dict):
+            return False
+        value = flags.get(key)
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def ingress_reason(self, payload: Optional[Dict[str, Any]], flags: Any) -> str:
+        """
+        服务器侧入站判断：这条要不要忽略？返回命中的策略键，"" = 继续往下走（命令 / AI）。
+
+        WxBridge 把消息原样转发并带上 ``flags``，**回不回主要看这里的配置**；
+        但「机器人回读」和「本机发出的消息」是硬拦截，不受配置影响 ——
+        这两类会让 AI 把自己的话当用户输入，出现复读、翻旧账、自激。
+        """
+        payload = payload or {}
+        try:
+            mtype = int(payload.get("type") or 0)
+        except (TypeError, ValueError):
+            mtype = 0
+        content = str(payload.get("content") or "")
+        raw_self = str(payload.get("isSelf") or "0").strip().lower()
+
+        # ---- 硬拦截（先判，和 ingress_skip 无关）
+        if self._flag(flags, "botEcho"):
+            return "echo"
+        if raw_self in ("1", "true") or self._flag(flags, "selfSent"):
+            return "self"
+
+        skip = self._ingress_skip
+        if not skip:
+            return ""
+        if "command" in skip and (
+            self._flag(flags, "localCommand") or content.startswith("/wx")
+        ):
+            return "command"
+        if "nontext" in skip:
+            raw = str(payload.get("rawContent") or payload.get("content") or "")
+            is_quote = mtype == 49 and "<refermsg>" in raw.lower()
+            non_text = self._flag(flags, "nonText") or (
+                payload.get("type") is not None
+                and mtype not in (1, 42)
+                and not payload.get("cardUser")
+                and not is_quote
+            )
+            if non_text:
+                return "nontext"
+        if "unlisted" in skip and self._flag(flags, "unlisted"):
+            return "unlisted"
+        if "throttled" in skip and self._flag(flags, "throttled"):
+            return "throttled"
+        return ""
+
+    def note_ingress_skip(self, reason: str) -> None:
+        """记一笔服务器侧忽略（状态页看得到，方便排查「为什么没回」）。"""
+        if not reason:
+            return
+        try:
+            self._ingress_skips[reason] = int(self._ingress_skips.get(reason, 0)) + 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    def notify_type_titles(self) -> List[str]:
+        """配置里选中的通知类型 → 中文名（状态页 / 日志用）。"""
+        mapping = {opt["value"]: opt["title"] for opt in self._notify_type_options()}
+        return [mapping.get(name, name) for name in self._notify_types]
+
+    def allow_notify_type(self, mtype: Any) -> bool:
+        """
+        这条广播通知的类型要不要推微信。
+
+        - 没配类型（空）= 全部放行，保持老行为；
+        - 通知本身没有类型（None）也放行 —— 宁可多发一条，别把回复漏掉；
+        - 比对同时看枚举的 ``name`` 和 ``value``，并在中英文之间互转，
+          这样 v2 的 ``NotificationType``、v3 的 ``MessageType``、手改成中文值的配置都能对上。
+
+        注意：只作用于「系统通知 → 微信」这条兜底路径，会话内的回复（带微信 talker）
+        不经过这里。
+        """
+        selected = self._notify_types
+        if not selected or mtype is None:
+            return True
+
+        candidates: set = set()
+        name = getattr(mtype, "name", None)
+        value = getattr(mtype, "value", None)
+        if name:
+            candidates.add(str(name))
+        if isinstance(value, str) and value:
+            candidates.add(value)
+        text = str(mtype).strip()
+        if text:
+            candidates.add(text)
+            candidates.add(text.rsplit(".", 1)[-1])
+
+        # 中英文互换，兼容按名字或按中文值两种选择方式
+        for item in list(candidates):
+            if item in _NOTIFY_TYPE_TITLES:
+                candidates.add(_NOTIFY_TYPE_TITLES[item])
+            for name_en, title_cn in _NOTIFY_TYPE_TITLES.items():
+                if item == title_cn:
+                    candidates.add(name_en)
+
+        lowered = {str(item).strip().lower() for item in candidates if str(item).strip()}
+        return any(
+            str(item).strip().lower() in lowered for item in selected if str(item).strip()
+        )
 
     def verify_channel_token(self, token: Any) -> bool:
-        """入站请求的渠道令牌校验（独立密钥，不是宿主 API_TOKEN）。"""
+        """入站请求的渠道令牌校验（独立密钥，不是宿主 API_TOKEN；恒时比较）。"""
         given = str(token or "").strip()
-        return bool(given) and given == self._channel_secret
+        secret = str(self._channel_secret or "")
+        if not given or not secret:
+            return False
+        return hmac.compare_digest(given, secret)
 
     def channel_secret(self) -> str:
         return self._channel_secret
 
-    def enqueue_for_wechat(self, talker: str, content: str) -> None:
-        """往待发队列塞一条，WxBridge 的 SSE 长连接会立刻拿到。"""
+    def enqueue_for_wechat(self, talker: str, content: str,
+                           quote: Optional[Dict[str, Any]] = None) -> str:
+        """往待发队列塞一条（长轮询/SSE 会立刻拿到），返回 command id。"""
         if not talker or not content:
-            return
+            return ""
+        self._remember_reply(talker, str(content))
+        self._clear_hints(talker)
+        result: Dict[str, Any] = {}
         try:
-            result = self._bridge_enqueue(talker, str(content))
+            result = self._bridge_enqueue(talker, str(content), quote=quote)
             logger.info(
                 f"{self.plugin_name} 出站 → {talker}：{str(content)[:40]!r} "
                 f"(id={result.get('id')}, pending={result.get('pending')})"
             )
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 出站入队失败：{error!r}")
+        return str(result.get("id") or "")
 
     def remember_commands(self, commands: List[str]) -> None:
         """模块的 `register_commands` 会把宿主命令菜单递过来，记下来给微信侧查。"""
@@ -759,37 +1480,7 @@ class WxMovieBot(_PluginBase):
     def command_menu(self) -> List[str]:
         return list(self._mp_commands)
 
-    # ---- 群消息 / 名片 ----
-
-    def group_at_only(self) -> bool:
-        return bool(self._bridge.get("groupAtOnly", True))
-
-    def is_at_me(self, payload: Dict[str, Any]) -> bool:
-        """
-        群里是不是 @ 了我。
-
-        只看微信自己插入的 at 段（`@昵称\\u2005`），不猜关键词 —— 关键词会误伤。
-        ``atNames`` 非空时要求 at 段里出现配置的昵称之一；为空则有人被 @ 就算。
-        """
-        raw = str(payload.get("content") or "")
-        at_text = str(payload.get("atText") or "")
-        if not at_text and _AT_END in raw:
-            # WxBridge 没单独给 atText 时自己切一段出来
-            index = raw.find(_AT_END)
-            if index > 0:
-                at_text = raw[: index + 1]
-        if not at_text:
-            return False
-        if "@所有人" in at_text:
-            return True
-        names = str(self._bridge.get("atNames") or "").strip()
-        if not names:
-            return True
-        for name in names.split(","):
-            candidate = name.strip()
-            if candidate and f"@{candidate}" in at_text:
-                return True
-        return False
+    # ---- 名片 ----
 
     def describe_card(self, payload: Dict[str, Any]) -> str:
         """名片消息（type=42）回一句人话，绝不进搜索、也不喂给 AI。"""
@@ -801,6 +1492,24 @@ class WxMovieBot(_PluginBase):
         shown = nick or wxid
         extra = f"（{alias}）" if alias and alias != wxid else ""
         return f"收到名片：{shown}{extra}\n要加好友或查这个人，直接在手机上操作；我只能收发消息。"
+
+    def strip_links(self, text: str) -> str:
+        """
+        通知用的链接清洗：markdown 链接、任意位置的裸 URL、以及删完后悬空的
+        「详情/下载地址/链接」标签行全部去掉；行尾残留标点/空白也一并收干净。
+        """
+        raw = str(text or "")
+        raw = _RE_MD_LINK.sub("", raw)
+        raw = _RE_URL_ANY.sub("", raw)
+        raw = _RE_URL_LINE.sub("", raw)
+        raw = _RE_URL_TAIL.sub("", raw)
+        raw = _RE_DANGLING_LABEL.sub("", raw)
+        raw = re.sub(r"[ \t]+$", "", raw, flags=re.M)
+        raw = re.sub(r"(?m)^\s*[·\-—:：,，。;；]+\s*$", "", raw)
+        return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+    def notify_strip_link(self) -> bool:
+        return self._notify_strip_link
 
     def plain_text(self, text: str, limit: int = _AI_TEXT_LIMIT) -> str:
         """微信不渲染 markdown：去粗体/代码/标题/表格，留纯文本。"""
@@ -814,23 +1523,45 @@ class WxMovieBot(_PluginBase):
     def ai_failed_reply(self) -> str:
         return _AI_FAILED_REPLY
 
-    def ask_ai(self, talker: str, content: str) -> Optional[str]:
+    @staticmethod
+    def strip_agent_status(text: str) -> str:
+        """剥掉 Agent 的进度行和未闭合的进度尾巴，避免把「（执行了」这种半截话发给微信。"""
+        raw = str(text or "")
+        raw = _RE_AGENT_STATUS_LINE.sub("", raw)
+        raw = _RE_AGENT_STATUS_TAIL.sub("", raw)
+        # 连续空行压成一行
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+    @staticmethod
+    def _looks_unfinished(text: str) -> bool:
+        """结尾停在括号/冒号/逗号/省略号上 = 大概率是流被截断。"""
+        tail = (text or "").rstrip()
+        if not tail:
+            return True
+        return tail[-1] in "（(:：，,、…-"
+
+    def ask_ai(self, talker: str, content: str, extra_system: str = "",
+               progress_cb: Any = None, _retry: bool = False,
+               _session_suffix: str = "", on_tick: Any = None) -> Optional[str]:
         """问一次智能助手；失败一律返回 None（调用方回退到 MoviePilot 的搜索）。"""
         ready = self.ai_first_enabled()
         if not ready:
             return None
 
         history = self._ai_messages(talker)
-        messages: List[Dict[str, str]] = [{"role": "system", "content": _AI_SYSTEM_PROMPT}]
+        system_text = _AI_SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
         messages.extend(history)
         messages.append({"role": "user", "content": content})
         logger.info(
-            f"{self.plugin_name} AI 请求：talker={talker} 带 {len(history) // 2} 轮上下文"
-            f"（上限 {self._ai_history} 轮）"
+            f"{self.plugin_name} AI 请求：talker={talker} user={self._ai_user_key(talker, _session_suffix) if self._ai_server_session else '(客户端会话)'}"
+            f" system={len(system_text)}字 本地历史={len(history) // 2}轮 "
+            f"本轮={content[:200]!r}"
         )
 
         payload: Dict[str, Any] = {
-            "model": self._ai_model,
+            "model": _AI_MODEL_ID,
             "messages": messages,
             "stream": True,
         }
@@ -842,32 +1573,96 @@ class WxMovieBot(_PluginBase):
             # —— 这就是「每次都是新开对话」的真正原因。
             # 传上 talker 之后，同一个微信会话固定映射到同一个 Agent session，
             # 上下文（含工具调用记录）由宿主自己维护。
-            payload["user"] = talker
+            payload["user"] = self._ai_user_key(talker, _session_suffix)
+        if self._ai_log_payload:
+            try:
+                logger.info(
+                    f"{self.plugin_name} AI 请求体："
+                    + json.dumps(payload, ensure_ascii=False)[:4000]
+                )
+            except Exception:  # noqa: BLE001
+                pass
         started = time.monotonic()
         try:
-            status, lines = self._ai_stream(
-                self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout
-            )
+            try:
+                status, lines = self._ai_stream(
+                    self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout,
+                    on_status=progress_cb, on_tick=on_tick,
+                )
+            except TypeError:
+                # 测试/扩展里替换成旧签名的 _ai_stream 时也能跑
+                try:
+                    status, lines = self._ai_stream(
+                        self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout,
+                        on_status=progress_cb,
+                    )
+                except TypeError:
+                    status, lines = self._ai_stream(
+                        self._ai_endpoint(), self._ai_credential(), payload, self._ai_timeout,
+                    )
         except Exception as error:  # noqa: BLE001
             self._ai_error = f"{type(error).__name__}: {error}"
             logger.warning(f"{self.plugin_name} AI 请求失败：{self._ai_error}")
             return None
 
+        self._ai_last_debug = (f"status={status} lines={len(lines)} "
+                               f"first={(lines[0][:160] if lines else '')!r}")
         if status and status >= 400:
-            logger.warning(f"{self.plugin_name} AI 端点返回 HTTP {status}")
+            logger.warning(f"{self.plugin_name} AI 端点返回 HTTP {status} "
+                           f"first={(lines[0][:200] if lines else '')!r}")
             return None
 
-        raw = self._ai_collect(lines)
+        raw = self.strip_agent_status(self._ai_collect(lines))
         elapsed = time.monotonic() - started
+        hit_deadline = elapsed >= max(1.0, float(self._ai_timeout)) - 0.5
+        if hit_deadline:
+            logger.warning(
+                f"{self.plugin_name} AI 到达超时上限（{elapsed:.1f}s/{self._ai_timeout}s），"
+                f"内容可能不完整：{len(raw)} 字"
+            )
+        if not raw.strip() and not _retry and self._auto_session_reset and elapsed < 10:
+            logger.warning(f"AI 返回空流（{elapsed:.1f}s），自动重置该会话版本后重试：{talker}")
+            self.reset_session(talker)
+            retry_text = self.ask_ai(talker, content, extra_system=extra_system,
+                                     progress_cb=progress_cb, _retry=True,
+                                     _session_suffix="#auto" + str(int(time.time())))
+            if retry_text:
+                return retry_text
+        if not raw.strip() or self._looks_unfinished(raw):
+            self._ai_error = (
+                f"timeout-partial({len(raw)}字/{elapsed:.1f}s)" if hit_deadline
+                else f"unfinished({len(raw)}字/{elapsed:.1f}s)"
+            )
+            logger.warning(f"{self.plugin_name} AI 回答不完整，按失败处理：{self._ai_error}")
+            return None
         text = self._plain_text(raw, _AI_TEXT_LIMIT)
         if not text or text.strip() in _AI_INVALID_REPLIES:
             self._ai_error = f"empty({len(lines)} lines / {elapsed:.1f}s)"
             logger.warning(f"{self.plugin_name} AI 回答为空（{len(lines)} 行 / {elapsed:.1f}s）")
             return None
 
+        if self._is_refusal(text) and self._ai_refusal_retry and not _retry:
+            logger.info(f"{self.plugin_name} AI 拒绝回答，换新会话重试一次：{text[:60]!r}")
+            retry_text = self.ask_ai(
+                talker, content,
+                extra_system=(extra_system + "\n" if extra_system else "")
+                + "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。",
+                progress_cb=progress_cb, _retry=True,
+                _session_suffix="#retry" + str(int(time.time())),
+            )
+            if retry_text:
+                return retry_text
+
+        self._ai_last_elapsed = round(elapsed, 1)
+        self._ai_last_chars = len(text)
+        self._ai_last_text = text[:200]
         logger.info(f"{self.plugin_name} AI 回答 {len(text)} 字 / {elapsed:.1f}s")
         self._remember_ai_turn(talker, content, text)
         return text
+
+    @staticmethod
+    def _is_refusal(text: str) -> bool:
+        return bool(text) and _REFUSAL_RE.search(text) is not None
 
     @staticmethod
     def is_deterministic_command(text: str) -> bool:
@@ -895,27 +1690,88 @@ class WxMovieBot(_PluginBase):
         return bool(_RE_TITLE_LIKE.match(raw))
 
     def note_incoming(self, talker: str, content: str) -> None:
-        """记一笔「刚收到」，给状态页/日志用。"""
+        """记一笔「刚收到」：内存优先，最多每 30 秒落一次盘（不再每条消息写盘）。"""
+        now = time.time()
+        self._last_incoming = {"talker": talker, "content": (content or "")[:200],
+                               "ts": int(now)}
+        if now - self._last_incoming_saved < _INCOMING_SAVE_EVERY:
+            return
+        self._last_incoming_saved = now
         try:
-            self.save_data("last_incoming", {"talker": talker, "content": (content or "")[:200],
-                                             "ts": int(time.time())})
+            self.save_data("last_incoming", self._last_incoming)
         except Exception:  # noqa: BLE001
             pass
 
-    # ------------------------------------------------------------------ AI 实现
+    def _talker_epoch(self, talker: str) -> int:
+        return 0
+
+    def _ai_user_key(self, talker: str, suffix: str = "") -> str:
+        """默认所有聊天共用一条 Agent 会话；关掉 ai_shared_session 才按 talker 分开。"""
+        base = "__shared__" if self._ai_shared_session else talker
+        if self._session_nonce:
+            base = f"{base}#{self._session_nonce}"
+        return base + suffix
+
+    @staticmethod
+    def _patch_thread_id_compat() -> int:
+        """MP 3.3.3 + 新版 langchain-openai 的兼容补丁。
+
+        报错：_OpenAIStreamingHandlerMixin.start_streaming() got an unexpected
+        keyword argument 'thread_id'。给该 mixin 的 start_streaming 包一层，
+        丢掉 thread_id 即可恢复 Agent 流式调用。
+        """
+        try:
+            import langchain_openai.chat_models.base  # noqa: F401
+        except Exception:  # noqa: BLE001
+            pass
+
+        patched = 0
+        for mod in list(sys.modules.values()):
+            cls = getattr(mod, "_OpenAIStreamingHandlerMixin", None)
+            if cls is None or not hasattr(cls, "start_streaming"):
+                continue
+            orig = getattr(cls, "start_streaming")
+            if getattr(orig, "_wx_thread_id_patched", False):
+                continue
+
+            def _patched(self, *args, _orig=orig, **kwargs):
+                kwargs.pop("thread_id", None)
+                return _orig(self, *args, **kwargs)
+
+            _patched._wx_thread_id_patched = True
+            setattr(cls, "start_streaming", _patched)
+            patched += 1
+            logger.info(f"已修补 {cls.__module__}.{cls.__name__}.start_streaming(thread_id)")
+        if not patched:
+            logger.info("未找到 _OpenAIStreamingHandlerMixin，跳过 thread_id 补丁")
+        return patched
+
+    def start_new_conversation(self) -> Dict[str, Any]:
+        """清空本地上下文并换一个 session key，让宿主新开一条对话。"""
+        self._session_nonce = int(self._session_nonce or 0) + 1
+        try:
+            self.save_data("session_nonce", self._session_nonce)
+        except Exception:  # noqa: BLE001
+            pass
+        for key in list(self._ai_turns):
+            self._forget_ai_turns(key)
+        logger.info(f"AI 已新开对话：nonce={self._session_nonce}")
+        return {"nonce": self._session_nonce, "ok": True}
+
+    def reset_session(self, talker: str = "", all_talkers: bool = False) -> Dict[str, Any]:
+        """清空 AI 上下文（不再维护会话版本号）。"""
+        if all_talkers:
+            for key in list(self._ai_turns):
+                self._forget_ai_turns(key)
+        elif talker:
+            self._forget_ai_turns(talker)
+        logger.info(f"AI 上下文已清空：talker={talker or '(all)'}")
+        return {"talker": talker, "ok": True}
 
     def _ai_endpoint(self) -> str:
-        base = (self._ai_base_url or "").strip().rstrip("/")
-        if not base:
-            _, port = self._host_credential()
-            base = f"http://127.0.0.1:{port}"
-        if base.endswith("/chat/completions"):
-            return base
-        if base.endswith("/v1"):
-            return base + "/chat/completions"
-        if base.endswith("/api/v1"):
-            return base + _AI_OPENAI_PATH[len("/api/v1"):]
-        return base + _AI_OPENAI_PATH
+        """AI 端点固定打宿主自身（插件就在 MoviePilot 进程里）。"""
+        _, port = self._host_credential()
+        return f"http://127.0.0.1:{port}" + _AI_OPENAI_PATH
 
     def _ai_credential(self) -> str:
         if self._ai_token:
@@ -939,10 +1795,18 @@ class WxMovieBot(_PluginBase):
             token = os.environ.get("API_TOKEN", "") or os.environ.get("MP_API_TOKEN", "")
         return token, port
 
+    def _forget_ai_turns(self, talker: str) -> None:
+        try:
+            self.save_data(f"aihist_{self._cache_key(talker)}", [])
+        except Exception:  # noqa: BLE001
+            pass
+
     def _ai_messages(self, talker: str) -> List[Dict[str, str]]:
-        if self._ai_history <= 0:
+        # 服务端会话开着时，宿主 build_prompt 会丢掉本地历史（只留 system + 最后一条 user），
+        # 读它纯浪费 I/O —— 直接返回空。
+        if self._ai_history <= 0 or self._ai_server_session:
             return []
-        raw = self.get_data(f"aihist_{self._cache_key(talker)}")
+        raw = self.get_data(f"aihist_{self._cache_key(self._ai_user_key(talker))}")
         if not isinstance(raw, list):
             return []
         messages: List[Dict[str, str]] = []
@@ -955,13 +1819,15 @@ class WxMovieBot(_PluginBase):
         return messages[-2 * self._ai_history:]
 
     def _remember_ai_turn(self, talker: str, question: str, answer: str) -> None:
-        if self._ai_history <= 0:
+        if self._ai_history <= 0 or self._ai_server_session:
             return
         history = self._ai_messages(talker)
         history.append({"role": "user", "content": (question or "")[:800]})
         history.append({"role": "assistant", "content": (answer or "")[:2400]})
         try:
-            self.save_data(f"aihist_{self._cache_key(talker)}", history[-2 * self._ai_history:])
+            self.save_data(
+                f"aihist_{self._cache_key(self._ai_user_key(talker))}",
+                history[-2 * self._ai_history:])
             logger.info(
                 f"{self.plugin_name} AI 已存上下文：talker={talker} "
                 f"现在共 {len(self._ai_messages(talker)) // 2} 轮"
@@ -974,7 +1840,7 @@ class WxMovieBot(_PluginBase):
         return re.sub(r"[^0-9A-Za-z_@.-]", "_", talker or "")[:80] or "default"
 
     def _ai_stream(self, url: str, token: str, payload: Dict[str, Any],
-                   timeout: float) -> Tuple[int, List[str]]:
+                   timeout: float, on_status: Any = None, on_tick: Any = None) -> Tuple[int, List[str]]:
         """发一次流式请求，返回 (HTTP 状态, SSE 原始行)。总超时由 deadline 控制。"""
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
@@ -992,12 +1858,13 @@ class WxMovieBot(_PluginBase):
         if status >= 400:
             self._close_response(response)
             return status, []
-        lines = self._read_sse_lines(response, deadline)
+        lines = self._read_sse_lines(response, deadline, on_status, on_tick)
         self._close_response(response)
         return status, lines
 
     @staticmethod
-    def _read_sse_lines(response: Any, deadline: float) -> List[str]:
+    def _read_sse_lines(response: Any, deadline: float, on_status: Any = None,
+                        on_tick: Any = None) -> List[str]:
         lines: List[str] = []
         iterator = getattr(response, "iter_lines", None)
         stream = iterator() if callable(iterator) else response
@@ -1009,8 +1876,18 @@ class WxMovieBot(_PluginBase):
                 if raw is None:
                     continue
                 text = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else str(raw)
+                if on_tick is not None:
+                    try:
+                        on_tick()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if text:
                     lines.append(text)
+                    if on_status is not None:
+                        try:
+                            _notify_status(text, on_status)
+                        except Exception:  # noqa: BLE001
+                            pass
         except Exception as error:  # noqa: BLE001 - 读流中断不算致命
             logger.warning(f"AI 流读取中断：{error!r}")
         return lines
@@ -1100,89 +1977,703 @@ class WxMovieBot(_PluginBase):
 
     # ------------------------------------------------------------------ 微信桥：队列与版本
 
+    def _lock(self) -> Any:
+        """桥状态锁（懒建，兼容 init 之前的调用）。"""
+        if self._bridge_lock is None:
+            self._bridge_lock = threading.RLock()
+        return self._bridge_lock
+
     def _load_bridge(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        saved = self.get_data("wxbridge")
-        saved = dict(saved) if isinstance(saved, dict) else {}
-        state: Dict[str, Any] = {}
-        try:
-            state["version"] = int(saved.get("version") or 0)
-        except (TypeError, ValueError):
-            state["version"] = 0
-        state.update(self._bridge_from_config(config or {}))
-        cmds = saved.get("cmds")
-        state["cmds"] = (
-            [cmd for cmd in cmds if isinstance(cmd, dict)][-_MAX_BRIDGE_CMDS:]
-            if isinstance(cmds, list) else []
-        )
-        stats = saved.get("stats")
-        state["stats"] = dict(stats) if isinstance(stats, dict) else {}
-        return state
+        with self._lock():
+            saved = self.get_data("wxbridge")
+            saved = dict(saved) if isinstance(saved, dict) else {}
+            state: Dict[str, Any] = {}
+            try:
+                state["version"] = int(saved.get("version") or 0)
+            except (TypeError, ValueError):
+                state["version"] = 0
+            try:
+                state["configVersion"] = int(saved.get("configVersion") or 0)
+            except (TypeError, ValueError):
+                state["configVersion"] = 0
+            state.update(self._bridge_from_config(config or {}))
+            cmds = saved.get("cmds")
+            state["cmds"] = (
+                [cmd for cmd in cmds if isinstance(cmd, dict)][-_MAX_BRIDGE_CMDS:]
+                if isinstance(cmds, list) else []
+            )
+            hints = saved.get("hints")
+            now_ms = int(time.time() * 1000)
+            state["hints"] = (
+                [h for h in hints
+                 if isinstance(h, dict)
+                 and now_ms - int(h.get("ts") or 0) <= 600000][-5:]
+                if isinstance(hints, list) else []
+            )
+            stats = saved.get("stats")
+            state["stats"] = dict(stats) if isinstance(stats, dict) else {}
+            # 群聊不再要求 @：老状态里残留的 groupAtOnly=True / atNames 在这里清掉
+            state["groupAtOnly"] = False
+            state.pop("atNames", None)
+            return state
 
     @classmethod
     def _bridge_from_config(cls, config: Dict[str, Any]) -> Dict[str, Any]:
-        state: Dict[str, Any] = {
+        return {
             "enabled": cls._as_bool(config.get("bridge_enabled"), True),
             "autoReply": cls._as_bool(config.get("bridge_auto_reply"), True),
             "whitelist": str(config.get("bridge_whitelist") or "").strip(),
-            "groupAtOnly": cls._as_bool(config.get("bridge_group_at_only"), True),
+            # 固定 false：群里没 @ 也照常收发，不再做成配置项
+            "groupAtOnly": False,
             "aiFirst": cls._as_bool(config.get("ai_first"), True),
         }
-        # atNames 空 = 不干预：不下发这个键，模块保留自己配的群昵称
-        at_names = str(config.get("bridge_at_names") or "").strip()
-        if at_names:
-            state["atNames"] = at_names
-        return state
 
     def _bridge_state(self) -> Dict[str, Any]:
-        if not isinstance(self._bridge, dict) or "version" not in self._bridge:
-            self._bridge = self._load_bridge(self._plugin_config or {})
-        if not isinstance(self._bridge.get("cmds"), list):
-            self._bridge["cmds"] = []
-        return self._bridge
+        with self._lock():
+            if not isinstance(self._bridge, dict) or "version" not in self._bridge:
+                self._bridge = self._load_bridge(self._plugin_config or {})
+            if not isinstance(self._bridge.get("cmds"), list):
+                self._bridge["cmds"] = []
+            return self._bridge
 
     def _save_bridge(self) -> None:
-        try:
-            self.save_data("wxbridge", self._bridge_state())
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 保存微信桥状态失败：{error!r}")
+        with self._lock():
+            try:
+                self.save_data("wxbridge", self._bridge_state())
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 保存微信桥状态失败：{error!r}")
 
     def _bump_bridge(self, reason: str) -> int:
-        state = self._bridge_state()
+        with self._lock():
+            state = self._bridge_state()
+            try:
+                state["version"] = int(state.get("version") or 0) + 1
+            except (TypeError, ValueError):
+                state["version"] = 1
+            logger.info(f"{self.plugin_name} 微信桥 version → {state['version']}（{reason}）")
+            self._save_bridge()
+            version = int(state["version"])
+        return version
+
+    @staticmethod
+    def _xml_text(node: str, tag: str) -> str:
+        """从一小段微信 XML 里取某个标签的文本（去 CDATA、反转义）。"""
+        match = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", node or "", re.S | re.I)
+        if not match:
+            return ""
+        text = match.group(1).strip()
+        if text.startswith("<![CDATA[") and text.endswith("]]>"):
+            text = text[9:-3]
+        return html.unescape(text).strip()
+
+    def parse_quote(self, content: str) -> Dict[str, str]:
+        """
+        解析引用回复（type=49 的 appmsg XML）。
+
+        返回 {} = 不是引用；否则 ``title`` 是本轮正文，``content``/``sender`` 是被引用的原文与发送者。
+        """
+        match = _RE_REFERMSG.search(content or "")
+        if not match:
+            return {}
+        body = match.group(1)
+        return {
+            "title": self._xml_text(content, "title"),
+            "content": self._xml_text(body, "content"),
+            "sender": self._xml_text(body, "chatusr") or self._xml_text(body, "fromusr"),
+            "display": self._xml_text(body, "displayname"),
+        }
+
+    def quote_is_mine(self, payload: Dict[str, Any], quote: Dict[str, str]) -> bool:
+        """这条引用是不是在引用我们（机器人）自己说的话。"""
+        sender = str(quote.get("sender") or "").strip()
+        self_wxid = str(payload.get("selfWxid") or "").strip()
+        if sender and self_wxid and sender == self_wxid:
+            return True
+        quoted = str(quote.get("content") or "")
+        if not quoted:
+            return False
+        # 兜底：模块没带 selfWxid，或老消息，用「最近说过的话」比对（阈值放宽到 4 字）
+        return self.is_mirror(str(payload.get("talker") or ""), quoted, min_len=4)
+
+    def slow_ack_after(self) -> float:
+        return self._slow_ack_after
+
+    def slow_ack_text(self) -> str:
+        return self._slow_ack_text
+
+    def progress_on_tool(self) -> bool:
+        return self._progress_on_tool
+
+    def slow_ack_second(self) -> float:
+        return self._slow_ack_second
+
+    def render_progress(self, elapsed: int) -> str:
+        """进度文案：模板里有 {elapsed} 就替换，没有就自动补「（N 秒）」。"""
+        text = self._slow_ack_text
         try:
-            state["version"] = int(state.get("version") or 0) + 1
-        except (TypeError, ValueError):
-            state["version"] = 1
-        logger.info(f"{self.plugin_name} 微信桥 version → {state['version']}（{reason}）")
-        self._save_bridge()
-        self._sse_emit()
-        return int(state["version"])
+            if "{elapsed}" in text:
+                return text.format(elapsed=elapsed)
+            return f"{text}（{elapsed} 秒）"
+        except Exception:  # noqa: BLE001
+            return f"正在查询…（{elapsed} 秒）"
 
-    def _bridge_enqueue(self, talker: str, content: str) -> Dict[str, Any]:
-        state = self._bridge_state()
-        cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
-        stamp = int(time.time())
-        cid = f"c-{stamp}"
-        existing = {cmd.get("id") for cmd in cmds}
-        counter = 1
-        while cid in existing:
-            counter += 1
-            cid = f"c-{stamp}{counter}"
-        cmds.append({"id": cid, "talker": talker, "content": content, "ts": stamp * 1000})
-        state["cmds"] = cmds[-_MAX_BRIDGE_CMDS:]
-        version = self._bump_bridge(f"新增待发消息 {cid}")
-        return {"id": cid, "version": version, "pending": len(state["cmds"])}
+    def slow_ack_interval(self) -> float:
+        return self._slow_ack_interval
 
-    def _bridge_payload(self) -> Dict[str, Any]:
+    def slow_ack_max(self) -> int:
+        return self._slow_ack_max
+
+    def render_random_progress(self, elapsed: int) -> str:
+        """随机一条「再等等」；避免连续重复。"""
+        pool = [t for t in self._slow_ack_texts if t != self._last_progress_text] or self._slow_ack_texts
+        text = random.choice(pool)
+        self._last_progress_text = text
+        try:
+            return text.format(elapsed=elapsed)
+        except (KeyError, IndexError, ValueError):
+            return f"{text}（{elapsed}s）"
+
+    def progress_recall_enabled(self) -> bool:
+        return self._progress_recall
+
+    def should_suppress_ai_action(self, text: str) -> bool:
+        """AI 回复明显是「订阅/下载成功」这类动作结果，且通知已开启 → 只保留通知。"""
+        return bool(self._suppress_ai_action and self._enabled and self._notify_enabled
+                    and text and _ACTION_RESULT_RE.search(text))
+
+    def identity_extra(self, talker: str, sender: str, is_group: bool,
+                       sender_name: str = "") -> str:
+        """把「谁在哪个会话里说话、什么角色」告诉 AI，便于它区分人和权限。"""
+        who = (sender or "").strip()
+        name = (sender_name or "").strip()
+        role = "管理员" if self.is_admin_talker(talker, who) else "普通成员"
+        lines = [
+            "[当前会话身份]",
+            f"会话类型：{'群聊' if is_group else '私聊'}",
+            f"会话 id：{talker}",
+        ]
+        if who:
+            lines.append(f"发送者 wxid：{who}" + (f"（{name}）" if name else ""))
+        lines.append(f"发送者角色：{role}")
+        if role == "普通成员":
+            lines.append("权限：普通成员只能搜索/查询/订阅/下载；禁止执行重启、系统命令、"
+                         "插件管理、删除文件/配置等管理员操作。")
+        else:
+            lines.append("权限：管理员，可以执行全部操作。")
+        lines.append("回答时不要复述这段身份说明；需要区分是谁时用昵称或 wxid。")
+        return "\n".join(lines)
+
+    def is_admin_talker(self, talker: str, sender: str = "") -> bool:
+        """空列表 = 所有人管理员；填了则匹配会话 id 或发送者 wxid。
+
+        群聊里 talker 是 xxx@chatroom，只有填了**发送者 wxid** 才能让某个人成为管理员；
+        填群 id 等于把整个群都当管理员。
+        """
+        if not self._admin_talkers:
+            return True
+        who = [x for x in (talker or "", sender or "") if x]
+        return any(t and any(t == x or x.endswith(t) for x in who)
+                   for t in self._admin_talkers)
+
+    def member_command_blocked(self, text: str) -> bool:
+        return bool(text and self._member_blocked_re
+                    and self._member_blocked_re.search(text))
+
+    def is_admin_intent(self, text: str) -> bool:
+        return bool(self._ai_block_admin and text and _ADMIN_INTENT_RE.search(text))
+
+    def ai_fail_silent(self) -> bool:
+        return self._ai_fail_silent
+
+    def drop_stale_answer(self) -> bool:
+        return self._drop_stale
+
+    def turn_lock_wait(self) -> float:
+        return self._turn_lock_wait
+
+    def group_policy(self) -> str:
+        return self._group_policy
+
+    def group_at_hit(self, payload: Dict[str, Any],
+                     quote: Optional[Dict[str, str]] = None) -> bool:
+        """这条群消息是不是在叫我们（@、点名，或引用我们的话）。"""
+        if quote and self.quote_is_mine(payload, quote):
+            return True
+        at_text = str(payload.get("atText") or "")
+        raw = str(payload.get("rawContent") or payload.get("content") or "")
+        hay = at_text or raw
+        if "@" not in hay:
+            return False
+        names = self._group_at_names
+        if not names:
+            # 没配名字：有任何 @（含 @所有人）就算叫我们
+            return True
+        for name in names:
+            if "@" + name in hay or name and name in hay:
+                return True
+        return False
+
+    @staticmethod
+    def _parse_fixed_rules(raw: str) -> List[tuple]:
+        """
+        固定回复规则：一行一条，`关键词 => 回复`。
+        - 关键词默认“包含匹配”（忽略大小写）；
+        - `re:正则 => 回复` 走正则；
+        - 回复里的 `\\n` 会换成真换行；
+        - 同一行多个关键词用 `|` 分隔时按整串处理（不做 OR），需要 OR 用 re:。
+        规则按关键词长度从长到短排序，先命中更具体的。
+        """
+        rules: List[tuple] = []
+        for line in (raw or "").replace("||", "\n").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            sep = ""
+            # 全角/箭头分隔符都认（用户常直接打「＝＞」）
+            for cand in ("＝＞", "＝>", "=>", "->", "→", "|"):
+                if cand in line:
+                    sep = cand
+                    break
+            if not sep:
+                continue
+            keyword, _, reply = line.partition(sep)
+            keyword = keyword.strip()
+            reply = reply.strip().replace("\\n", "\n")
+            if not keyword or not reply:
+                continue
+            regex = keyword[3:].strip() if keyword.lower().startswith("re:") else None
+            rules.append((keyword, regex, reply))
+        rules.sort(key=lambda item: len(item[0]), reverse=True)
+        return rules
+
+    def match_fixed_reply(self, content: str) -> Optional[str]:
+        """命中固定回复就返回回复内容，否则 None。"""
+        text = (content or "").strip()
+        if not text:
+            return None
+        for keyword, regex, reply in self._fixed_rules:
+            try:
+                hit = (re.search(regex, text, re.IGNORECASE) is not None
+                       if regex is not None else keyword.lower() in text.lower())
+            except re.error:
+                continue
+            if hit:
+                self._fixed_last = f"{keyword} -> {reply[:40]}"
+                logger.info(f"固定回复命中：keyword={keyword!r} talker_content={text[:40]!r}")
+                return reply
+        return None
+
+    def cmd_msg_id(self, cmd_id: str, timeout: float = 2.0) -> int:
+        """等模块回传某条命令的 msgId（report 是异步的）。"""
+        if not cmd_id:
+            return 0
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            state = self._bridge_state()
+            for item in state.get("selfMsgs") or []:
+                if isinstance(item, dict) and item.get("cmdId") == cmd_id:
+                    try:
+                        return int(item.get("msgId") or 0)
+                    except (TypeError, ValueError):
+                        return 0
+            if time.monotonic() >= deadline:
+                return 0
+            time.sleep(0.1)
+
+    def recall_cmd(self, cmd_id: str, timeout: float = 2.0) -> bool:
+        """按 command id 撤回对应消息（用于进度提示）。"""
+        if not cmd_id:
+            return False
         state = self._bridge_state()
-        payload: Dict[str, Any] = {"version": int(state.get("version") or 0)}
-        for key in _BRIDGE_KEYS:
-            if key == "atNames" and not state.get("atNames"):
-                continue      # 空 = 不干预，别把模块上的群昵称冲掉
-            payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
-        if self._channel_secret:
-            payload["channelToken"] = self._channel_secret
-        payload["commands"] = [dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
-        return payload
+        talker = ""
+        for item in state.get("selfMsgs") or []:
+            if isinstance(item, dict) and item.get("cmdId") == cmd_id:
+                talker = str(item.get("talker") or "")
+                break
+        mid = self.cmd_msg_id(cmd_id, timeout)
+        if not talker or mid <= 0:
+            logger.info(f"进度撤回跳过：cmdId={cmd_id} talker={talker!r} msgId={mid}")
+            return False
+        self._bridge_enqueue(talker, "", kind="recall", msg_id=mid)
+        logger.info(f"进度撤回：cmdId={cmd_id} msgId={mid} talker={talker}")
+        return True
+
+    def _clear_hints(self, talker: str) -> None:
+        """发出正文/通知后清掉该会话的 hint 规格，避免模块重启后重放旧提示。"""
+        if not talker:
+            return
+        with self._lock():
+            state = self._bridge_state()
+            hints = [h for h in state.get("hints") or []
+                     if isinstance(h, dict) and h.get("talker") != talker]
+            if len(hints) != len(state.get("hints") or []):
+                state["hints"] = hints
+                self._save_bridge()
+
+    def _hint_for(self, talker: str, is_group: bool, at_hit: bool) -> None:
+        if is_group and not at_hit:
+            return
+        if self._slow_ack_after <= 0 and self._slow_ack_second <= 0:
+            return
+        # 上一轮正文刚发出去 1 秒内不启动新提示，避免“正文后残留提示”的交叉
+        last = self._last_answer_at.get(talker, 0.0)
+        delay = 1.0 - (time.monotonic() - last)
+        if delay > 0:
+            threading.Timer(delay, lambda: self._hint_for(talker, is_group, at_hit)).start()
+            return
+        try:
+            self.enqueue_hint(
+                talker,
+                texts=self.progress_text_templates(),
+                after_ms=int(max(0.0, self._slow_ack_after) * 1000),
+                second_ms=int(max(0.0, self._slow_ack_second) * 1000),
+                interval_ms=int(max(1.0, self._slow_ack_interval) * 1000),
+                max_count=self._slow_ack_max,
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 下发进度提示失败：{error!r}")
+
+    def progress_text_templates(self) -> List[str]:
+        """第一条用 slow_ack_text，其余用随机文案；{elapsed} 统一换成模块的 {e}。"""
+        first = self._slow_ack_text.replace("{elapsed}", "{e}")
+        texts = [first]
+        for t in self._slow_ack_texts:
+            t2 = t.replace("{elapsed}", "{e}")
+            if t2 not in texts:
+                texts.append(t2)
+        return texts
+
+    def enqueue_hint_stop(self, talker: str) -> None:
+        try:
+            self._bridge_enqueue(talker, "", kind="hint_stop")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 停止进度提示失败：{error!r}")
+
+    def enqueue_hint(self, talker: str, texts: List[str], after_ms: int,
+                     second_ms: int, interval_ms: int,
+                     max_count: int) -> Dict[str, Any]:
+        if not talker or not texts:
+            return {}
+        with self._lock():
+            state = self._bridge_state()
+            cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+            stamp = int(time.time() * 1000)
+            self._cmd_seq += 1
+            cid = f"c-{stamp}-{self._cmd_seq}"
+            item: Dict[str, Any] = {
+                "id": cid, "talker": talker, "content": "", "ts": stamp,
+                "kind": "hint", "texts": texts[:20],
+                "after": int(after_ms), "second": int(second_ms),
+                "interval": int(interval_ms), "max": int(max_count),
+            }
+            hints = [h for h in state.get("hints") or []
+                     if isinstance(h, dict) and h.get("talker") != talker]
+            hints.append(item)
+            state["hints"] = hints[-5:]
+            version = self._bump_bridge(f"新增进度提示 {cid}")
+            return {"id": cid, "version": version, "pending": len(cmds)}
+
+    def save_fixed_replies(self, raw: str) -> int:
+        """运行时写入固定回复规则（持久化到插件 data，并立即生效）。"""
+        self._fixed_replies_raw = str(raw or "")
+        self.save_data("fixed_replies", self._fixed_replies_raw)
+        self._fixed_rules = self._parse_fixed_rules(self._fixed_replies_raw)
+        try:
+            state = self._bridge_state()
+            state["configVersion"] = int(state.get("configVersion") or 0) + 1
+            self._save_bridge()
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"固定回复 bump configVersion 失败：{error!r}")
+        logger.info(f"固定回复已更新：rules={len(self._fixed_rules)}")
+        return len(self._fixed_rules)
+
+    def group_in_cooldown(self, talker: str) -> bool:
+        """刚在群里回过，短时间内别再接话（除非被 @）。"""
+        if self._group_cooldown <= 0:
+            return False
+        last = self._last_group_reply.get(talker)
+        return bool(last) and (time.monotonic() - last) < self._group_cooldown
+
+    def note_group_reply(self, talker: str) -> None:
+        with self._lock():
+            self._last_group_reply[talker] = time.monotonic()
+
+    def seen_inbound(self, key: str) -> bool:
+        """同一条入站是否刚处理过（模块重试 / 事件总线双路都会重复投递）。"""
+        if not key:
+            return False
+        now = time.monotonic()
+        with self._lock():
+            if len(self._seen_inbound) > _INBOUND_SEEN_MAX:
+                for old_key, at in list(self._seen_inbound.items()):
+                    if now - at > _INBOUND_SEEN_TTL:
+                        self._seen_inbound.pop(old_key, None)
+            if key in self._seen_inbound:
+                return True
+            self._seen_inbound[key] = now
+            return False
+
+    def begin_turn(self, talker: str) -> int:
+        """登记一条新消息：seq 单调递增，老回答要跟自己的 seq 比。"""
+        with self._lock():
+            seq = int(self._turn_seq.get(talker, 0)) + 1
+            self._turn_seq[talker] = seq
+            if len(self._turn_locks) > _TURN_LOCK_MAX_TALKERS:
+                for key in list(self._turn_locks):
+                    if key not in self._turn_seq:
+                        self._turn_locks.pop(key, None)
+            return seq
+
+    def talker_lock(self, talker: str) -> Any:
+        with self._lock():
+            return self._turn_locks.setdefault(talker, threading.Lock())
+
+    def is_stale_turn(self, talker: str, seq: int) -> bool:
+        """这条回答还是不是最新的？期间有更新消息就算过期。"""
+        if not self._order_guard:
+            return False
+        with self._lock():
+            return int(self._turn_seq.get(talker, 0)) > int(seq)
+
+    @staticmethod
+    def _norm_text(text: str) -> str:
+        """归一化：去 @前缀 / 发送者前缀 / 空白 / 标点，只留字母数字汉字。"""
+        raw = str(text or "").strip()
+        raw = re.sub(r"^(?:@\S+\s*)+", "", raw)
+        raw = re.sub(r"^wxid_[0-9A-Za-z_-]+[:：]\s*", "", raw)
+        return re.sub(r"[\s\W_]+", "", raw).lower()
+
+    def _remember_reply(self, talker: str, content: str) -> None:
+        """记一笔「我们刚对这个人说过的话」，用于识别被原样丢回来的回读。"""
+        if not self._mirror_guard:
+            return
+        text = str(content or "")
+        if len(self._norm_text(text)) < _MIRROR_MIN_LEN:
+            return
+        now = time.monotonic()
+        with self._lock():
+            items = list(self._recent_replies.get(talker) or [])
+            items.append((now, text))
+            self._recent_replies[talker] = items[-_REPLY_MEMORY_MAX:]
+            if len(self._recent_replies) > 200:
+                for key in list(self._recent_replies):
+                    kept = [x for x in self._recent_replies[key]
+                            if now - x[0] <= _REPLY_MEMORY_TTL]
+                    if kept:
+                        self._recent_replies[key] = kept
+                    else:
+                        self._recent_replies.pop(key, None)
+
+    def is_mirror(self, talker: str, content: str, min_len: int = _MIRROR_MIN_LEN) -> bool:
+        """
+        这条入站是不是「我们刚说过的话被原样/近似丢回来」。
+
+        只比对同一个会话最近 10 分钟的回复；归一化后相同，或短的那句完整包含在长的里面
+        且占比 ≥ 85%，就算回读。微信给群消息加 @前缀、发送者前缀都不影响判定。
+        """
+        if not self._mirror_guard:
+            return False
+        norm = self._norm_text(content)
+        if len(norm) < min_len:
+            return False
+        now = time.monotonic()
+        with self._lock():
+            items = list(self._recent_replies.get(talker) or [])
+            kept = [(ts, text) for ts, text in items if now - ts <= _REPLY_MEMORY_TTL]
+            self._recent_replies[talker] = kept
+        for _, old in kept:
+            old_norm = self._norm_text(old)
+            if len(old_norm) < min_len:
+                continue
+            if norm == old_norm:
+                return True
+            shorter, longer = (norm, old_norm) if len(norm) <= len(old_norm) else (old_norm, norm)
+            if (len(shorter) >= _MIRROR_MIN_LEN and shorter in longer
+                    and len(shorter) / float(len(longer)) >= _MIRROR_RATIO):
+                return True
+        return False
+
+    def notice_duplicate(self, talker: str, text: str) -> bool:
+        """
+        同一条系统通知在窗口内已经推给过这个会话 → 丢掉后一条。
+
+        为什么单独一套：MP 在订阅/整理这类事件上会派发两条一样的通知（间隔 1~3 秒，
+        内容逐字相同），而出站去重 (talker, content) 只有 1.5 秒窗口，挡不住。
+        这里给「系统通知 → 微信」这条路径一个独立的长窗口，聊天回复不受影响，
+        所以用户连续问两遍同样的问题照样能回两遍。
+
+        ``notice_dedupe_seconds`` 配 0 = 关闭。
+        """
+        ttl = float(self._notice_dedupe or 0.0)
+        if ttl <= 0 or not talker or not text:
+            return False
+        now = time.monotonic()
+        key = (talker, text)
+        with self._lock():
+            for old_key, at in list(self._notice_seen.items()):
+                if now - at > ttl:
+                    self._notice_seen.pop(old_key, None)
+            last = self._notice_seen.get(key)
+            self._notice_seen[key] = now
+            return last is not None and now - last < ttl
+
+    def _dedupe_hit(self, talker: str, content: str) -> bool:
+        """同一 (talker, content) 在窗口内重复入队 —— 两条出站路径撞车，丢掉后一条。"""
+        now = time.monotonic()
+        with self._lock():
+            for key, at in list(self._dedupe.items()):
+                if now - at > 5.0:
+                    self._dedupe.pop(key, None)
+            key = (talker, content)
+            if now - self._dedupe.get(key, 0.0) < _OUTBOUND_DEDUPE_SECONDS:
+                return True
+            self._dedupe[key] = now
+            return False
+
+    def enqueue_image_for_wechat(self, talker: str, image: str) -> None:
+        """往待发队列塞一条图片（服务端只给 URL/路径，手机侧负责下载后发送）。"""
+        url = str(image or "").strip()
+        if not talker or not url:
+            return
+        # 和文字同一套去重：宿主对同一条通知会走 on_notice + post_message 两条路径，
+        # 两条都会调到这里。只给文字去重的话，文字剩一条、图还是两张。
+        if self.notice_duplicate(talker, "IMG:" + url):
+            logger.info(
+                f"{self.plugin_name} 同一张图重复，已跳过：{talker} ← {url[:80]!r}"
+            )
+            return
+        try:
+            result = self._bridge_enqueue(talker, "", kind="image", image=url)
+            logger.info(
+                f"{self.plugin_name} 出站图片 → {talker}：{url[:80]!r} "
+                f"(id={result.get('id')}, pending={result.get('pending')})"
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 出站图片入队失败：{error!r}")
+
+    def notify_images(self) -> bool:
+        return self._notify_images
+
+    def _bridge_enqueue(self, talker: str, content: str, kind: str = "text",
+                        image: str = "", msg_id: int = 0,
+                        quote: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if kind in ("recall", "hint_stop"):
+            pass  # 动作类命令不做内容去重
+        elif kind == "image":
+            if self._dedupe_hit(talker, "IMG:" + image):
+                state = self._bridge_state()
+                return {"id": "", "deduped": True,
+                        "version": int(state.get("version") or 0),
+                        "pending": len(state.get("cmds") or [])}
+        elif self._dedupe_hit(talker, content):
+            logger.debug(f"{self.plugin_name} 出站去重：{talker} ← {content[:30]!r}")
+            state = self._bridge_state()
+            return {"id": "", "deduped": True,
+                    "version": int(state.get("version") or 0),
+                    "pending": len(state.get("cmds") or [])}
+
+        with self._lock():
+            state = self._bridge_state()
+            cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+
+            # id 用毫秒 + 锁内自增序号：同一毫秒内并发入队也不会撞
+            stamp = int(time.time() * 1000)
+            self._cmd_seq += 1
+            cid = f"c-{stamp}-{self._cmd_seq}"
+
+            if len(cmds) >= _MAX_BRIDGE_CMDS:
+                self._dropped_cmds += 1
+                logger.warning(
+                    f"{self.plugin_name} 待发队列已满（{_MAX_BRIDGE_CMDS} 条），"
+                    f"丢弃最旧的一条（累计丢弃 {self._dropped_cmds}）"
+                )
+            item: Dict[str, Any] = {"id": cid, "talker": talker,
+                                    "content": content, "ts": stamp}
+            if kind and kind != "text":
+                item["kind"] = kind
+            if image:
+                item["image"] = image
+            if msg_id:
+                item["msgId"] = int(msg_id)
+            if quote:
+                item["quote"] = quote
+            cmds.append(item)
+            state["cmds"] = cmds[-_MAX_BRIDGE_CMDS:]
+            version = self._bump_bridge(f"新增待发消息 {cid}")
+            return {"id": cid, "version": version, "pending": len(state["cmds"])}
+
+    def _poll_fresh_state(self) -> Dict[str, Any]:
+        """从存储重读一份微信桥状态：长轮询时跨 worker / 跨实例都看同一份。"""
+        try:
+            return self._load_bridge(self._plugin_config or {})
+        except Exception:  # noqa: BLE001
+            return self._bridge_state()
+
+    def _bridge_ack_ids(self, ids: Any) -> int:
+        """
+        幂等确认：把这些 command id 从待发队列删掉，返回删掉的条数。
+
+        长轮询用 ``?ack=c-1,c-2`` 带上一轮成功的 id；重复传、传错 id 都不会有副作用。
+        """
+        wanted = set()
+        if isinstance(ids, str):
+            items: Any = ids.replace("，", ",").split(",")
+        elif isinstance(ids, (list, tuple, set)):
+            items = list(ids)
+        else:
+            items = []
+        for item in items:
+            text = str(item or "").strip()
+            if text:
+                wanted.add(text)
+        if not wanted:
+            return 0
+        with self._lock():
+            state = self._bridge_state()
+            cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
+            kept = [cmd for cmd in cmds if str(cmd.get("id")) not in wanted]
+            removed = len(cmds) - len(kept)
+            if removed:
+                state["cmds"] = kept
+                self._save_bridge()
+            return removed
+
+    def _bridge_payload(self, state: Optional[Dict[str, Any]] = None,
+                        include_config: bool = True) -> Dict[str, Any]:
+        with self._lock():
+            if not isinstance(state, dict):
+                state = self._bridge_state()
+            payload: Dict[str, Any] = {"version": int(state.get("version") or 0)}
+            payload["configVersion"] = int(state.get("configVersion") or 0)
+            if not include_config:
+                # 配置没变：只回版本 + 命令，避免每轮都全量带配置
+                payload["hints"] = [dict(h) for h in state.get("hints") or []
+                                    if isinstance(h, dict)][-5:]
+                payload["commands"] = [
+                    dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
+                ]
+                return payload
+            for key in _BRIDGE_KEYS:
+                payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
+            # 群聊一律放行：手机侧只有 groupAtOnly=false 才不看 @；老状态残留的 true 压掉。
+            payload["groupAtOnly"] = False
+            # 手机侧行为参数：由插件统一下发，避免依赖 LSPosed 远程 prefs / root
+            cfg = self._plugin_config or {}
+            payload["channel"] = str(cfg.get("bridge_channel") or "poll")
+            payload["pollWait"] = int(cfg.get("bridge_poll_wait") or 25)
+            payload["imgWaitMs"] = int(cfg.get("bridge_img_wait_ms") or 5000)
+            payload["imgGapMs"] = int(cfg.get("bridge_img_gap_ms") or 1000)
+            payload["forwardAll"] = self._as_bool(cfg.get("bridge_forward_all"), True)
+            payload["dropSelf"] = self._as_bool(cfg.get("bridge_drop_self"), True)
+            payload["verbose"] = self._as_bool(cfg.get("bridge_verbose"), False)
+            if self._channel_secret:
+                payload["channelToken"] = self._channel_secret
+            payload["hints"] = [dict(h) for h in state.get("hints") or []
+                                if isinstance(h, dict)][-5:]
+            payload["commands"] = [
+                dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
+            ]
+            return payload
 
     def _bridge_status(self) -> Dict[str, Any]:
         state = self._bridge_state()
@@ -1200,12 +2691,42 @@ class WxMovieBot(_PluginBase):
             "aiServerSession": self._ai_server_session,
             "aiTimeout": self._ai_timeout,
             "aiHistory": self._ai_history,
+            "aiSessionEpoch": 0,
+            "orderGuard": self._order_guard,
+            "groupPolicy": self._group_policy,
             "notifyToWechat": self._notify_enabled,
+            "noticeDedupe": self._notice_dedupe,
+            "groupAtOnly": False,
+            "notifyTypes": self.notify_types(),
+            "notifyTalkers": self.notify_talkers(),
+            "ingressSkip": self.ingress_skip(),
+            "ingressSkips": dict(self._ingress_skips),
+            "droppedCmds": int(self._dropped_cmds),
+            "cmdSeq": int(self._cmd_seq),
+            "apiWorkers": int(self._api_workers),
+            "pollCount": int(self._poll_count),
+            "lastPollAt": int(self._poll_last_at),
+            "lastPollSince": int(self._poll_last_since),
+            "notifyTypeTitles": self.notify_type_titles(),
             "stats": state.get("stats") or {},
-            "lastIncoming": self.get_data("last_incoming") or {},
+            "lastIncoming": self._last_incoming or self.get_data("last_incoming") or {},
             "managerId": id(self._manager) if self._manager is not None else 0,
             "hooksInstalled": bool(getattr(self, "_hooks_ok", False)),
             "lastAiError": self._ai_error,
+            "lastAiElapsed": self._ai_last_elapsed,
+            "lastAiChars": self._ai_last_chars,
+            "lastAiText": self._ai_last_text,
+            "lastSelfMessages": list(state.get("selfMsgs") or [])[:10],
+            "lastAiDebug": self._ai_last_debug,
+            "adminBlocked": self._admin_blocked,
+            "adminTalkers": self._admin_talkers,
+            "memberAi": self._member_ai,
+            "sessions": [
+                {"talker": k, "epoch": self._talker_epoch(k)}
+                for k in list(self._session_epochs)[-20:]
+            ],
+            "fixedRules": len(self._fixed_rules),
+            "lastFixedHit": self._fixed_last,
             "selfTest": self._self_test,
             "parserHits": int(getattr(self, "_parser_hits", 0)),
             "hasOurModule": self._module_in_running(),
@@ -1214,88 +2735,6 @@ class WxMovieBot(_PluginBase):
             "runningTail": list(getattr(self._manager, "_running_modules", {}) or {})[-6:]
             if self._manager is not None else [],
         }
-
-    # ------------------------------------------------------------------ SSE
-
-    @staticmethod
-    def _sse_frame(event: str, data: Any) -> str:
-        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-    def _sse_emit(self) -> None:
-        """把当前全量快照推给所有在线连接（可在任意线程调用）。"""
-        subscribers = getattr(self, "_sse_subscribers", None)
-        if not subscribers:
-            return
-        try:
-            frame = self._sse_frame("snapshot", self._bridge_payload())
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 拼 SSE 快照失败：{error!r}")
-            return
-        loop = getattr(self, "_sse_loop", None)
-        for queue in list(subscribers):
-            try:
-                if loop is not None and loop.is_running():
-                    loop.call_soon_threadsafe(queue.put_nowait, frame)
-                else:
-                    queue.put_nowait(frame)
-            except Exception:  # noqa: BLE001
-                pass
-
-    def api_wxbridge_stream(self, request: Request) -> Any:
-        """SSE 长连接：配置与待发消息实时下推。"""
-        queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=64)
-        try:
-            self._sse_loop = asyncio.get_running_loop()
-        except Exception:  # noqa: BLE001
-            self._sse_loop = None
-
-        async def _stream():
-            if not isinstance(self._sse_subscribers, set):
-                self._sse_subscribers = set()
-            self._sse_subscribers.add(queue)
-            logger.info(f"{self.plugin_name} SSE 连接建立（在线 {len(self._sse_subscribers)}）")
-            try:
-                yield self._sse_frame("snapshot", self._bridge_payload())
-                while True:
-                    try:
-                        if await request.is_disconnected():
-                            break
-                    except Exception:  # noqa: BLE001
-                        pass
-                    try:
-                        yield await asyncio.wait_for(
-                            queue.get(), timeout=_SSE_KEEPALIVE_SECONDS
-                        )
-                    except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                logger.warning(f"{self.plugin_name} SSE 流异常：{error!r}")
-            finally:
-                self._sse_subscribers.discard(queue)
-                logger.info(f"{self.plugin_name} SSE 连接关闭（在线 {len(self._sse_subscribers)}）")
-
-        return StreamingResponse(
-            _stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    # ------------------------------------------------------------------ 宿主 hook
-    #
-    # `_running_snapshot()` 只认 MP 启动时按 (ModuleType, MessageChannel) 扫出来的 `_specs`，
-    # 插件目录里的模块类进不去（`snapshotHasUs: False` 已实测）。
-    # 所以不走 `run_module`，改为：
-    #   入站：插件自己的 /wxbridge/inbox 直接调模块的 message_parser
-    #   出站：post_message 本身会发 EventType.NoticeMessage（监听即可），
-    #         而 post_medias_message / post_torrents_message 不发事件 ——
-    #         这两个只能 hook 住 ChainBase 上的方法，把参数转给我们渲染。
-
 
     @_register_trigger("NoticeMessage")
     def on_notice(self, event: Any = None) -> None:
@@ -1322,20 +2761,46 @@ class WxMovieBot(_PluginBase):
                 return
 
             if userid and _RE_WECHAT_TALKER.match(userid):
-                talker = userid
-            elif not userid and self._notify_enabled and self._notify_talker:
-                talker = self._notify_talker
+                talkers = [userid]
+            elif not userid and self._notify_enabled and self._notify_talkers:
+                mtype = data.get("type") or data.get("mtype")
+                if not self.allow_notify_type(mtype):
+                    logger.info(
+                        f"{self.plugin_name} 通知类型未勾选，跳过："
+                        f"{getattr(mtype, 'value', mtype)!r}"
+                    )
+                    return
+                talkers = self.notify_talkers()
             else:
                 return
 
-            content = self._plain_text("\n".join(x for x in (title, text, link) if x))
+            image = str(data.get("image") or data.get("poster") or "").strip()
+            if image and self._notify_images:
+                for talker in talkers:
+                    self.enqueue_image_for_wechat(talker, image)
+
+            parts = [title, text]
+            if link and not self._notify_strip_link:
+                parts.append(link)
+            content = "\n".join(x for x in parts if x)
+            if self._notify_strip_link:
+                content = self.strip_links(content)
+            content = self._plain_text(content)
             if not content:
                 return
-            result = self._bridge_enqueue(talker, content)
-            logger.info(
-                f"{self.plugin_name} 通知转微信：{talker} ← {content[:40]!r} "
-                f"(id={result.get('id')}, pending={result.get('pending')})"
-            )
+            for talker in talkers:
+                # 宿主对同一条通知会走两条出站路径：这里（EventType.NoticeMessage）
+                # 和渠道层的 post_message。两边都塞就重复了，这里统一拦一次。
+                if self.notice_duplicate(talker, content):
+                    logger.info(
+                        f"{self.plugin_name} 同一条通知重复，已跳过：{talker} ← {content[:40]!r}"
+                    )
+                    continue
+                result = self._bridge_enqueue(talker, content)
+                logger.info(
+                    f"{self.plugin_name} 通知转微信：{talker} ← {content[:40]!r} "
+                    f"(id={result.get('id')}, pending={result.get('pending')})"
+                )
         except Exception as error:  # noqa: BLE001 - 事件回调绝不能把宿主带崩
             logger.warning(f"{self.plugin_name} 通知转微信失败：{error!r}")
 
@@ -1343,15 +2808,10 @@ class WxMovieBot(_PluginBase):
         """
         微信桥入口（插件自己的，不走 MoviePilot 的 /api/v1/message/）。
 
-        为什么绕开宿主的消息入口：V3 的消息入口 → `MessageChain.process` →
-        `run_module("message_parser")` → `_running_snapshot()`，而那个快照只认
-        启动时扫出来的 `_specs`，插件目录里的模块永远进不去。
-        所以在这里直接调模块的 `message_parser`，拿到 CommingMessage 再交给
-        `MessageChain.handle_message` —— 命令/搜索/订阅全部由宿主执行。
-
-        回复不从这里返回：`post_message` 会广播 `EventType.NoticeMessage`，
-        文本通知入队后，
-        由 WxBridge 的 SSE 长连接取走。
+        0.9 起改成「立即返回 + 后台处理」：AI 一次可能跑几十秒，之前的同步实现会让
+        手机侧的 HTTP 请求挂上一两分钟，连接一抖就整条消息丢掉（日志里的
+        `push 第 1 次失败` / `Software caused connection abort` 就是这么来的）。
+        现在这里只做校验和入队，真正的解析/AI/命令交给后台线程。
         """
         data = payload or {}
         if isinstance(data.get("data"), dict):
@@ -1362,59 +2822,93 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 收到微信消息但模块未注入")
             return {"reply": ""}
 
-        try:
-            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            message = self._module.message_parser(
-                body=raw,
-                form={},
-                args={"source": SOURCE_TAG, "channel_token": self._channel_secret},
-            )
-        except Exception as error:  # noqa: BLE001 - 任何异常都要变成可读回复
-            logger.error(f"{self.plugin_name} 解析微信消息失败：{error!r}")
+        talker = str(data.get("talker") or "").strip()
+        if talker and not _RE_WECHAT_TALKER.match(talker):
+            logger.warning(f"{self.plugin_name} 入站 talker 不合法，丢弃：{talker[:40]!r}")
             return {"reply": ""}
 
-        if message is None:
-            # AI 已经直接回过、或者消息被过滤掉了
-            return {"reply": ""}
+        threading.Thread(
+            target=self._process_inbox, args=(dict(data),),
+            name="wxbridge-inbox", daemon=True,
+        ).start()
+        return {"reply": "", "queued": True}
 
+    def _process_inbox(self, data: Dict[str, Any]) -> None:
+        """后台处理一条入站：解析 → 命令/AI → 入队回复。"""
+        talker = str(data.get("talker") or "").strip()
+        sem = self._inbox_sem or threading.Semaphore(_INBOX_CONCURRENCY)
+        if not sem.acquire(timeout=8):
+            logger.warning(f"{self.plugin_name} 并发已满，回忙提示：{talker}")
+            if talker:
+                self.enqueue_for_wechat(talker, _INBOX_BUSY_REPLY)
+            return
         try:
-            from app.chain.message import MessageChain
+            try:
+                raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                message = self._module.message_parser(
+                    body=raw,
+                    form={},
+                    args={"source": SOURCE_TAG, "channel_token": self._channel_secret},
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"{self.plugin_name} 解析微信消息失败：{error!r}")
+                return
 
-            MessageChain().handle_message(
-                channel=message.channel,
-                userid=message.userid,
-                username=message.username or message.userid,
-                text=message.text,
-            )
-            logger.info(
-                f"{self.plugin_name} 入站已交给 MessageChain："
-                f"{message.userid} ← {str(message.text)[:40]!r}"
-            )
-        except Exception as error:  # noqa: BLE001
-            logger.error(f"{self.plugin_name} 交给 MessageChain 失败：{error!r}")
-        return {"reply": ""}
+            if message is None:
+                return
 
-    # ------------------------------------------------------------------ 端点
+            try:
+                from app.chain.message import MessageChain
+
+                MessageChain().handle_message(
+                    channel=message.channel,
+                    userid=message.userid,
+                    username=message.username or message.userid,
+                    text=message.text,
+                )
+                logger.info(
+                    f"{self.plugin_name} 入站已交给 MessageChain："
+                    f"{message.userid} ← {str(message.text)[:40]!r}"
+                )
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"{self.plugin_name} 交给 MessageChain 失败：{error!r}")
+        finally:
+            sem.release()
 
     def get_api(self) -> List[Dict[str, Any]]:
         """WxBridge 用的 HTTP 契约（这一层保持不变，模块侧才重写了）。"""
         return [
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
+            {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "长轮询：配置与待发队列（首选通道，since/ack）"},
             {"path": "/wxbridge/config", "endpoint": self.api_wxbridge_config_get,
-             "methods": ["GET"], "auth": "apikey", "summary": "拉配置与待发队列"},
+             "methods": ["GET"], "auth": "apikey", "summary": "拉配置与待发队列（短轮询/兼容）"},
             {"path": "/wxbridge/report", "endpoint": self.api_wxbridge_report,
              "methods": ["POST"], "auth": "apikey", "summary": "回报发送结果"},
+            {"path": "/wxbridge/fixed", "endpoint": self.api_wxbridge_fixed,
+             "methods": ["GET", "POST"], "auth": "apikey",
+             "summary": "固定回复规则：GET 查看 / POST {rules} 写入（|| 分隔多条）"},
             {"path": "/wxbridge/status", "endpoint": self.api_wxbridge_status,
              "methods": ["GET"], "auth": "apikey", "summary": "微信桥状态"},
+            {"path": "/wxbridge/sessions", "endpoint": self.api_wxbridge_sessions,
+             "methods": ["GET"], "auth": "apikey", "summary": "查看各会话的 AI session 版本"},
+            {"path": "/wxbridge/session_new", "endpoint": self.api_wxbridge_session_new,
+             "methods": ["GET", "POST"], "auth": "apikey",
+             "summary": "清空上下文并新开一条 AI 对话"},
+            {"path": "/wxbridge/session_reset", "endpoint": self.api_wxbridge_session_reset,
+             "methods": ["POST"], "auth": "apikey",
+             "summary": "重置某个会话（或全部）的 AI session；需管理员 API Key"},
+            {"path": "/wxbridge/recall", "endpoint": self.api_wxbridge_recall,
+             "methods": ["POST"], "auth": "apikey",
+             "summary": "撤回某会话最近一条自己发出的消息"},
             {"path": "/wxbridge/send", "endpoint": self.api_wxbridge_send,
              "methods": ["POST"], "auth": "apikey", "summary": "主动发微信消息"},
             {"path": "/wxbridge/reload", "endpoint": self.api_wxbridge_reload,
              "methods": ["POST"], "auth": "apikey", "summary": "让模块重读配置"},
             {"path": "/wxbridge/ai", "endpoint": self.api_wxbridge_ai,
              "methods": ["GET"], "auth": "apikey", "summary": "查看某会话的 AI 上下文"},
-            {"path": "/wxbridge/stream", "endpoint": self.api_wxbridge_stream,
-             "methods": ["GET"], "auth": "apikey", "summary": "SSE 长连接"},
             {"path": "/wxbridge/debug", "endpoint": self.api_wxbridge_debug,
              "methods": ["GET"], "auth": "apikey", "summary": "诊断：宿主认不认我们的模块"},
         ]
@@ -1428,27 +2922,87 @@ class WxMovieBot(_PluginBase):
             fallback.update({"version": 0, "commands": []})
             return {"success": True, "data": fallback}
 
+    async def api_wxbridge_poll(self, request: Request, since: int = 0,
+                                wait: int = _POLL_WAIT_DEFAULT,
+                                ack: str = "", cfg: int = -1) -> Dict[str, Any]:
+        """
+        长轮询：有变更立刻返回，没变更最多 hold ``wait`` 秒。
+
+        用它替代 SSE —— 普通 GET 语义，BaseHTTPMiddleware / 反代 / 多 worker 都不会把帧吃掉；
+        ``since`` 是上次拿到的 version（幂等游标），``ack`` 是上一轮发送成功的 command id
+        （逗号分隔，重复传无副作用）。返回体与 ``/wxbridge/config`` 完全一致。
+        """
+        try:
+            self._poll_count = int(getattr(self, "_poll_count", 0)) + 1
+            self._poll_last_at = int(time.time())
+            cursor = max(0, int(since or 0))
+            self._poll_last_since = cursor
+            if ack:
+                self._bridge_ack_ids(str(ack)[:_ACK_MAX_LEN])
+            try:
+                timeout = float(wait)
+            except (TypeError, ValueError):
+                timeout = float(_POLL_WAIT_DEFAULT)
+            deadline = time.monotonic() + max(1.0, min(timeout, float(_POLL_WAIT_MAX)))
+            next_disk = 0.0
+            while True:
+                # 手机切网/杀进程后别继续占着协程干等
+                if await request.is_disconnected():
+                    logger.debug(f"{self.plugin_name} 长轮询客户端已断开，提前返回")
+                    return {"success": True, "data": self._bridge_payload()}
+                now = time.monotonic()
+                if now >= next_disk:
+                    next_disk = now + _POLL_DISK_EVERY
+                    # 从存储重读：别的 worker / 别的进程入队也能被本 worker 看见
+                    fresh = self._poll_fresh_state()
+                    fresh_cfg = int(fresh.get("configVersion") or 0)
+                    cfg_missing = int(cfg or -1) != fresh_cfg
+                    if int(fresh.get("version") or 0) > cursor or cfg_missing:
+                        return {"success": True,
+                                "data": self._bridge_payload(fresh, include_config=cfg_missing)}
+                if now >= deadline:
+                    fresh = self._poll_fresh_state()
+                    return {"success": True,
+                            "data": self._bridge_payload(
+                                fresh,
+                                include_config=int(cfg or -1) != int(fresh.get("configVersion") or 0),
+                            )}
+                await asyncio.sleep(_POLL_TICK)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 长轮询失败：{error!r}")
+            # 带上 data：模块只认 data，缺了会把整个 root 当快照
+            return {"success": False, "message": str(error),
+                    "data": self._bridge_payload()}
+
     def api_wxbridge_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """WxBridge 回报发送结果；对应 id 从队列里清掉。"""
         try:
             data = payload or {}
             state = self._bridge_state()
             done_ids = set()
+            sent_msgs = []
             for key in ("sent", "failed"):
                 for item in data.get(key) or []:
                     if isinstance(item, dict) and item.get("id"):
                         done_ids.add(str(item["id"]))
-            if done_ids:
-                state["cmds"] = [
-                    cmd for cmd in state.get("cmds") or []
-                    if not (isinstance(cmd, dict) and str(cmd.get("id")) in done_ids)
-                ]
+                        if item.get("msgId"):
+                            sent_msgs.append({
+                                "cmdId": item.get("id"),
+                                "msgId": item.get("msgId"),
+                                "talker": item.get("talker", ""),
+                                "content": str(item.get("content") or "")[:80],
+                                "ts": int(item.get("ts") or time.time()),
+                            })
+            self._bridge_ack_ids(done_ids)
+            if sent_msgs:
+                state["selfMsgs"] = (sent_msgs + list(state.get("selfMsgs") or []))[:30]
             stats = data.get("stats")
             if isinstance(stats, dict):
                 state["stats"] = {**state.get("stats", {}), **stats}
-                for key in ("groupAtOnly", "aiFirst"):
-                    if key in stats:
-                        state[key] = bool(stats[key])
+                if "aiFirst" in stats:
+                    state["aiFirst"] = bool(stats["aiFirst"])
+                # groupAtOnly 是插件单方面压制的（恒 false），不回写设备上报的值
+                state["groupAtOnly"] = False
             self._save_bridge()
             return {"success": True, "data": {
                 "removed": len(done_ids),
@@ -1459,11 +3013,57 @@ class WxMovieBot(_PluginBase):
             logger.error(f"{self.plugin_name} 回报处理失败：{error!r}")
             return {"success": True, "data": {}}
 
+    def api_wxbridge_sessions(self) -> Dict[str, Any]:
+        return {"success": True, "data": {
+            "globalEpoch": 0,
+            "sessions": [
+                {"talker": k, "epoch": self._talker_epoch(k)}
+                for k in list(self._session_epochs)[-50:]
+            ],
+        }}
+
+    def api_wxbridge_session_new(self) -> Dict[str, Any]:
+        return {"success": True, "data": self.start_new_conversation()}
+
+    def api_wxbridge_session_reset(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        talker = str(data.get("talker") or "").strip()
+        all_talkers = bool(data.get("all"))
+        if not talker and not all_talkers:
+            return {"success": False, "message": "需要 talker 或 all=true", "data": {}}
+        return {"success": True, "data": self.reset_session(talker, all_talkers)}
+
+    def api_wxbridge_fixed(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        rules = data.get("rules") if data else None
+        if rules is None:
+            return {"success": True, "data": {
+                "rules": self._fixed_replies_raw,
+                "count": len(self._fixed_rules),
+            }}
+        count = self.save_fixed_replies(str(rules))
+        return {"success": True, "data": {"count": count, "rules": self._fixed_replies_raw}}
+
     def api_wxbridge_status(self) -> Dict[str, Any]:
         try:
             return {"success": True, "data": self._bridge_status()}
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": str(error), "data": {}}
+
+    def api_wxbridge_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        talker = str(data.get("talker") or "").strip()
+        if not talker:
+            return {"success": False, "message": "talker 不能为空", "data": {}}
+        try:
+            msg_id = int(data.get("msgId") or data.get("msg_id") or 0)
+        except (TypeError, ValueError):
+            msg_id = 0
+        result = self._bridge_enqueue(talker, "", kind="recall", msg_id=msg_id)
+        return {"success": bool(result.get("id")), "data": result}
 
     def api_wxbridge_send(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         try:
@@ -1471,11 +3071,20 @@ class WxMovieBot(_PluginBase):
             data = data.get("data") if isinstance(data.get("data"), dict) else data
             talker = str(data.get("talker") or "").strip()
             content = str(data.get("content") or "").strip()
-            if not talker or not content:
-                return {"success": False, "message": "talker 和 content 都不能为空", "data": {}}
-            queued = self._bridge_enqueue(talker, content)
-            logger.info(f"{self.plugin_name} 主动发微信：{talker} -> {content[:40]!r}")
-            return {"success": True, "data": queued}
+            image = str(data.get("image") or data.get("image_url") or "").strip()
+            if not talker or (not content and not image):
+                return {"success": False,
+                        "message": "talker 必须有，content 和 image 至少给一个", "data": {}}
+            if not _RE_WECHAT_TALKER.match(talker):
+                return {"success": False, "message": f"talker 不合法：{talker[:40]!r}", "data": {}}
+            queued = None
+            if image:
+                queued = self._bridge_enqueue(talker, "", kind="image", image=image)
+                logger.info(f"{self.plugin_name} 主动发图：{talker} <- {image[:80]!r}")
+            if content:
+                queued = self._bridge_enqueue(talker, content)
+                logger.info(f"{self.plugin_name} 主动发微信：{talker} -> {content[:40]!r}")
+            return {"success": True, "data": queued or {}}
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": str(error), "data": {}}
 
@@ -1615,6 +3224,58 @@ class WxMovieBot(_PluginBase):
             return False
         return default
 
+    @staticmethod
+    def _as_float(value: Any, default: float = 0.0) -> float:
+        """配置里的数字既可能是 float、也可能是字符串；转不出来就用默认值。"""
+        try:
+            text = str(value).strip()
+            if not text:
+                return default
+            return float(text)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _as_types(value: Any) -> List[str]:
+        """把「通知类型」配置归一成字符串列表（VSelect 存 list，手改配置可能是逗号串）。"""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = value.replace("，", ",").split(",")
+        elif isinstance(value, (list, tuple, set)):
+            raw = list(value)
+        else:
+            return []
+        out: List[str] = []
+        for item in raw:
+            text = str(item if item is not None else "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
+
+    @staticmethod
+    def _notify_type_options() -> List[Dict[str, str]]:
+        """
+        配置页「通知类型」下拉的选项，照 iyuumsg 的做法由宿主枚举生成。
+
+        value 存枚举 *名字*（Download / Organize / …），title 是中文值（资源下载 / 整理入库 / …）。
+        宿主枚举拿不到时退回内置成员表，页面照样能开。
+        """
+        enum = _notify_type_enum()
+        options: List[Dict[str, str]] = []
+        if enum is not None:
+            for item in enum:
+                name = str(getattr(item, "name", "") or "")
+                if not name:
+                    continue
+                options.append({"title": str(getattr(item, "value", name)), "value": name})
+        if not options:
+            options = [
+                {"title": _NOTIFY_TYPE_TITLES.get(name, name), "value": name}
+                for name in _NOTIFY_TYPE_FALLBACK
+            ]
+        return options
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         return [
             {
@@ -1630,55 +3291,217 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "notify_enabled", "label": "MoviePilot 通知推微信"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ai_timeout", "label": "AI 超时（秒，Agent 带工具常要 70s+）",
+                                "placeholder": "90"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "ai_server_session",
-                                "label": "AI 使用服务端会话（续接上下文）"}}]},
+                                "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "new_conversation",
+                                "label": "清空上下文并新开对话（保存后生效）"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "ai_timeout", "label": "AI 超时（秒）",
-                                "placeholder": "35"}}]},
+                            {"component": "VSelect", "props": {
+                                "model": "group_policy",
+                                "label": "群聊策略",
+                                "items": [
+                                    {"title": "智能判断（AI 决定回不回）", "value": "smart"},
+                                    {"title": "只有被 @ 才回", "value": "at"},
+                                    {"title": "全都回（旧行为）", "value": "all"}]}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "ai_history", "label": "上下文轮数",
-                                "placeholder": "12"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "notify_talker", "label": "系统通知发到哪个会话",
-                                "placeholder": "filehelper"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "ai_model", "label": "AI 模型",
-                                "placeholder": _AI_MODEL_DEFAULT}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "ai_base_url", "label": "AI 端点（留空=宿主自身）",
-                                "placeholder": "http://127.0.0.1:3001"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "model": "bridge_at_names", "label": "群里识别「@我」的昵称（逗号分隔）",
+                                "model": "group_at_names",
+                                "label": "群里叫你的名字（逗号分隔，空=任意 @ 都算）",
                                 "placeholder": "あ,文件助手"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "group_cooldown",
+                                "label": "群聊冷却（秒，期间不接话，0=关）",
+                                "placeholder": "8"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
+                            {"component": "VTextarea", "props": {
+                                "model": "fixed_replies",
+                                "label": "固定回复（一行一条：关键词 => 回复）",
+                                "rows": 8,
+                                "auto-grow": True,
+                                "clearable": True,
+                                "variant": "outlined",
+                                "placeholder": "弹幕服务器 => https://danmaku.example.com/\n求片 => 直接说片名，我去搜\nre:^/(dm|danmu)$ => 弹幕地址：https://danmaku.example.com/"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VAlert", "props": {
+                                "type": "info", "variant": "tonal", "density": "comfortable",
+                                "text": "一行一条，命中就直接回，不调 AI。\n"
+                                        "· 关键词默认「包含匹配」，忽略大小写\n"
+                                        "· 以 re: 开头走正则\n"
+                                        "· 回复里写 \\n 会变成换行\n"
+                                        "· 多条都命中时，关键词更长的优先\n"
+                                        "· # 开头是注释\n"
+                                        "· 群里只在被 @ / 引用时生效"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_after",
+                                "label": "首条提示（秒，0=关）",
+                                "placeholder": "3"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "bridge_group_at_only", "label": "群聊只看 @"}}]},
+                                "model": "progress_on_tool",
+                                "label": "工具一调用就提示"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "progress_recall",
+                                "label": "发新提示前撤回上一条"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "ai_refusal_retry",
+                                "label": "AI 拒绝回答时换会话重试一次"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_text",
+                                "label": "进度文案（{elapsed}=已等秒数）",
+                                "placeholder": "正在查询…（已 {elapsed} 秒）"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "bridge_channel", "label": "手机通道",
+                                "items": [{"title": "poll（长轮询）", "value": "poll"},
+                                          {"title": "sse（回滚）", "value": "sse"}]}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "bridge_poll_wait", "label": "长轮询 hold 秒",
+                                "placeholder": "25"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "bridge_img_wait_ms", "label": "发图等入库 ms",
+                                "placeholder": "5000"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "bridge_img_gap_ms", "label": "图入库后再等 ms",
+                                "placeholder": "1000"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "bridge_forward_all", "label": "原样转发（全交服务端）"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "bridge_drop_self", "label": "本地丢弃自己的回读"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "bridge_verbose", "label": "手机 verbose 日志"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "notify_strip_link",
+                                "label": "通知里去掉链接（详情页 URL）"}},
+                            {"component": "VSwitch", "props": {
+                                "model": "notify_images",
+                                "label": "通知带图（海报）"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_second",
+                                "label": "第二条提示（秒，0=关）",
+                                "placeholder": "8"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_interval",
+                                "label": "之后每条间隔（秒）",
+                                "placeholder": "5"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_max",
+                                "label": "最多几条（0=不限）",
+                                "placeholder": "60"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "slow_ack_texts",
+                                "label": "随机文案（|| 分隔，{elapsed}=秒）",
+                                "placeholder": "留空用内置 10 条"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "ai_log_payload",
+                                "label": "记录 AI 完整请求体（排查用，含聊天内容）"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "notify_talker",
+                                "label": "系统通知发到哪些会话（逗号分隔，可多个）",
+                                "placeholder": "filehelper"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "notify_types",
+                                "label": "通知类型（不选 = 全部）",
+                                "multiple": True,
+                                "chips": True,
+                                "clearable": True,
+                                "items": self._notify_type_options()}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "notice_dedupe_seconds",
+                                "label": "同一条通知去重窗口（秒，0=关）",
+                                "placeholder": "30"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
+                            {"component": "VAlert", "props": {
+                                "type": "info", "variant": "tonal",
+                                "text": "同一条通知宿主会走两条路径（事件总线 + 渠道），这里按「会话+正文」在窗口内只留第一条；聊天回复不受影响。"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "ingress_skip",
+                                "label": "入站忽略（WxBridge 全转发，这里决定服务器丢哪些）",
+                                "multiple": True,
+                                "chips": True,
+                                "clearable": True,
+                                "items": self._ingress_flag_options()}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "mirror_guard",
+                                "label": "回读相似度保护（防复读）"}},
+                            {"component": "VSwitch", "props": {
+                                "model": "order_guard",
+                                "label": "同会话按顺序答（过期回答丢弃）"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "admin_talkers",
+                                "label": "管理员会话（wxid/群id，逗号分隔；空=全部按管理员）",
+                                "placeholder": "wxid_xxx,123@chatroom"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "member_ai", "label": "普通成员可用 AI"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "member_blocked_commands",
+                                "label": "成员额外禁用命令（正则，留空=只拦管理员操作）",
+                                "placeholder": "留空即可；搜索/订阅/下载默认放行"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "bridge_enabled", "label": "允许收发"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12}, "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 9}, "content": [
                             {"component": "VAlert", "props": {
                                 "type": "info", "variant": "tonal", "density": "compact",
-                                "text": ("微信侧不再走插件自己的 /inbox：把 WxBridge 的 botUrl 指到 "
-                                         "MoviePilot 的 /api/v1/message/?source=wxbridge，"
-                                         "并在请求头带上 X-MoviePilot-Channel-Token（插件会把令牌写进"
-                                         " /wxbridge/config 的 channelToken 字段，模块会自己拉）。")}}]},
+                                "text": "群聊不再要求 @：群里任何消息都会进 AI / 命令，"
+                                        "不再识别 @ 也不再需要填群昵称。"}}]},
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12}, "content": [
@@ -1692,18 +3515,54 @@ class WxMovieBot(_PluginBase):
         ], {
             "enabled": False,
             "ai_first": True,
-            "ai_timeout": 45,
+            "ai_timeout": 90,
             "ai_history": 6,
-            "ai_model": _AI_MODEL_DEFAULT,
-            "ai_base_url": "",
+            "ai_shared_session": True,
+            "new_conversation": False,
+            "ai_log_payload": False,
+            "group_policy": "smart",
+            "group_at_names": "",
+            "group_cooldown": 8,
+            "fixed_replies": "",
+            "slow_ack_after": 3,
+            "progress_on_tool": True,
+            "progress_recall": True,
+            "ai_refusal_retry": True,
+            "slow_ack_second": 8,
+            "slow_ack_interval": 5,
+            "slow_ack_max": 60,
+            "slow_ack_texts": "",
+            "bridge_channel": "poll",
+            "bridge_poll_wait": 25,
+            "bridge_img_wait_ms": 5000,
+            "bridge_img_gap_ms": 1000,
+            "bridge_forward_all": True,
+            "bridge_drop_self": True,
+            "bridge_verbose": False,
+            "notify_strip_link": True,
+            "notify_images": True,
+            "slow_ack_text": "正在查询…（已 {elapsed} 秒）",
             "ai_token": "",
             "notify_enabled": False,
             "ai_server_session": True,
             "notify_talker": "filehelper",
+            "notify_types": [],
+            "ingress_skip": list(_INGRESS_DEFAULT),
+            "mirror_guard": True,
+            "order_guard": True,
+            "drop_stale_answer": False,
+            "ai_fail_silent": True,
+            "auto_session_reset": True,
+            "ai_block_admin": True,
+            "suppress_ai_action_result": True,
+            "notice_dedupe_seconds": 30,
+            "admin_talkers": "",
+            "member_ai": True,
+            "member_blocked_commands": "",
+            "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
+            "turn_lock_wait": 180,
             "bridge_enabled": True,
             "bridge_auto_reply": True,
-            "bridge_group_at_only": True,
-            "bridge_at_names": "",
             "bridge_whitelist": "",
         }
 
@@ -1725,7 +3584,12 @@ class WxMovieBot(_PluginBase):
             f"（超时 {status.get('aiTimeout')}s / 上下文 {status.get('aiHistory')} 轮）",
             f"待发消息：{status.get('pendingCmds')} 条（version {status.get('version')}）",
             f"宿主命令菜单：{status.get('mpCommands')} 条",
-            f"MoviePilot 通知推微信：{'开' if status.get('notifyToWechat') else '关'}",
+            f"入站忽略（服务器判断）：{'全部交给 AI' if not status.get('ingressSkip') else '、'.join(status.get('ingressSkip') or [])}"
+            + (f"　已忽略 {sum((status.get('ingressSkips') or {}).values())} 条" if status.get('ingressSkips') else ""),
+            f"长轮询请求：{status.get('pollCount')} 次（最近 since={status.get('lastPollSince')}）",
+            f"MoviePilot 通知推微信：{'开' if status.get('notifyToWechat') else '关'}"
+            f"（类型：{'全部' if not status.get('notifyTypeTitles') else '、'.join(status.get('notifyTypeTitles') or [])}）",
+            "群消息：不要求 @（群里任何消息都进 AI / 命令）",
         ]
         return [
             {"component": "VRow", "content": [

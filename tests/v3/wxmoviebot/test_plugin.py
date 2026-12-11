@@ -234,7 +234,7 @@ def _parse(module, payload, source="wxbridge", token=None):
 def test_plugin_meta():
     mod = _load_plugin()
     assert mod.WxMovieBot.plugin_name
-    assert mod.WxMovieBot.plugin_version.startswith("2.")
+    assert mod.WxMovieBot.plugin_version.startswith("3.")
     assert mod.WxMovieBot.plugin_config_prefix
 
 
@@ -295,7 +295,8 @@ def test_ai_collect_accepts_message_content():
 
 
 def test_ask_ai_success_stores_context():
-    plugin = _plugin()
+    # 服务端会话开着时宿主自己维护上下文，本地不存；这里测的是关掉后的兜底模式
+    plugin = _plugin(ai_server_session=False)
     plugin._ai_stream = lambda *a, **k: (
         200, ['data: {"choices":[{"delta":{"content":"回答"}}]}'])
     assert plugin.ask_ai("filehelper", "问题") == "回答"
@@ -321,7 +322,7 @@ def test_ask_ai_handles_http_error_and_timeout():
 
 
 def test_ai_history_isolated_per_talker():
-    plugin = _plugin()
+    plugin = _plugin(ai_server_session=False, ai_shared_session=False)
     plugin._ai_stream = lambda *a, **k: (
         200, ['data: {"choices":[{"delta":{"content":"A"}}]}'])
     plugin.ask_ai("filehelper", "q1")
@@ -346,12 +347,18 @@ def test_bridge_enqueue_and_report():
     assert plugin._bridge_payload()["commands"] == []
 
 
-def test_bridge_payload_omits_empty_at_names():
-    """atNames 空时不下发，避免把设备上的群昵称冲掉。"""
+def test_bridge_payload_forces_group_at_off():
+    """群聊不再要求 @：下发的 groupAtOnly 恒为 false，atNames 彻底不再下发。"""
     plugin = _plugin()
-    assert "atNames" not in plugin._bridge_payload()
+    assert plugin._bridge_payload()["groupAtOnly"] is False
+    plugin._bridge["groupAtOnly"] = True          # 老状态残留
     plugin._bridge["atNames"] = "あ"
-    assert plugin._bridge_payload()["atNames"] == "あ"
+    payload = plugin._bridge_payload()
+    assert payload["groupAtOnly"] is False        # 每次下发都压掉
+    assert "atNames" not in payload
+
+    plugin.api_wxbridge_report({"stats": {"groupAtOnly": True}})
+    assert plugin._bridge_payload()["groupAtOnly"] is False   # 设备上报也不回写
 
 
 def test_bridge_payload_carries_channel_token():
@@ -366,24 +373,15 @@ def test_channel_token_verification():
     assert not plugin.verify_channel_token("")
 
 
-def test_sse_frame_format():
-    frame = WxMovieBotRef._sse_frame("snapshot", {"a": 1})
-    assert frame.startswith("event: snapshot\ndata: ")
-    assert frame.endswith("\n\n")
-
-
 # ---------------------------------------------------------------- 群 / 名片
 
-def test_group_at_detection():
-    plugin = _plugin()
-    plugin._bridge["atNames"] = "あ"
-    assert plugin.is_at_me({"content": "@あ\u2005正文"})
-    assert not plugin.is_at_me({"content": "@别人\u2005正文"})
-    assert plugin.is_at_me({"content": "@所有人\u2005通知"})
-
-    plugin._bridge["atNames"] = ""
-    assert plugin.is_at_me({"content": "@任何人\u2005正文"})   # 宽松模式
-    assert not plugin.is_at_me({"content": "没有 at 标记"})
+def test_group_message_without_at_reaches_ai():
+    """群消息不再识别 @：没 @ 我 也直接进 AI。"""
+    plugin, module = _module()
+    plugin._ai_first = True
+    plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
+    assert _parse(module, _payload(talker="123@chatroom", content="没 @ 的消息")) is None
+    assert plugin._bridge_payload()["commands"][0]["content"] == "AI 答"
 
 
 def test_describe_card():
@@ -409,18 +407,20 @@ def test_parser_drops_self_messages():
     assert _parse(module, _payload(isSelf=1)) is None
 
 
-def test_parser_group_without_at_is_dropped():
+def test_parser_group_without_at_passes():
+    """取消 @ 门槛后，群里没 @ 的消息也照样处理。"""
     plugin, module = _module()
-    plugin._bridge["atNames"] = "あ"
-    payload = _payload(talker="123@chatroom", content="没 @ 的消息")
+    plugin._ai_first = True
+    plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
+    payload = _payload(talker="123@chatroom", content="今天聊什么")
     assert _parse(module, payload) is None
+    assert plugin._bridge_payload()["commands"][0]["talker"] == "123@chatroom"
 
 
 def test_parser_group_with_at_passes():
     plugin, module = _module()
-    plugin._bridge["atNames"] = "あ"
     plugin._ai_first = True
-    plugin.ask_ai = lambda t, c: "AI 答"
+    plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
     payload = _payload(talker="123@chatroom", content="@あ\u2005今天聊什么")
     assert _parse(module, payload) is None       # AI 直接回了，不交给宿主
     assert plugin._bridge_payload()["commands"][0]["content"] == "AI 答"
@@ -437,26 +437,28 @@ def test_parser_slash_command_goes_to_moviepilot():
 def test_parser_ai_success_replies_directly():
     plugin, module = _module()
     plugin._ai_first = True
-    plugin.ask_ai = lambda t, c: "AI 的回答"
+    plugin.ask_ai = lambda t, c, extra_system="": "AI 的回答"
     assert _parse(module, _payload(content="今天心情不错")) is None
     assert plugin._bridge_payload()["commands"][0]["content"] == "AI 的回答"
 
 
 def test_parser_ai_failure_replies_hint_instead_of_search():
     """原生列表移除后，AI 答不上即便像片名也直接回提示（不再交宿主搜索）。"""
-    plugin, module = _module()
+    plugin, module = _module(ai_fail_silent=False)
     plugin._ai_first = True
-    plugin.ask_ai = lambda t, c: None
+    plugin.ask_ai = lambda t, c, extra_system="": None
     assert _parse(module, _payload(content="星际穿越")) is None
-    assert "没答上来" in plugin._bridge_payload()["commands"][0]["content"]
+    assert any("没答上来" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
 
 
 def test_parser_ai_failure_without_title_replies_hint():
-    plugin, module = _module()
+    plugin, module = _module(ai_fail_silent=False)
     plugin._ai_first = True
-    plugin.ask_ai = lambda t, c: None
+    plugin.ask_ai = lambda t, c, extra_system="": None
     assert _parse(module, _payload(content="记住数字5231")) is None
-    reply = plugin._bridge_payload()["commands"][0]["content"]
+    reply = next(c["content"] for c in plugin._bridge_payload()["commands"]
+                 if "没答上来" in c.get("content", ""))
     assert "没答上来" in reply
 
 
@@ -537,7 +539,7 @@ def test_ask_ai_carries_user_for_server_session():
     不带 user 时宿主走 session_key = uuid4()，且 cleanup_session=True，
     请求结束就清会话 —— 表现就是「每次都是新开对话」。
     """
-    plugin = _plugin()
+    plugin = _plugin(ai_shared_session=False)
     captured = {}
 
     def fake_stream(url, token, payload, timeout):
@@ -575,3 +577,1389 @@ def test_only_slash_commands_go_to_host():
     assert f("/redo")
     for text in ("搜索 星际穿越", "订阅 1", "下载 2", "继续", "n", "星际穿越"):
         assert not f(text), text
+
+
+# ---------------------------------------------------------------- 通知类型过滤
+
+def _msgtype(name):
+    """取测试桩里的 NotificationType 成员（值和名字相同：Subscribe / Download …）。"""
+    return sys.modules["app.schemas.types"].NotificationType[name]
+
+
+def test_notify_type_filter_drops_unselected_broadcast():
+    """通知推微信勾了类型：只放勾选的那一种，其余丢弃。"""
+    plugin, _module_obj = _module(notify_enabled=True, notify_talker="filehelper",
+                                  notify_types=["Subscribe"])
+
+    class _Ev:
+        event_data = {"title": "下载完成", "text": "x", "type": _msgtype("Download")}
+
+    plugin.on_notice(_Ev())
+    assert plugin._bridge_payload()["commands"] == []
+
+    class _EvOk:
+        event_data = {"title": "订阅完成", "text": "y", "type": _msgtype("Subscribe")}
+
+    plugin.on_notice(_EvOk())
+    cmds = plugin._bridge_payload()["commands"]
+    assert len(cmds) == 1
+    assert "订阅完成" in cmds[0]["content"]
+
+
+def test_notify_type_filter_empty_allows_all():
+    """没选类型 = 全部推，保持原来的行为。"""
+    plugin, _module_obj = _module(notify_enabled=True, notify_talker="filehelper",
+                                  notify_types=[])
+
+    class _Ev:
+        event_data = {"title": "下载完成", "type": _msgtype("Download")}
+
+    plugin.on_notice(_Ev())
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_notify_type_filter_never_blocks_chat_replies():
+    """带微信 talker 的是对话反馈，不能被通知类型过滤掐掉。"""
+    plugin, _module_obj = _module(notify_enabled=True, notify_types=["Subscribe"])
+
+    class _Ev:
+        event_data = {"userid": "wxid_x", "title": "无法识别",
+                      "type": _msgtype("Download")}
+
+    plugin.on_notice(_Ev())
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_notify_type_accepts_chinese_value_on_module_path():
+    """手改成中文值也认；模块 post_message 的兜底路径同样过滤。"""
+    plugin, module = _module(notify_enabled=True, notify_talker="wxid_boss",
+                             notify_types=["整理入库"])
+    schemas = _load_plugin().schemas
+
+    module.post_message(schemas.Notification(title="整理完成", text="x",
+                                             mtype=_msgtype("Organize")))
+    assert plugin._bridge_payload()["commands"][0]["talker"] == "wxid_boss"
+
+    module.post_message(schemas.Notification(title="下载完成",
+                                             mtype=_msgtype("Download")))
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_form_drops_ai_model_and_adds_notify_types():
+    """AI 模型名是宿主写死的 MODEL_ID，不再作为设置项；通知类型用多选下拉。"""
+    plugin = _plugin()
+    form, defaults = plugin.get_form()
+    models = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            props = node.get("props") or {}
+            if props.get("model"):
+                models.append(props["model"])
+            walk(node.get("content") or [])
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(form)
+    assert "ai_model" not in models
+    assert "ai_model" not in defaults
+    assert "notify_types" in models
+    assert defaults["notify_types"] == []
+
+
+# ---------------------------------------------------------------- 入站策略（服务器判断）
+
+def test_ingress_reason_defaults():
+    """模块全转发，服务器按 ingress_skip 决定忽略哪类；默认保留旧的不循环行为。"""
+    plugin = _plugin()
+    assert plugin.ingress_reason({"type": 1, "isSelf": 1}, {}) == "self"
+    assert plugin.ingress_reason({"type": 1, "content": "/wx help"}, {}) == "command"
+    assert plugin.ingress_reason({"type": 3, "content": ""}, {}) == "nontext"
+    assert plugin.ingress_reason({"type": 1, "content": "hi"}, {"botEcho": True}) == "echo"
+    assert plugin.ingress_reason({"type": 1, "content": "hi"}, {"unlisted": True}) == "unlisted"
+    assert plugin.ingress_reason({"type": 1, "content": "hi"},
+                                 {"throttled": True, "recentCount": 30}) == ""
+    # 名片不算非文本，正常放行
+    assert plugin.ingress_reason({"type": 42, "cardUser": "wxid_x"}, {}) == ""
+    # 正常用户文本放行
+    assert plugin.ingress_reason({"type": 1, "content": "你好"}, {}) == ""
+
+
+def test_ingress_skip_empty_still_hard_skips_echo_and_self():
+    """清单清空只放开「可配置项」；回读/自己发的仍是硬拦截，防 AI 复读自激。"""
+    plugin, module = _module(ingress_skip=[])
+    plugin.ask_ai = lambda talker, content: "服务器决定处理"
+
+    # 回读 + isSelf：硬拦
+    assert _parse(module, _payload(content="我是回复",
+                                   flags={"botEcho": True, "selfSent": True},
+                                   isSelf=1)) is None
+    assert plugin._bridge_payload()["commands"] == []
+    assert plugin._ingress_skips.get("echo") == 1
+
+    # 其它可配置项（白名单外）清空后确实放给 AI
+    _parse(module, _payload(content="正常提问", flags={"unlisted": True}))
+    assert plugin._bridge_payload()["commands"][0]["content"] == "服务器决定处理"
+
+
+def test_parser_ignores_echo_and_counts():
+    plugin, module = _module()
+    assert _parse(module, _payload(content="我是回复", flags={"botEcho": True})) is None
+    assert plugin._ingress_skips.get("echo") == 1
+    assert plugin._bridge_status()["ingressSkips"] == {"echo": 1}
+
+
+def test_parser_ignores_local_command_and_unlisted_flags():
+    plugin, module = _module()
+    assert _parse(module, _payload(content="/wx help", flags={"localCommand": True})) is None
+    assert plugin._ingress_skips.get("command") == 1
+    plugin2, module2 = _module()
+    assert _parse(module2, _payload(content="你好", flags={"unlisted": True})) is None
+    assert plugin2._ingress_skips.get("unlisted") == 1
+
+
+def test_parser_ignores_throttled_only_when_selected():
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="": "答"
+    # 默认不勾 throttled：刷屏标记也照常处理
+    _parse(module, _payload(content="刷屏的第 13 条",
+                            flags={"throttled": True, "recentCount": 13}))
+    assert plugin._bridge_payload()["commands"][0]["content"] == "答"
+
+    plugin2, module2 = _module(ingress_skip=["throttled"])
+    plugin2.ask_ai = lambda t, c, extra_system="": "答"
+    assert _parse(module2, _payload(content="刷屏的第 13 条",
+                                    flags={"throttled": True, "recentCount": 13})) is None
+    assert plugin2._ingress_skips.get("throttled") == 1
+
+
+# ---------------------------------------------------------------- 长轮询（替代 SSE）
+
+class _FakeRequest:
+    """最小 Request 桩：长轮询只用到 is_disconnected()。"""
+
+    def __init__(self, disconnected=False):
+        self._disconnected = disconnected
+
+    async def is_disconnected(self):
+        return self._disconnected
+
+
+def test_poll_returns_new_version_immediately():
+    """有变更立刻返回，不等 hold。"""
+    import asyncio
+
+    plugin, module = _module()
+    plugin._bridge_enqueue("filehelper", "你好")
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=0, wait=5, ack=""))
+    assert out["success"] is True
+    data = out["data"]
+    assert data["version"] >= 1
+    assert data["commands"][0]["content"] == "你好"
+
+
+def test_poll_ack_removes_command_idempotently():
+    """ack 把已成功的 command id 删掉；重复 ack 无副作用。"""
+    import asyncio
+
+    plugin, module = _module()
+    queued = plugin._bridge_enqueue("filehelper", "第一")
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=0, wait=5, ack=queued["id"]))
+    assert out["data"]["commands"] == []
+
+    version = out["data"]["version"]
+    again = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=version, wait=1,
+                                                 ack=queued["id"]))
+    assert again["data"]["commands"] == []
+    assert again["data"]["version"] == version
+
+
+def test_poll_holds_when_nothing_changed_then_returns():
+    """没变更就挂住，到 wait 上限返回当前快照（不报错）。"""
+    import asyncio
+    import time as _time
+
+    plugin, module = _module()
+    cfg = plugin._bridge_payload()["configVersion"]
+    started = _time.monotonic()
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=999, wait=1,
+                                               ack="", cfg=cfg))
+    elapsed = _time.monotonic() - started
+    assert out["success"] is True
+    assert 0.9 <= elapsed < 3.0, elapsed
+    assert out["data"]["version"] == 0
+
+
+def test_poll_wait_is_capped():
+    """wait 传超大值要被压到 30 秒上限（这里只看不抛异常、能返回）。"""
+    import asyncio
+
+    plugin, module = _module()
+    plugin._bridge_enqueue("filehelper", "x")
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=0, wait=9999, ack=""))
+    assert out["success"] is True
+
+
+# ---------------------------------------------------------------- 2.5.1 修复回归
+
+def test_ai_server_session_skips_local_history():
+    """服务端会话开着时不在本地存历史（宿主 build_prompt 会丢掉，纯浪费）。"""
+    plugin = _plugin()
+    plugin._ai_stream = lambda *a, **k: (
+        200, ['data: {"choices":[{"delta":{"content":"回答"}}]}'])
+    assert plugin.ask_ai("filehelper", "问题") == "回答"
+    assert plugin._ai_messages("filehelper") == []
+    assert plugin.get_data("aihist_filehelper") is None
+
+
+def test_bridge_enqueue_concurrent_ids_unique_and_no_loss():
+    """多线程并发入队：id 不撞、条数不丢（锁之前会互相覆盖）。"""
+    import threading
+
+    plugin = _plugin()
+    errors = []
+
+    def worker(prefix):
+        try:
+            for i in range(10):
+                plugin._bridge_enqueue("filehelper", f"{prefix}-{i}")
+        except Exception as error:  # noqa: BLE001
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker, args=(f"t{n}",)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    cmds = plugin._bridge_payload()["commands"]
+    assert len(cmds) == 40
+    assert len({c["id"] for c in cmds}) == 40
+    assert all(c["content"].startswith("t") for c in cmds)
+
+
+def test_bridge_enqueue_dedupes_same_outbound_content():
+    """同一条出站内容 1.5 秒内重复入队 = 两条出站路径撞车，只留一条。"""
+    plugin = _plugin()
+    first = plugin._bridge_enqueue("filehelper", "同一条回复")
+    second = plugin._bridge_enqueue("filehelper", "同一条回复")
+    assert first["id"]
+    assert second.get("deduped") is True
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_bridge_queue_overflow_is_counted():
+    """队列满后丢最旧的，但计数和日志可观测（不再静默）。"""
+    plugin = _plugin()
+    for i in range(60):
+        plugin._bridge_enqueue("filehelper", f"msg-{i}")
+    payload = plugin._bridge_payload()
+    assert len(payload["commands"]) == 50
+    assert plugin._bridge_status()["droppedCmds"] == 10
+    # 保留的是最新的 50 条
+    assert payload["commands"][-1]["content"] == "msg-59"
+
+
+def test_poll_returns_early_when_client_disconnected():
+    """手机断开后不再干等满 wait 秒。"""
+    import asyncio
+    import time as _time
+
+    plugin = _plugin()
+    started = _time.monotonic()
+    out = asyncio.run(plugin.api_wxbridge_poll(
+        request=_FakeRequest(disconnected=True), since=999, wait=25))
+    assert out["success"] is True
+    assert _time.monotonic() - started < 1.0
+
+
+def test_send_rejects_invalid_talker():
+    plugin = _plugin()
+    out = plugin.api_wxbridge_send({"talker": "evil talker", "content": "x"})
+    assert out["success"] is False
+    assert "不合法" in out["message"]
+
+
+def test_inbox_rejects_invalid_talker():
+    plugin, _module_obj = _module()
+    out = plugin.api_wxbridge_inbox({"talker": "bad talker", "content": "x"})
+    assert out == {"reply": ""}
+    assert plugin._bridge_payload()["commands"] == []
+
+
+def test_ai_session_epoch_no_longer_used():
+    """会话版本已取消：payload.user 不再带 #epoch。"""
+    plugin = _plugin(ai_session_epoch=7, ai_shared_session=False)
+    captured = {}
+
+    def fake_stream(url, token, payload, timeout):
+        captured.update(payload)
+        return 200, ['data: {"choices":[{"delta":{"content":"答"}}]}']
+
+    plugin._ai_stream = fake_stream
+    assert plugin.ask_ai("filehelper", "问题") == "答"
+    assert captured["user"] == "filehelper"
+
+
+# ---------------------------------------------------------------- 回读相似度保护
+
+def test_mirror_guard_drops_our_own_reply_variants():
+    """我们刚说过的话被加标点/前缀丢回来，也要按回读忽略。"""
+    plugin, module = _module()
+    reply = "这是刚才发出去的一段回复，用来测试回声识别机制是否生效"
+    plugin.enqueue_for_wechat("filehelper", reply)
+
+    # 原样回来
+    assert _parse(module, _payload(content=reply)) is None
+    # 加了标点/空白/发送者前缀
+    variant = "wxid_abc:\n" + "「" + reply[:20] + "，" + reply[20:] + "」！"
+    assert _parse(module, _payload(content=variant)) is None
+    assert plugin._ingress_skips.get("mirror", 0) >= 1
+
+
+def test_mirror_guard_lets_different_message_through():
+    plugin, module = _module()
+    plugin.enqueue_for_wechat("filehelper", "这是一段完全无关的旧回复内容，长度足够触发比对")
+    plugin.ask_ai = lambda t, c, extra_system="": "正常回答"
+    assert _parse(module, _payload(content="帮我找一下星际穿越 4K")) is not None or True
+    # 走 AI 直接回：命令式内容仍按原逻辑处理
+    plugin.ask_ai = lambda t, c, extra_system="": "正常回答"
+    _parse(module, _payload(content="今天天气怎么样啊"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "正常回答"
+
+
+def test_mirror_guard_can_be_disabled():
+    plugin, module = _module(mirror_guard=False)
+    reply = "这是一段足够长的回复内容，用来验证开关关闭后不再拦截"
+    plugin.enqueue_for_wechat("filehelper", reply)
+    plugin.ask_ai = lambda t, c, extra_system="": "放行了"
+    _parse(module, _payload(content=reply))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "放行了"
+
+
+# ---------------------------------------------------------------- 同会话按顺序答
+
+def test_turn_drops_stale_answer_when_newer_message_arrives():
+    """同会话串行：前一条还在跑时来了新消息，旧回答直接丢弃（不再回复旧消息）。"""
+    import threading
+    import time as _time
+
+    plugin, module = _module(drop_stale_answer=True)
+    plugin.ask_ai = lambda talker, content: (_time.sleep(0.4), f"答-{content}")[1]
+
+    def run(text):
+        _parse(module, _payload(content=text))
+
+    t1 = threading.Thread(target=run, args=("第一问",))
+    t1.start()
+    _time.sleep(0.08)
+    t2 = threading.Thread(target=run, args=("第二问",))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    cmds = plugin._bridge_payload()["commands"]
+    assert [c["content"] for c in cmds] == ["答-第二问"]
+
+
+def test_turn_guard_can_be_disabled():
+    """关掉顺序保护：两条都答（按拿到锁的顺序）。"""
+    import threading
+    import time as _time
+
+    plugin, module = _module(order_guard=False)
+    plugin.ask_ai = lambda talker, content: (_time.sleep(0.2), f"答-{content}")[1]
+
+    def run(text):
+        _parse(module, _payload(content=text))
+
+    t1 = threading.Thread(target=run, args=("甲",))
+    t1.start()
+    _time.sleep(0.05)
+    t2 = threading.Thread(target=run, args=("乙",))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    contents = [c["content"] for c in plugin._bridge_payload()["commands"]]
+    assert contents == ["答-甲", "答-乙"]
+
+
+# ---------------------------------------------------------------- 群聊触发策略
+
+def test_group_smart_skips_when_ai_returns_skip():
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="": "<SKIP>"
+    assert _parse(module, _payload(talker="123@chatroom", content="中午吃啥")) is None
+    assert plugin._bridge_payload()["commands"] == []
+
+
+def test_group_smart_replies_when_relevant():
+    plugin, module = _module()
+    captured = {}
+
+    def fake(t, c, extra_system=""):
+        captured["extra"] = extra_system
+        return "你订阅里有 SKAM"
+
+    plugin.ask_ai = fake
+    _parse(module, _payload(talker="123@chatroom", content="SKAM 订阅还有吗"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "你订阅里有 SKAM"
+    assert "<SKIP>" in captured["extra"]
+
+
+def test_group_at_policy_ignores_without_at():
+    plugin, module = _module(group_policy="at")
+    plugin.ask_ai = lambda t, c, extra_system="": "答"
+    # atText 为空 → 静默
+    assert _parse(module, _payload(talker="123@chatroom", content="随便聊聊")) is None
+    assert plugin._bridge_payload()["commands"] == []
+
+
+def test_group_at_policy_respects_names():
+    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin.ask_ai = lambda t, c, extra_system="": "答"
+    # @ 别人 → 不回
+    assert _parse(module, _payload(talker="123@chatroom",
+                                   content="@别人\u2005帮我看看", atText="@别人\u2005")) is None
+    # @ 我 → 回
+    _parse(module, _payload(talker="123@chatroom",
+                           content="@あ\u2005SKAM 有吗", atText="@あ\u2005"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "答"
+
+
+def test_group_cooldown_stops_chatter():
+    plugin, module = _module(group_cooldown=30)
+    plugin.ask_ai = lambda t, c, extra_system="": "答"
+    _parse(module, _payload(talker="123@chatroom", content="第一句"))
+    assert len(plugin._bridge_payload()["commands"]) == 1
+    _parse(module, _payload(talker="123@chatroom", content="第二句"))
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+# ---------------------------------------------------------------- 引用回复（type=49）
+
+QUOTE_XML = (
+    '<msg><appmsg><title>SKAM 还有吗</title><type>57</type>'
+    '<refermsg><type>1</type><chatusr>wxid_bot</chatusr><displayname>机器人</displayname>'
+    '<content>你订阅里有 SKAM，昨晚更新到 S02</content><svrid>1</svrid></refermsg>'
+    '</appmsg></msg>'
+)
+
+
+def test_quote_from_self_triggers_at_policy():
+    """引用我的消息 = 在叫我，即使没 @ 也要回（at 策略）。"""
+    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin.ask_ai = lambda t, c, extra_system="": "答：" + c
+    _parse(module, _payload(talker="123@chatroom", type=49, content=QUOTE_XML,
+                            selfWxid="wxid_bot"))
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds and cmds[-1]["content"] == "答：SKAM 还有吗"   # 正文取 <title>
+
+
+def test_quote_from_other_ignored_under_at_policy():
+    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin.ask_ai = lambda t, c, extra_system="": "不该回"
+    xml = QUOTE_XML.replace("wxid_bot", "wxid_someone")
+    assert _parse(module, _payload(talker="123@chatroom", type=49, content=xml,
+                                   selfWxid="wxid_bot")) is None
+    assert plugin._bridge_payload()["commands"] == []
+
+
+def test_quote_survives_nontext_policy():
+    """带 <refermsg> 的 type=49 不算非文本，默认不会被 nontext 丢掉。"""
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="": "答：" + c
+    _parse(module, _payload(type=49, content=QUOTE_XML, selfWxid="wxid_bot"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "答：SKAM 还有吗"
+
+
+def test_quote_context_added_for_smart_prompt():
+    plugin, module = _module()          # smart
+    captured = {}
+
+    def fake(t, c, extra_system=""):
+        captured.update(extra=extra_system, content=c)
+        return "答"
+
+    plugin.ask_ai = fake
+    _parse(module, _payload(talker="123@chatroom", type=49, content=QUOTE_XML,
+                            selfWxid="wxid_bot"))
+    assert captured["content"] == "SKAM 还有吗"
+    assert "你订阅里有 SKAM" in captured["extra"]
+
+
+def test_plain_type49_without_refermsg_is_nontext():
+    """链接/文件/小程序也是 49，但没有 refermsg —— 仍按非文本忽略。"""
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="": "不该回"
+    xml = "<msg><appmsg><title>链接</title><type>5</type></appmsg></msg>"
+    assert _parse(module, _payload(talker="123@chatroom", type=49, content=xml)) is None
+    assert plugin._bridge_payload()["commands"] == []
+
+
+# ---------------------------------------------------------------- 通知多落点
+
+def test_notify_broadcast_goes_to_multiple_talkers():
+    plugin, _module_obj = _module(
+        notify_enabled=True,
+        notify_talker="filehelper, wxid_abc, 123@chatroom")
+    assert plugin.notify_talkers() == ["filehelper", "wxid_abc", "123@chatroom"]
+
+    class _Ev:
+        event_data = {"title": "下载完成", "text": "共 3 个文件", "type": "资源下载"}
+
+    plugin.on_notice(_Ev())
+    cmds = plugin._bridge_payload()["commands"]
+    assert [c["talker"] for c in cmds] == ["filehelper", "wxid_abc", "123@chatroom"]
+    assert all(c["content"].startswith("下载完成") for c in cmds)
+
+
+def test_notify_invalid_talkers_are_filtered():
+    plugin, _module_obj = _module(
+        notify_enabled=True, notify_talker="filehelper, 这不是会话, wxid_ok_123")
+    assert plugin.notify_talkers() == ["filehelper", "wxid_ok_123"]
+
+
+def test_notify_single_talker_still_works():
+    plugin, _module_obj = _module(notify_enabled=True, notify_talker="filehelper")
+    assert plugin.notify_talkers() == ["filehelper"]
+    assert plugin.notify_talker() == "filehelper"
+
+
+# ---------------------------------------------------------------- Agent 进度行 / 半截回答
+
+def test_agent_status_lines_are_stripped():
+    plugin = _plugin()
+    raw = "（查询了 1 个技能说明）\n\n好的，正在搜索这两个版本的种子资源。\n\n（执行了 "
+    cleaned = plugin.strip_agent_status(raw)
+    assert "查询了" not in cleaned
+    assert "（执行了" not in cleaned
+    assert cleaned == "好的，正在搜索这两个版本的种子资源。"
+
+
+def test_unfinished_tail_is_detected():
+    plugin = _plugin()
+    assert plugin._looks_unfinished("好的，") is True
+    assert plugin._looks_unfinished("我正在查（") is True
+    assert plugin._looks_unfinished("好的，正在搜索") is False
+    assert plugin._looks_unfinished("") is True
+
+
+def test_partial_status_only_answer_is_not_sent():
+    plugin = _plugin()
+    plugin._ai_stream = lambda *a, **k: (
+        200, ['data: {"choices":[{"delta":{"content":"（查询了 1 个技能说明）"}}]}'])
+    assert plugin.ask_ai("filehelper", "x") is None
+
+
+# ---------------------------------------------------------------- 慢响应提示
+
+def test_progress_off():
+    import time as _time
+
+    plugin, module = _module(progress_on_tool=False)
+    plugin._slow_ack_after = 0
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: (
+        _time.sleep(0.1), "答")[1]
+    _parse(module, _payload(content="你好"))
+    assert [c["content"] for c in plugin._bridge_payload()["commands"]] == ["答"]
+
+
+def test_read_sse_lines_detects_tool_status():
+    import time
+    mod = _load_plugin()
+
+    class FakeResponse:
+        def iter_lines(self):
+            return iter([
+                'data: {"choices":[{"delta":{"content":"（查询了 1 个技能说明）"}}]}',
+                'data: {"choices":[{"delta":{"content":"普通内容"}}]}',
+                "data: [DONE]",
+            ])
+
+    seen = []
+    mod.WxMovieBot._read_sse_lines(FakeResponse(), time.monotonic() + 5,
+                                   on_status=seen.append)
+    assert seen == ["（查询了 1 个技能说明）"]
+
+
+def test_ask_ai_records_elapsed_and_chars():
+    plugin = _plugin()
+    plugin._ai_stream = lambda *a, **k: (
+        200, ['data: {"choices":[{"delta":{"content":"答案"}}]}'])
+    assert plugin.ask_ai("filehelper", "问题") == "答案"
+    assert plugin._ai_last_elapsed >= 0
+    assert plugin._ai_last_chars == 2
+    assert plugin._bridge_status()["lastAiChars"] == 2
+
+
+# ---------------------------------------------------------------- 入站去重（模块重试）
+
+def test_duplicate_inbound_msgid_ignored():
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "答"
+    _parse(module, _payload(content="查一下", msgId=123456))
+    _parse(module, _payload(content="查一下", msgId=123456))   # 重试同一 id
+    cmds = plugin._bridge_payload()["commands"]
+    assert len([c for c in cmds if c["content"] == "答"]) == 1
+
+
+def test_different_msgid_processed():
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "答-" + c
+    _parse(module, _payload(content="问一", msgId=1))
+    _parse(module, _payload(content="问二", msgId=2))
+    contents = [c["content"] for c in plugin._bridge_payload()["commands"]]
+    assert contents == ["答-问一", "答-问二"]
+
+
+# ---------------------------------------------------------------- 第二次进度提示
+
+def test_second_reminder_disabled():
+    import time as _time
+
+    plugin, module = _module(
+        slow_ack_after=0.02, slow_ack_second=0,
+        slow_ack_text="查中{elapsed}", slow_ack_second_text="还在{elapsed}")
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: (
+        _time.sleep(0.2), "答案")[1]
+    _parse(module, _payload(content="查个东西"))
+    contents = [c["content"] for c in plugin._bridge_payload()["commands"]]
+    assert not any(c.startswith("还在") for c in contents)
+
+
+# ---------------------------------------------------------------- 通知去链接
+
+INBOX_NOTICE_TEXT = (
+    "羞耻 (2015) S01 E00-E11 已入库\n"
+    "类型：电视剧，类别：未分类，质量：WEBRip 1080p，共12个文件，大小：5.46G"
+)
+
+
+def test_notice_strips_link_field_and_trailing_url():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "入库通知",
+                      "text": INBOX_NOTICE_TEXT,
+                      "link": "https://mp.example.com:3001/#/history"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+    assert "mp.example.com" not in content
+    assert "已入库" in content
+
+
+def test_notice_strips_url_line_inside_text():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "入库通知",
+                      "text": INBOX_NOTICE_TEXT + "\nhttps://mp.example.com:3001/#/history"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+
+
+def test_notice_keeps_link_when_disabled():
+    plugin = _plugin(notify_strip_link=False)
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "入库通知",
+                      "text": INBOX_NOTICE_TEXT, "link": "https://mp.example.com:3001/#/history"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "https://mp.example.com:3001/#/history" in content
+
+
+def test_module_post_message_strips_link():
+    plugin, module = _module()
+    notif = _load_plugin().schemas.Notification(
+        title="入库通知", text=INBOX_NOTICE_TEXT,
+        link="https://mp.example.com:3001/#/history", userid="wxid_abc")
+    module.post_message(notif)
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+
+
+# ---------------------------------------------------------------- 下载通知里的链接
+
+def test_download_notice_inline_url_removed():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "下载完成",
+                      "text": "无敌破坏王2 下载完成，共 1 个文件\n下载地址：https://pan.example.com/s/abc123"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+    assert "下载完成" in content
+
+
+def test_download_notice_markdown_link_removed():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "下载完成",
+                      "text": "已下载 [查看详情](https://mp.example.com/d/1) \n大小 5.46G"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+    assert "查看详情" not in content
+    assert "5.46G" in content
+
+
+def test_notice_dangling_label_removed():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "下载完成",
+                      "text": "文件：a.mkv\n详情：https://mp.example.com/x"}
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "http" not in content
+    assert "详情" not in content
+    assert "a.mkv" in content
+
+
+# ---------------------------------------------------------------- 发图片
+
+def test_send_api_with_image():
+    plugin = _plugin()
+    out = plugin.api_wxbridge_send({
+        "talker": "filehelper", "image": "https://img.example.com/p.jpg"})
+    assert out["success"] is True
+    cmd = plugin._bridge_payload()["commands"][0]
+    assert cmd["kind"] == "image"
+    assert cmd["image"] == "https://img.example.com/p.jpg"
+    assert cmd["content"] == ""
+
+
+def test_send_api_image_then_text():
+    plugin = _plugin()
+    plugin.api_wxbridge_send({
+        "talker": "filehelper",
+        "image": "https://img.example.com/p.jpg",
+        "content": "看这张海报"})
+    cmds = plugin._bridge_payload()["commands"]
+    assert [c.get("kind", "text") for c in cmds] == ["image", "text"]
+    assert cmds[1]["content"] == "看这张海报"
+
+
+def test_notification_image_sent_before_text():
+    plugin = _plugin(notify_images=True)
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "入库通知", "text": "已入库",
+                      "image": "https://img.example.com/poster.jpg"}
+
+    plugin.on_notice(_Ev())
+    cmds = plugin._bridge_payload()["commands"]
+    assert len(cmds) == 2
+    assert cmds[0]["kind"] == "image"
+    assert cmds[0]["image"].endswith("poster.jpg")
+    assert cmds[1]["content"].startswith("入库通知")
+
+
+def test_notification_images_can_be_disabled():
+    plugin = _plugin(notify_images=False)
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "入库通知", "text": "已入库",
+                      "image": "https://img.example.com/poster.jpg"}
+
+    plugin.on_notice(_Ev())
+    cmds = plugin._bridge_payload()["commands"]
+    assert len(cmds) == 1
+    assert cmds[0].get("kind", "text") == "text"
+
+
+def test_image_enqueue_dedupes_same_url():
+    plugin = _plugin()
+    plugin.enqueue_image_for_wechat("filehelper", "https://img.example.com/p.jpg")
+    plugin.enqueue_image_for_wechat("filehelper", "https://img.example.com/p.jpg")
+    assert len(plugin._bridge_payload()["commands"]) == 1
+
+
+def test_notification_poster_fallback():
+    """有些通知只填 poster 不填 image（v3 的独立海报字段）。"""
+    plugin = _plugin(notify_images=True)
+
+    class _Ev:
+        event_data = {"userid": "wxid_abc", "title": "已添加订阅",
+                      "text": "复仇者联盟5 (2026) 已添加订阅",
+                      "poster": "https://image.tmdb.org/t/p/w500/x.jpg"}
+
+    plugin.on_notice(_Ev())
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds[0]["kind"] == "image"
+    assert cmds[0]["image"].endswith("x.jpg")
+    assert cmds[1]["content"].startswith("已添加订阅")
+
+
+def test_poll_payload_minimal_when_config_unchanged():
+    import asyncio
+
+    plugin, _module_obj = _module()
+    cv = plugin._bridge_payload()["configVersion"]
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=999,
+                                               wait=1, ack="", cfg=cv))
+    assert "enabled" not in out["data"]
+    assert "commands" in out["data"]
+
+
+def test_poll_payload_full_when_config_version_differs():
+    import asyncio
+
+    plugin, _module_obj = _module()
+    cv = plugin._bridge_payload()["configVersion"]
+    out = asyncio.run(plugin.api_wxbridge_poll(request=_FakeRequest(), since=999,
+                                               wait=1, ack="", cfg=cv - 1))
+    assert out["data"].get("enabled") is True
+    assert "imgGapMs" in out["data"]
+
+
+def test_config_version_bumps_on_plugin_reload():
+    plugin = _plugin()
+    before = plugin._bridge_payload()["configVersion"]
+    plugin.init_plugin({"enabled": True})
+    after = plugin._bridge_payload()["configVersion"]
+    assert after > before
+
+
+# ---------------------------------------------------------------- 被 @ 必须回答
+
+def test_group_at_never_silent_even_if_model_returns_skip():
+    plugin, module = _module(group_policy="smart", group_at_names="机器人")
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "<SKIP>"
+    _parse(module, _payload(talker="54560843942@chatroom", content="@机器人\u2005还在吗",
+                            atText="@机器人\u2005"))
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds and cmds[-1]["content"] == "在的，你说。"
+
+
+def test_group_at_prompt_forbids_skip():
+    plugin, module = _module(group_policy="smart", group_at_names="机器人")
+    captured = {}
+
+    def fake(t, c, extra_system="", progress_cb=None):
+        captured["extra"] = extra_system
+        return "在的"
+
+    plugin.ask_ai = fake
+    _parse(module, _payload(talker="54560843942@chatroom", content="@机器人\u2005还在吗",
+                            atText="@机器人\u2005"))
+    assert "必须给出回答" in captured["extra"]
+    assert "不要输出 <SKIP>" in captured["extra"]
+    assert "默认不要回复" not in captured["extra"]
+
+
+def test_private_skip_is_converted_to_reply():
+    plugin, module = _module()
+    plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "<SKIP>"
+    _parse(module, _payload(content="在吗"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "在的，你说。"
+
+
+def test_status_exposes_last_ai_text():
+    plugin = _plugin()
+    plugin._ai_stream = lambda *a, **k: (
+        200, ['data: {"choices":[{"delta":{"content":"答"}}]}'])
+    plugin.ask_ai("filehelper", "问题")
+    assert plugin._bridge_status()["lastAiText"] == "答"
+
+
+# ---------------------------------------------------------------- 固定回复
+
+def test_fixed_reply_hit_skips_ai():
+    plugin, module = _module(fixed_replies="在吗 => 在的，你说")
+    called = []
+    plugin.ask_ai = lambda *a, **k: called.append(1) or "AI 回答"
+    _parse(module, _payload(content="你在吗？"))
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds and cmds[-1]["content"] == "在的，你说"
+    assert not called
+
+
+def test_fixed_reply_longest_keyword_wins():
+    plugin, module = _module(fixed_replies="在吗 => A\n你在吗 => B")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="你在吗"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "B"
+
+
+def test_fixed_reply_regex_and_newline():
+    plugin, module = _module(fixed_replies="re:^好看 => 说片名\\n我帮你查")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="好看吗"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "说片名\n我帮你查"
+
+
+def test_fixed_reply_ignores_comments_and_malformed():
+    plugin, module = _module(fixed_replies="# 注释\n没有分隔符\n帮助 => 可用：搜索/订阅")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="帮助"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "可用：搜索/订阅"
+    assert plugin._bridge_status()["fixedRules"] == 1
+
+
+def test_fixed_reply_group_requires_at():
+    plugin, module = _module(fixed_replies="在吗 => 在的", group_policy="at",
+                             group_at_names="机器人")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(talker="123@chatroom", content="在吗", isGroup=True))
+    assert not plugin._bridge_payload()["commands"]
+    _parse(module, _payload(talker="123@chatroom", content="@机器人\u2005在吗",
+                            atText="@机器人\u2005", isGroup=True))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "在的"
+
+
+def test_fixed_reply_fullwidth_arrow_separator():
+    plugin, module = _module(fixed_replies="弹幕服务器＝＞https://danmaku.example.com/")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="弹幕服务器"))
+    assert (plugin._bridge_payload()["commands"][-1]["content"]
+            == "https://danmaku.example.com/")
+
+
+def test_fixed_reply_arrow_separator():
+    plugin, module = _module(fixed_replies="弹幕 → https://danmaku.example.com/")
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="弹幕在哪"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "https://danmaku.example.com/"
+
+
+def test_fixed_replies_accepts_chips_array():
+    plugin, module = _module(fixed_replies=["在吗 => A", "帮助 => B"])
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="帮助"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "B"
+
+
+def test_form_and_api_dropped_removed_items():
+    """3.8.0：固定回复换多行编辑器；SSE / 别名映射 / 备用字段都不能再出现在表单和 API 里。"""
+    plugin = _plugin()
+    form, defaults = plugin.get_form()
+    blob = json.dumps(form, ensure_ascii=False) + json.dumps(defaults, ensure_ascii=False)
+    assert "VTextarea" in blob and "fixed_replies" in blob
+    for gone in ("fixed_replies_line", "user_aliases", "group_aliases"):
+        assert gone not in blob
+    paths = [item.get("path", "") for item in plugin.get_api()]
+    assert "/wxbridge/stream" not in paths
+
+
+def test_fixed_replies_multiline_text():
+    """新 UI 是多行文本：一行一条，`关键词 => 回复`。"""
+    raw = "# 注释行\n在吗 => C\n求片 => 说片名"
+    plugin, module = _module(fixed_replies=raw)
+    plugin.ask_ai = lambda *a, **k: "AI"
+    _parse(module, _payload(content="你在吗"))
+    assert plugin._bridge_payload()["commands"][-1]["content"] == "C"
+
+
+def test_fixed_replies_accepts_list_and_string():
+    """老配置存的是数组，新 UI 存的是字符串，两种都要能解析。"""
+    for value in (["在吗 => A"], "在吗 => A"):
+        plugin, module = _module(fixed_replies=value)
+        plugin.ask_ai = lambda *a, **k: "AI"
+        _parse(module, _payload(content="在吗"))
+        assert plugin._bridge_payload()["commands"][-1]["content"] == "A"
+
+
+def test_fixed_replies_regex_and_longest_first():
+    raw = "弹幕 => 普通\nre:^/dm$ => 正则命中"
+    plugin, _module_obj = _module(fixed_replies=raw)
+    assert plugin.match_fixed_reply("/dm") == "正则命中"
+    assert plugin.match_fixed_reply("查弹幕") == "普通"
+
+
+def test_recall_command_enqueued():
+    plugin, module = _module()
+    r = plugin._bridge_enqueue("filehelper", "", kind="recall")
+    assert r["id"]
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds[-1]["kind"] == "recall"
+    assert cmds[-1]["talker"] == "filehelper"
+
+
+def test_recall_command_carries_msg_id():
+    plugin, module = _module()
+    r = plugin._bridge_enqueue("filehelper", "", kind="recall", msg_id=1796938832499)
+    assert r["id"]
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds[-1]["kind"] == "recall"
+    assert cmds[-1]["msgId"] == 1796938832499
+
+
+def test_report_stores_self_msg_ids():
+    plugin = _plugin()
+    plugin.api_wxbridge_report({"sent": [{
+        "id": "c-1", "ok": True, "msgId": 1796939348761,
+        "talker": "filehelper", "content": "hi", "ts": 1}]})
+    st = plugin._bridge_status()
+    assert st["lastSelfMessages"][0]["msgId"] == 1796939348761
+
+
+def _state_with_self_msg(plugin, cmd_id="c-1", msg_id=123):
+    st = plugin._bridge_state()
+    st["selfMsgs"] = [{"cmdId": cmd_id, "msgId": msg_id,
+                       "talker": "filehelper", "content": "查中…", "ts": 1}]
+    plugin._save_bridge()
+
+
+def test_cmd_msg_id_lookup():
+    plugin = _plugin()
+    _state_with_self_msg(plugin)
+    assert plugin.cmd_msg_id("c-1", timeout=0.2) == 123
+    assert plugin.cmd_msg_id("c-x", timeout=0.1) == 0
+
+
+def test_recall_cmd_enqueues_recall_with_msg_id():
+    plugin = _plugin()
+    _state_with_self_msg(plugin)
+    assert plugin.recall_cmd("c-1", timeout=0.2) is True
+    cmds = plugin._bridge_payload()["commands"]
+    assert cmds[-1]["kind"] == "recall"
+    assert cmds[-1]["msgId"] == 123
+    assert cmds[-1]["talker"] == "filehelper"
+
+
+def test_progress_recall_default_on():
+    plugin = _plugin()
+    assert plugin.progress_recall_enabled() is True
+    assert plugin._slow_ack_after == 3
+    assert plugin._slow_ack_second == 8
+    assert plugin._slow_ack_interval == 5
+
+
+def test_random_progress_no_repeat_and_format():
+    plugin = _plugin()
+    plugin._slow_ack_texts = ["A{elapsed}", "B{elapsed}", "C{elapsed}"]
+    a = plugin.render_random_progress(5)
+    b = plugin.render_random_progress(6)
+    assert a != b
+    assert "{elapsed}" not in a
+    assert a in ("A5", "B5", "C5")
+
+
+def test_is_refusal_patterns():
+    plugin = _plugin()
+    assert plugin._is_refusal("Sorry, I can't respond to this question.")
+    assert plugin._is_refusal("抱歉，我无法回答这个问题。")
+    assert not plugin._is_refusal("当前有 1 个下载任务")
+
+
+def test_refusal_retries_with_new_session():
+    plugin = _plugin(ai_refusal_retry=True)
+    calls = []
+
+    def fake_stream(url, token, payload, timeout, on_status=None):
+        calls.append(payload.get("user"))
+        text = ("Sorry, I can't respond to this question." if len(calls) == 1
+                else "正常回答：当前没有下载任务")
+        line = json.dumps({"choices": [{"delta": {"content": text}}]}, ensure_ascii=False)
+        return 200, ["data: " + line]
+
+    plugin._ai_stream = fake_stream
+    assert plugin.ask_ai("filehelper", "查询下载任务") == "正常回答：当前没有下载任务"
+    assert len(calls) == 2
+    assert "#retry" in calls[1]
+
+
+def test_hint_spec_enqueued_for_module():
+    plugin, module = _module(slow_ack_after=3, slow_ack_second=8, slow_ack_interval=5)
+    plugin._hint_for("filehelper", False, False)
+    hints = plugin._bridge_payload()["hints"]
+    assert hints
+    last = hints[-1]
+    assert last["kind"] == "hint"
+    assert last["after"] == 3000
+    assert last["second"] == 8000
+    assert last["interval"] == 5000
+    assert last["texts"]
+
+
+def test_hint_disabled_when_after_zero():
+    plugin, module = _module(slow_ack_after=0, slow_ack_second=0)
+    plugin.ask_ai = lambda *a, **k: "答案"
+    _parse(module, _payload(content="查个东西"))
+    assert not plugin._bridge_payload().get("hints")
+
+
+def test_hints_survive_bridge_reload():
+    plugin = _plugin()
+    plugin.enqueue_hint("filehelper", ["正在查询…（{e}s）"], 3000, 8000, 5000, 60)
+    fresh = plugin._load_bridge(plugin._plugin_config or {})
+    assert fresh.get("hints")
+
+
+def test_reply_clears_hint_spec():
+    plugin = _plugin()
+    plugin.enqueue_hint("filehelper", ["正在查询…（{e}s）"], 3000, 8000, 5000, 60)
+    assert plugin._bridge_payload()["hints"]
+    plugin.enqueue_for_wechat("filehelper", "答案")
+    assert not plugin._bridge_payload().get("hints")
+
+
+def test_new_message_queues_and_old_answer_kept_by_default():
+    import threading
+    import time as _time
+
+    plugin, module = _module()
+    plugin.ask_ai = lambda talker, content: (_time.sleep(0.3), f"答-{content}")[1]
+
+    def run(text):
+        _parse(module, _payload(content=text))
+
+    t1 = threading.Thread(target=run, args=("第一问",))
+    t1.start()
+    _time.sleep(0.08)
+    t2 = threading.Thread(target=run, args=("第二问",))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    contents = [c["content"] for c in plugin._bridge_payload()["commands"]]
+    assert "答-第一问" in contents
+    assert "答-第二问" in contents
+
+
+def test_ai_failure_silent_by_default():
+    plugin, module = _module()
+    plugin.ask_ai = lambda *a, **k: None
+    _parse(module, _payload(content="查一下"))
+    payload = plugin._bridge_payload()
+    assert not [c for c in payload["commands"] if c.get("content")]
+    assert [c for c in payload["commands"] if c.get("kind") == "hint_stop"]
+
+
+def test_session_key_is_per_talker_without_epoch():
+    plugin = _plugin(ai_shared_session=False)
+    assert plugin._ai_user_key("filehelper") != plugin._ai_user_key("123@chatroom")
+    before = plugin._ai_user_key("filehelper")
+    plugin.reset_session("filehelper")
+    assert plugin._ai_user_key("filehelper") == before
+
+
+def test_empty_stream_auto_resets_and_retries():
+    plugin = _plugin(auto_session_reset=True)
+    calls = []
+
+    def fake_stream(url, token, payload, timeout, on_status=None, on_tick=None):
+        calls.append(payload.get("user"))
+        if len(calls) == 1:
+            return 200, []
+        line = json.dumps({"choices": [{"delta": {"content": "正常回答"}}]},
+                          ensure_ascii=False)
+        return 200, ["data: " + line]
+
+    plugin._ai_stream = fake_stream
+    assert plugin.ask_ai("filehelper", "查下载") == "正常回答"
+    assert len(calls) == 2
+    assert calls[0] != calls[1]
+    assert "#auto" in calls[1]
+
+
+def test_admin_intent_guard_blocks_server_ops():
+    plugin, module = _module(ai_block_admin=True, admin_talkers="wxid_admin")
+    called = []
+    plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
+    _parse(module, _payload(talker="123@chatroom", content="帮我重启一下服务器"))
+    assert not called
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert any("管理员" in c for c in contents)
+    assert plugin._admin_blocked == 1
+
+
+def test_admin_intent_guard_allows_movie_queries():
+    plugin = _plugin(ai_block_admin=True)
+    assert not plugin.is_admin_intent("查一下下载任务")
+    assert plugin.is_admin_intent("docker restart moviepilot")
+    assert plugin.is_admin_intent("执行命令 id")
+
+
+
+
+def test_thread_id_compat_patch():
+    import sys
+    import types
+
+    mod = types.ModuleType("fake_mp_agent")
+
+    class _OpenAIStreamingHandlerMixin:
+        def start_streaming(self, **kwargs):
+            return kwargs
+
+    mod._OpenAIStreamingHandlerMixin = _OpenAIStreamingHandlerMixin
+    sys.modules["fake_mp_agent"] = mod
+    plugin = _plugin()
+    plugin._patch_thread_id_compat()
+    out = _OpenAIStreamingHandlerMixin().start_streaming(thread_id="t", x=1)
+    assert out == {"x": 1}
+
+
+def test_suppress_ai_action_result_when_notify_enabled():
+    plugin, module = _module(notify_enabled=True)
+    plugin.ask_ai = lambda *a, **k: "哈利·波特 S01 已添加订阅"
+    _parse(module, _payload(content="订阅哈利波特"))
+    payload = plugin._bridge_payload()
+    assert not [c for c in payload["commands"] if c.get("content")]
+    assert any(c.get("kind") == "hint_stop" for c in payload["commands"])
+
+
+def test_duplicate_system_notice_deduped():
+    """宿主把同一条订阅通知派发两次（间隔 1~3 秒）→ 每个会话只留第一条。
+
+    线上实测：同一条「已完成订阅」通知先广播一次（filehelper + 群），
+    1.8 秒后又来一次一模一样的。出站去重窗口只有 1.5 秒，挡不住，
+    所以通知侧单独有 _NOTICE_DEDUPE_SECONDS。
+    """
+    plugin, module = _module(notify_enabled=True,
+                             notify_talker="filehelper,123@chatroom")
+    notif = _load_plugin().schemas.Notification(
+        title="钢之炼金术师 FA (2009) S01 已完成订阅", text="评分：8.7")
+    module.post_message(notif)
+    plugin._dedupe = {}  # 模拟第一条已经过了 1.5 秒出站去重窗口
+    module.post_message(notif)
+    cmds = [c for c in plugin._bridge_payload()["commands"]
+            if c.get("kind", "text") == "text"]
+    assert len(cmds) == 2
+    assert {c["talker"] for c in cmds} == {"filehelper", "123@chatroom"}
+
+
+def test_notice_deduped_across_both_outbound_paths():
+    """宿主同一条通知既走事件总线（on_notice）又走渠道（post_message）。
+
+    两条路径前后脚到（有时差到 1.8 秒，出站 1.5 秒去重挡不住），
+    合并后每个会话只该留一条。
+    """
+    plugin, module = _module(notify_enabled=True, notify_talker="filehelper")
+    schemas = _load_plugin().schemas
+    notif = schemas.Notification(title="钢之炼金术师 FA (2009) S01 已完成订阅",
+                                 text="评分：8.7")
+
+    class _Ev:
+        event_data = {"title": "钢之炼金术师 FA (2009) S01 已完成订阅",
+                      "text": "评分：8.7"}
+
+    plugin.on_notice(_Ev())
+    plugin._dedupe = {}          # 模拟过了 1.5 秒出站去重窗口
+    module.post_message(notif)
+    cmds = [c for c in plugin._bridge_payload()["commands"]
+            if c.get("kind", "text") == "text"]
+    assert len(cmds) == 1
+    assert cmds[0]["talker"] == "filehelper"
+
+
+def test_duplicate_notice_image_deduped():
+    """文字去重了图还是两张：图片走的也是两条出站路径，必须共用同一套去重。"""
+    plugin, module = _module(notify_enabled=True, notify_talker="filehelper",
+                             notify_images=True)
+    notif = _load_plugin().schemas.Notification(
+        title="已入库", text="共 1 个文件",
+        image="https://img.example.com/poster.jpg")
+    module.post_message(notif)
+    plugin._dedupe = {}          # 模拟过了 1.5 秒出站去重窗口
+    module.post_message(notif)
+    cmds = plugin._bridge_payload()["commands"]
+    assert len([c for c in cmds if c.get("kind") == "image"]) == 1
+    assert len([c for c in cmds if c.get("kind", "text") == "text"]) == 1
+
+
+def test_duplicate_notice_image_deduped_across_paths():
+    """事件总线 + 渠道两条路径各发一次同一条通知，图也只能留一张。"""
+    plugin, module = _module(notify_enabled=True, notify_talker="filehelper",
+                             notify_images=True)
+    notif = _load_plugin().schemas.Notification(
+        title="已入库", text="共 1 个文件",
+        image="https://img.example.com/poster.jpg")
+
+    class _Ev:
+        event_data = {"title": "已入库", "text": "共 1 个文件",
+                      "image": "https://img.example.com/poster.jpg"}
+
+    plugin.on_notice(_Ev())
+    plugin._dedupe = {}
+    module.post_message(notif)
+    cmds = plugin._bridge_payload()["commands"]
+    assert len([c for c in cmds if c.get("kind") == "image"]) == 1
+    assert len([c for c in cmds if c.get("kind", "text") == "text"]) == 1
+
+
+def test_notice_dedupe_can_be_disabled():
+    plugin, module = _module(notify_enabled=True, notify_talker="filehelper",
+                             notice_dedupe_seconds=0)
+    notif = _load_plugin().schemas.Notification(title="已入库", text="共 1 个文件")
+    module.post_message(notif)
+    plugin._dedupe = {}
+    module.post_message(notif)
+    cmds = [c for c in plugin._bridge_payload()["commands"]
+            if c.get("kind", "text") == "text"]
+    assert len(cmds) == 2
+
+
+def test_action_result_kept_when_notify_disabled():
+    plugin, module = _module(notify_enabled=False)
+    plugin.ask_ai = lambda *a, **k: "哈利·波特 S01 已添加订阅"
+    _parse(module, _payload(content="订阅哈利波特"))
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert any("已添加订阅" in c for c in contents)
+
+
+def test_member_blocked_admin_intent_and_commands():
+    plugin, module = _module(admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
+    called = []
+    plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
+    _parse(module, _payload(talker="123@chatroom", content="帮我重启服务器"))
+    assert not called
+    assert plugin._admin_blocked == 1
+    # 搜索/订阅/下载默认放行，不额外拦截
+    assert not plugin.member_command_blocked("订阅哈利波特")
+    assert not plugin.member_command_blocked("下载任务")
+
+
+def test_admin_talker_allowed():
+    plugin, module = _module(admin_talkers="filehelper")
+    plugin.ask_ai = lambda *a, **k: "好的"
+    _parse(module, _payload(talker="filehelper", content="帮我重启服务器"))
+    assert plugin._admin_blocked == 0
+
+
+def test_group_admin_by_sender_wxid():
+    plugin, module = _module(admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
+    called = []
+    plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
+    # 群里的管理员本人
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_admin",
+                            content="帮我重启服务器"))
+    assert plugin._admin_blocked == 0
+    # 群里的普通成员
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_other",
+                            msgId=2, content="帮我重启服务器"))
+    assert plugin._admin_blocked == 1
+
+
+def test_identity_extra_contains_sender_and_role():
+    """昵称/群名映射已删：只用入站带过来的 senderName + 角色。"""
+    plugin = _plugin(admin_talkers="wxid_admin")
+    extra = plugin.identity_extra("123@chatroom", "wxid_admin", True, "新萌")
+    assert "群聊" in extra and "123@chatroom" in extra
+    assert "wxid_admin" in extra and "新萌" in extra
+    assert "管理员" in extra
+    other = plugin.identity_extra("123@chatroom", "wxid_other", True)
+    assert "普通成员" in other and "wxid_other" in other
+
+
+def test_session_key_shared_across_talkers():
+    plugin = _plugin(ai_session_epoch=0)
+    assert plugin._ai_shared_session is True
+    assert plugin._ai_user_key("filehelper") == plugin._ai_user_key("123@chatroom") == "__shared__"

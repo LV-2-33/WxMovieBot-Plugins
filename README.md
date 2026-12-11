@@ -155,6 +155,41 @@ WxBridge 只有「请求 → 回复」一条通道（模块收到 `{"reply": ...
 | **宿主通知渠道** | 插件配置打开「走 MoviePilot 通知渠道」 | 你在 MoviePilot 里配好的通知渠道（微信 WxPusher / 企业微信 / Telegram / Bark / 自定义 Webhook…） |
 | **自建 Webhook** | 填「Webhook 地址」 | 任何能收 HTTP POST 的服务，body 固定为 `{"title","text","talker","plugin","ts"}`，`Content-Type: application/json; charset=utf-8`，中文原样发出（不转 `\uXXXX`） |
 
+### 通知类型可勾选（v2.3.0）
+
+照官方仓库 [jxxghp/MoviePilot-Plugins · iyuumsg](https://github.com/jxxghp/MoviePilot-Plugins/tree/main/plugins/iyuumsg)
+的做法，把「MoviePilot 通知推微信」拆成 开关 + 类型多选：
+
+```python
+# 选项由宿主枚举生成：title=中文值，value=枚举名
+for item in NotificationType:
+    MsgTypeOptions.append({"title": item.value, "value": item.name})
+
+# 表单项
+{"component": "VSelect", "props": {
+    "multiple": True, "chips": True, "model": "notify_types",
+    "label": "通知类型（不选 = 全部）", "items": MsgTypeOptions}}
+```
+
+收到的通知按枚举名比对，**不勾 = 全推**（保持老行为）：
+
+```python
+msg_type = msg_body.get("type")           # 宿主 v3 是 MessageType，v2 是 NotificationType
+if not allow_notify_type(msg_type):       # 配了类型才过滤
+    continue
+```
+
+几个实现细节：
+
+- **枚举名随版本变**：v2 / 老 v3 是 `NotificationType`，新 v3 改成 `MessageType`（成员名一致）。
+  取值顺序 `app.schemas.types.NotificationType` → `app.schemas.types.MessageType` →
+  `app.schemas.message.MessageType`，都取不到才退到内置的 9 个成员表，页面照样能开。
+- **比对同时看 `name` 和 `value`，并在中英文之间互转**：勾 `Organize` 或手改成 `整理入库` 都能命中。
+- **只管广播**：过滤挂在「没有微信 talker、走兜底会话」那条路上；带 `userid=wxid_…/xxx@chatroom`
+  的回复是对话反馈，任何类型都不拦。模块的 `post_message` 与 `EventType.NoticeMessage` 两条出站口共用同一判定。
+- **没类型也放行**（`mtype is None`）：宁可多推一条，别把命令反馈漏掉。
+- 状态页多一行：`MoviePilot 通知推微信：开（类型：资源下载、订阅）`，没勾显示「全部」。
+
 ### 对齐官方规范（v1.3.0）
 
 参照官方仓库 `jxxghp/MoviePilot-Plugins` 里的通知插件（`wxpushermsg`、`downloadmsg`、`emailmsg`、
@@ -234,6 +269,593 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 `app.schemas.types.NotificationType`），插件先带 `mtype` 试一次，报错就不带 `mtype` 再试一次，
 两次都失败才判失败——这样宿主换版本也不会让推送整体挂掉。
 
+## 3.8.0：配置页精简
+
+- **固定回复重写成多行编辑器**：一个 `VTextarea`，一行一条 `关键词 => 回复`，旁边一栏写清匹配规则
+  （包含匹配 / `re:` 正则 / 长关键词优先 / `\n` 换行 / `#` 注释 / 群里只在被 @ 时生效）。
+  删掉了原来「chips + 单行备用」两个控件的组合。
+- **删掉固定回复备用字段** `fixed_replies_line`（配置值仍兼容数组和字符串两种老格式）。
+- **删掉 SSE 通道**：`/wxbridge/stream`、`_sse_emit`、订阅者集合一起去掉，只留长轮询 `/wxbridge/poll`。
+  （AI 自己的 `stream` 是宿主 LLM 的流式响应，和这个通道无关，保留。）
+- **删掉用户昵称映射 / 群名映射**（`user_aliases`、`group_aliases`）：AI 身份说明里只用入站带的
+  `senderName` + 角色，不再维护映射表。
+- **删掉「微信侧不再走插件自己的 /inbox…」那条提示**。
+
+## 2.5.1：按审查清单修的一批
+
+| 类别 | 修了什么 |
+|---|---|
+| 并发（P0） | 桥状态读改写全程加 `RLock`（inbox 线程 / 事件线程 / 长轮询 ack 并发）；command id 改成 `c-<毫秒>-<锁内序号>`，同一毫秒并发也不撞 |
+| 重复出站（P0） | `_bridge_enqueue` 加 1.5 秒 `(talker, content)` 去重：NoticeMessage 与模块 `post_message` 两条路径撞车时只留一条 |
+| 队列边界（P0） | 满 50 条丢最旧时累计 `droppedCmds` 并打 warning，状态页可见（不再静默） |
+| 长轮询（P1） | 端点接 `Request`，客户端断开提前返回；异常也带 `data`；`ack` 截断 4000 字符；`since` 负值归零；磁盘重读 0.5s→1s |
+| SSE（P1） | queue/loop 改到 `async def _stream()` 里创建（原来 sync 端点里 `get_running_loop()` 恒失败）；emit 走 `call_soon_threadsafe`；去掉和 Starlette 抢 `receive` 的 `is_disconnected`；QueueFull 记日志 |
+| 线程池（P1） | `/inbox` 加 `Semaphore(4)` + 8 秒等待，满了回「消息有点多」，不再把宿主的 anyio 线程池占满 |
+| 输入校验（P1） | `/inbox` 与 `/wxbridge/send` 都按 `_RE_WECHAT_TALKER` 校验 talker；token 比较改 `hmac.compare_digest` |
+| 多 worker（P1） | 启动时检测 `API_WORKERS>1` 并告警；状态页返回 `apiWorkers` |
+| 性能/卫生（P2） | `last_incoming` 内存优先、30 秒才落盘；服务端会话开启时不再读写本地 AI 历史；`message_parser` 每请求日志降为 debug；删掉重复 docstring；`_bridge_payload` 不再修改传入 state |
+| 设置项 | **删掉「AI 端点」**：插件就在宿主进程里，端点固定 `127.0.0.1:<PORT>/api/v1/openai/v1/chat/completions`，做成配置只会让人以为能打远端 |
+
+## 长轮询（v2.5.0）：把 SSE 换成 GET
+
+SSE 在宿主这一层有两个先天问题：`@app.middleware("http")`（BaseHTTPMiddleware）不透传 disconnect；
+`_sse_loop` 在 sync 端点里 `asyncio.get_running_loop()` 必然抛异常被吞成 `None`，导致帧跨线程
+`put_nowait` 后事件循环不被唤醒（最多等到 25 秒 keepalive 那一拍）。所以主通道改成 **HTTP 长轮询**：
+
+```
+GET /api/v1/plugin/WxMovieBot/wxbridge/poll?since=<version>&wait=25&ack=c-1796896605,c-1796896701
+← {"success":true,"data":{... 与 /wxbridge/config 完全一致 ...}}
+```
+
+| 参数 | 含义 |
+|---|---|
+| `since` | 上次拿到的 `version`；远端 `version > since` 立刻返回 |
+| `wait` | 最多 hold 秒（1–30，默认 25）；没变更到点返回当前快照，不报错 |
+| `ack` | 上一轮**发送成功**的 command id，逗号分隔；幂等删除，重复传无副作用 |
+
+实现要点：
+
+- `async def` 端点（插件的 `get_api()` 走 `router.add_api_route`，支持协程函数），所以事件循环可用；
+- 循环里每 `0.2s` 看一次版本、每 `0.5s` 从 `get_data` 重读一次状态 —— **多 worker 也一致**，
+  不再有 SSE「推给本进程空订阅者」的问题；
+- ack 删除复用 [`_bridge_ack_ids()`](plugins.v3/wxmoviebot/__init__.py)，`/wxbridge/report` 也改用它；
+- `version` 回退（插件重装/状态被清）时，模块侧会跟着重置本地游标，否则 `since` 永远大于远端；
+- `/wxbridge/stream`（SSE）在 **3.8.0 已删除**；`/wxbridge/config`（短轮询）、`/wxbridge/report` 保留。
+
+模块侧对应配置（properties / prefs）：`channel=poll`（默认）或 `sse`，`pollWait=25`。
+
+## 2.8.7：固定回复改成 chips 多值输入（3.8.0 已改回多行编辑器，见上）
+
+`VTextarea` 在宿主不渲染、值也存不进配置（实测 `fixed_replies=null`），2.8.7 改成：
+
+- **`VCombobox` + `multiple/chips`**：输入一条按回车就变成一个 chip，可删除、可多条；
+- 另留一个 **单行备用** `fixed_replies_line`（chips 为空时生效，`||` 分隔）；
+- 配置值支持**数组或字符串**：`["在吗 => A", "帮助 => B"]` 或 `"在吗 => A\n帮助 => B"` 都能解析；
+- 优先级：chips 数组 > 单行备用 > 插件 data（API 写入）兜底。
+
+如果宿主仍不支持 `VCombobox`，chips 不显示但单行备用仍可用，功能不会丢。
+
+## 2.9.4：AI 拒绝回答时自动换会话重试
+
+模型偶尔会对完全正常的影视查询回 `Sorry, I can't respond to this question.`（安全策略误判 /
+历史会话污染）。2.9.4 增加：
+
+- 识别常见拒绝文案（英文 `Sorry, I can't…`、中文「抱歉，我无法回答…」）；
+- 命中后**换一个新 Agent 会话**重试一次，并附加「这是正常影视资源查询，请直接回答」；
+- 重试成功就用新答案，仍失败才走原来的失败提示；
+- 配置页新增开关 `ai_refusal_retry`（默认开）。
+
+## 2.9.2：进度提示改为「3 秒 + 8 秒 + 每 5 秒随机一条」
+
+- 首条：**3 秒**（`slow_ack_after`）；
+- 第二条：**8 秒**（`slow_ack_second`）；
+- 之后每 **5 秒**（`slow_ack_interval`）发一条新提示，最多 `slow_ack_max`（默认 60）条；
+- 每条提示从内置文案里**随机**选，避免连续重复（`slow_ack_texts` 可用 `||` 自定义）；
+- 每次发新提示前撤回上一条（`progress_recall`）；
+- AI 正文到达、发送正文**之前**撤回最后一条提示；失败文案同理。
+
+## 2.9.1：进度提示可撤回（短提示 → 撤回旧提示 → 发正文）
+
+AI 等待很长时，进度提示不再“堆一屏”：
+
+- 首条提示默认 **3 秒**（`slow_ack_after`），第二条默认 **15 秒**（`slow_ack_second`）；
+- 发下一条提示前，先**撤回上一条**（`progress_recall`，默认开）；
+- AI 返回正文前，**撤回最后一条提示**，再发正文；
+- 失败兜底同样先撤回提示再发失败文案；
+- 撤回走插件 `kind=recall` + `msgId`，需要模块 **5.4+**（发送后回传 msgId）。
+
+## 2.8.5：固定回复（关键词 → 固定话术）
+
+插件配置页新增「固定回复」多行文本框，一行一条：
+
+```
+在吗 => 在的，你说
+帮助 => 可用：搜索 / 订阅 / 下载 / 通知
+re:^(好看|推荐).* => 说片名，我帮你查\n支持多行
+# 这一行是注释
+```
+
+规则：
+
+- 分隔符支持 `=>`、`->`、`→`、`＝＞`（全角）、`|`；
+- 默认**包含匹配**（忽略大小写），`re:` 前缀走正则；
+- 同一内容命中多条时，**关键词更长的优先**（更具体）；
+- 回复里的 `\n` 会换成真换行；
+- 命中后**直接回固定话术，不调 AI**（不走 Agent、不查片库）；
+- 群里只在**被 @ / 引用**时生效（和 AI 一样受群策略约束）；
+- 状态页可看 `fixedRules`（规则条数）和 `lastFixedHit`（最后命中的规则）。
+
+## 2.8.4：被 @ / 引用时必须回答（和私聊一致）
+
+群聊 `smart` 策略之前对**所有**群消息都注入「默认别回，无关就输出 `<SKIP>`」，被 @ 也会被模型
+判成闲聊而沉默。2.8.4 改成三层：
+
+1. **提示词**：`at_hit`（@ 或引用机器人）时改注入 `_GROUP_AT_PROMPT` ——
+   「明确在叫你，必须给出回答，不要输出 `<SKIP>`」；私聊不注入任何沉默提示。
+2. **解析层兜底**：模型仍然输出 `<SKIP>` 时——
+   - 私聊 → 改写成「在的，你说。」
+   - 群里被 @/引用 → 同样改写成「在的，你说。」
+   - 群里没被叫 → 才真正静默。
+3. **失败兜底**：AI 超时/空回答 → 仍走 `_AI_FAILED_REPLY`（私聊和群 @ 都一定有一条回复）。
+
+所以「私聊必须回答」不是单靠提示词，而是**提示词 + 解析层改写 + 失败兜底**三件事一起保证；
+纯提示词永远无法保证模型不输出 `<SKIP>`。
+
+状态页新增 `lastAiText`（前 200 字），以后「AI 答了但没发」能直接看到内容。
+
+## 2.8.3：配置只在变化时下发
+
+之前每个 poll 响应都带完整配置（虽然只有 ~1KB），但语义上确实啰嗦。2.8.3 加 `configVersion`：
+
+- 插件每次加载 / 保存配置 → `configVersion + 1`（随 bridge 状态落库）；
+- 模块 poll 时带 `&cfg=<本地 configVersion>`；
+- 服务端：`cfg == configVersion` → **只回 version + commands**（精简）；
+  `cfg != configVersion` → 回完整配置（并立即返回，不再等 hold）；
+- 模块收到精简快照时只推进 version 游标、不动配置；收到完整配置才应用并保存 `configVersion`。
+
+效果：配置变更在下一次 poll **立刻**生效（顺带解决了“改完要等 25 秒”），平时每轮只有命令和版本号。
+
+## 2.8.2：手机侧参数改由插件下发
+
+模块设置页的保存链路在这台设备上依赖 LSPosed 远程 prefs（读不到）或 root 写 properties（exit=1），
+都不可靠。2.8.2 把**手机侧行为参数**搬到插件配置页，通过 `/wxbridge/config` 下发，模块 2.2 起直接应用：
+
+| 插件配置 | 下发字段 | 默认 |
+|---|---|---|
+| 手机通道 `bridge_channel` | `channel` | poll |
+| 长轮询 hold 秒 `bridge_poll_wait` | `pollWait` | 25 |
+| 发图等入库 ms `bridge_img_wait_ms` | `imgWaitMs` | 5000 |
+| 图入库后再等 ms `bridge_img_gap_ms` | `imgGapMs` | 1000 |
+| 原样转发 `bridge_forward_all` | `forwardAll` | true |
+| 本地丢弃回读 `bridge_drop_self` | `dropSelf` | true |
+| 手机 verbose `bridge_verbose` | `verbose` | false |
+
+模块 `applyConfig` 收到后立即生效并写回 properties（微信进程自己写自己有权限），**不依赖 root、不依赖远程 prefs**。
+模块设置页仍可本地保存，但状态页/插件配置才是权威；保存失败会在 Toast 里明说。
+
+## 2.8.1：通知海报兼容 `poster` 字段
+
+v3 的通知模型里有两个图字段：`image`（背景图）和 `poster`（独立媒体海报）。
+之前只读 `image`，有些订阅/入库通知只填 `poster` 时就会「TG 有图、微信只有文字」。
+
+2.8.1 起两个都认：`image or poster`（通知链路与模块 `post_message` 都已改）。
+另外这次的实例确认：**微信没图不是插件没发，是手机上的模块还停在 1.4**——
+1.4 不认 `kind=image`，命令被静默跳过；重启微信加载 1.5 后，日志立刻出现：
+
+```
+图片已缓存：…/wxbridge_img/img-….jpg（52409 字节）
+sendImg: Uj 已调用 talker=filehelper …
+MPClient 待发 [ OK ] filehelper ← [图片] https://image.tmdb.org/t/p/w500/…
+```
+
+## 2.8.0：发图片（海报 / 通知配图）
+
+队列里的 command 现在支持 `kind=image`，模块侧下载后走微信图片通道（`xa0.w.Uj`）发出：
+
+```json
+{"id":"c-…","talker":"filehelper","kind":"image",
+ "image":"https://img.example.com/poster.jpg","content":"","ts":1796…}
+```
+
+三种用法：
+
+1. **主动发**（需要 apikey）：
+   ```bash
+   curl -X POST "http://192.168.1.10:3001/api/v1/plugin/WxMovieBot/wxbridge/send" \
+     -H "X-API-KEY: <API_TOKEN>" -H "Content-Type: application/json" \
+     -d '{"talker":"filehelper","image":"https://img.example.com/poster.jpg","content":"海报来了"}'
+   ```
+   `image` 与 `content` 都给时：先图后文（两条命令）。
+2. **通知带图**：配置页「通知带图（海报）」`notify_images`（默认开）——入库/下载通知的
+   `image` 字段会先发一张图，再发文本；想只发文字就关掉。
+3. **模块协议**：`kind` 缺省为 `text`；`image` 可以是 `http(s)://`，也可以是手机上的绝对路径。
+
+模块 1.5 的行为：
+
+- `http(s)` 图片先下载到 `/data/user/0/com.tencent.mm/cache/wxbridge_img/`，单张上限 15MB，
+  失败/超限只记日志、不重试（下一轮队列里还在，会再试）；
+- 发送走 `MsgSender.sendImg`（`xa0.w.Uj`），与文本通道一样用 `MPClient 待发 [ OK/FAIL ]` 记录；
+- 缓存按 24 小时清理，不会无限涨。
+
+## 2.7.6：下载通知的链接也一起清
+
+下载通知的链接往往不是独立的 `link` 字段，而是藏在正文里（`下载地址：https://…`、
+`已下载 [查看详情](https://…)`），2.7.5 只处理「纯链接行/结尾链接」会漏。2.7.6 把
+通知清洗加严（仍然只作用于通知，AI 回答不动）：
+
+- markdown 链接 `[文字](url)` → **整段删掉**（不是保留文字）；
+- 任意位置的裸 URL（`http(s)://…`，含 `<…>` 包裹）→ 删掉；
+- 删完 URL 后悬空的标签行（`详情：` / `下载地址：` / `查看详情` / `链接`）→ 删掉；
+- 收干净行尾空白与只剩标点的空行。
+
+效果：
+
+```
+无敌破坏王2 下载完成，共 1 个文件
+大小 5.46G
+```
+
+## 2.7.5：通知里去掉链接
+
+入库/下载通知常带一条详情页链接（`https://mp.example.com:3001/#/history`），微信里既点不开也没用。2.7.5 起：
+
+- 配置页新增 **「通知里去掉链接（详情页 URL）」**（`notify_strip_link`，默认开）；
+- 打开时：`Notification.link` 字段直接丢弃；正文里的**纯链接行**和**结尾链接**也一并剥掉；
+- 只作用于通知（`EventType.NoticeMessage` 与模块 `post_message`），**AI 回答不动**；
+- 想保留链接关掉开关即可。
+
+效果：
+
+```
+羞耻 (2015) S01 E00-E11 已入库
+类型：电视剧，类别：未分类，质量：WEBRip 1080p，共12个文件，大小：5.46G
+```
+
+## 2.7.4：长任务的第二次提示
+
+按你的要求，每轮最多两条进度：首条（工具事件或 10 秒兜底）+ **60 秒再来一句**。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `slow_ack_after` | 10 秒 | 首条进度（0=关） |
+| `progress_on_tool` | 开 | 工具一调用就发首条 |
+| `slow_ack_text` | `正在查询…（已 {elapsed} 秒）` | 首条文案 |
+| `slow_ack_second` | 60 秒 | 第二次提示（0=关；必须大于首条等待） |
+| `slow_ack_second_text` | `还在查，快好了…（已 {elapsed} 秒）` | 第二次文案 |
+
+两条都只在私聊、以及群里被 **@/引用** 时发；AI 提前答完会取消定时器，不会“答完还冒提示”。
+
+实测 132 秒的任务现在会看到：
+
+```
+10s   正在查询…（已 10 秒）
+60s   还在查，快好了…（已 60 秒）
+132s  82个资源，我抓几个做种高、带中字的版本给你……
+```
+
+## 2.7.3：/inbox 立即返回，AI 放后台
+
+之前 `/wxbridge/inbox` 是**同步**处理：请求要等 AI 跑完（20~90 秒）才返回。
+手机侧一旦连接抖动，这条 HTTP 就挂在那里，最后 `Software caused connection abort`，
+消息看起来“没发出去”（日志里 01:55:34 收消息、01:56:49 才推成功就是这么来的）。
+
+2.7.3 改成：
+
+- **入口只校验 + 入队**，立刻回 `{"reply":"","queued":true}`（毫秒级）；
+- 解析、AI、`MessageChain` 全放到后台线程 `wxbridge-inbox`，用信号量限制并发；
+- 后台失败只记日志，不影响已经返回的 HTTP；
+- 模块 1.4 把读超时从 120s 降到 30s（连接坏了更快失败重试）。
+
+效果：手机推一条消息 **几十毫秒**完成，不再有“推不上去导致丢消息”；AI 再慢也只是
+晚点把答案放进队列，由长轮询取走。
+
+## 2.7.2：入站去重（配合模块重试）
+
+模块 1.3 会给入站推送加 3 次重试（1s/3s 退避），网络抖动时同一条消息可能到两次。
+2.7.2 按 `talker + msgId + 内容哈希` 去重（10 分钟窗口、最多 2000 条），重复投递只处理一次：
+
+```
+重复投递，忽略：talker=wxid_… msgId=1796924773000
+```
+
+## 2.7.1：真实进度 + 只发一条（1 和 2 合并）
+
+2.7.0 的「每 15 秒一条」会刷屏；真正的优雅是**一条进度**，而且由 Agent 的真实动作触发：
+
+- 流式读取时识别 Agent 的进度片段（`（查询了 N 个技能说明）`、`（执行了 …）`）；
+- 第一次出现就立刻发 **一条**「正在查询…（已 N 秒）」；
+- 之后同一轮**不再发**（不需要撤回、不需要刷屏）；
+- 如果 10 秒内没有任何工具事件（比如纯闲聊型回答），用 `slow_ack_after` 兜底发这一条；
+- AI 答完立刻收尾，未发出的定时器取消。
+
+配置变成三项：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `slow_ack_after` | 10 秒 | 没有工具事件时的兜底；0 = 只靠事件 |
+| `progress_on_tool` | 开 | 工具一调用就提示（真实进度） |
+| `slow_ack_text` | `正在查询…（已 {elapsed} 秒）` | 文案模板 |
+
+为什么不用「撤回重发」：微信撤回要走 `NetScene`/`op3.c` 那条私有链路，没真机验证前风险太高；
+而**每轮只发一条**已经达到「聊天里不堆进度条」的效果，且零风险。以后真要「同一条不断更新」，
+再给模块加 recall 能力即可。
+
+## 2.7.0：把「慢响应提示」改成周期进度（撤掉工具预算）
+
+2.6.9 的「最多 2 次工具搜索」按你的要求**撤掉了**，system prompt 恢复原样。改成**周期进度提示**：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `slow_ack_after` | 10 秒 | 第一次提示前等多久；0 = 关 |
+| `slow_ack_interval` | 15 秒 | 之后每隔多久再来一条 |
+| `slow_ack_max` | 3 | 最多发几条（含第一条） |
+| `slow_ack_text` | `正在查询…（已 {elapsed} 秒）` | 支持 `{elapsed}` 占位 |
+
+效果（AI 跑 70 秒）：
+
+```
+你：法国版 SKAM 有吗
+10s  机器人：正在查询…（已 10 秒）
+25s  机器人：正在查询…（已 25 秒）
+40s  机器人：正在查询…（已 40 秒）
+70s  机器人：法国版确实没有……
+```
+
+- 只在私聊、以及群里**被 @/引用**时提示；闲聊不打扰；
+- 同一轮只发到 `slow_ack_max` 为止；AI 提前答完会立刻停（`stop_progress`）；
+- 出站去重窗口 1.5 秒，文案里带 `{elapsed}` 所以不会互相吞掉；
+- 超时/截断逻辑仍按 2.6.7：剥 Agent 进度行、半句不发。
+
+## 2.6.9（已撤回）：给 Agent 一个「工具预算」
+
+你贴的日志里，**传输已经不慢了**：
+
+```
+01:27:45.391 sendTextSync → …
+01:27:45.408 MPClient 待发 [ OK ]      ← 17ms
+```
+
+慢在 AI 本身：2 分 16 秒，而回答自己交代了原因 —— “媒体ID、SKAM France、SKAM France S01、
+羞耻 法国版、SKAM France Saison，最后又全站泛搜「羞耻」逐条核对了 33 条结果”。
+这是一次请求里跑了十几次工具搜索，宿主 Agent 是串行执行的，时间就是这么堆出来的。
+
+2.6.9 在 system prompt 里加了硬约束：
+
+> 查片/查库时**最多调用 2 次工具搜索**：先按原名（可带年份）搜一次，搜不到就直接说没有；
+> 不要反复换关键词，不要全站泛扫，不要为了让答案更全而做多余的工具调用。
+
+同时状态页新增 `lastAiElapsed` / `lastAiChars`，不用翻日志就能看上次 AI 花了多久、答了多少字。
+
+### 还能从哪儿压时间（宿主侧，插件管不到）
+
+1. **换更快的模型**：MoviePilot 设置 → 智能助手 → `LLM_MODEL`（DeepSeek 满血 vs 快速版差一倍）；
+2. **减工具**：宿主「智能助手」里关掉不用的 Skill/工具，工具目录越小，Agent 决策越快；
+3. **限迭代**：如果宿主有 `AGENT_MAX_ITERATIONS` 一类配置，压到 3~5；
+4. **看宿主日志**确认是不是工具在打转：
+   ```bash
+   docker logs --since 10m moviepilot | grep -iE "agent|tool|llm|openai|moviepilot_api" | tail -80
+   ```
+   数一下一次提问里 `tool`/`moviepilot_api` 出现多少次，就知道该压哪。
+
+### 超时与完整性
+
+`ai_timeout` 现在是 90 秒。如果这次实际跑了 136 秒，插件日志里应该能看到
+`AI 到达超时上限` —— 那意味着你收到的答案可能是**截断版**（2.6.7 会剥进度行、截断尾巴按失败处理）。
+要么把 `ai_timeout` 提到 150（等更久但更完整），要么靠上面的办法把耗时压到 90 以内。
+
+## 2.6.8：慢响应提示（别让人以为 AI 死了）
+
+Agent 带工具跑 70s+ 是常态，微信里 70 秒没有任何反馈，谁都会以为挂了。2.6.8 加一个「慢响应提示」：
+
+- 默认 **5 秒**没答完，先回一句 `收到，正在查，稍等一下…`（`slow_ack_after=0` 关掉）；
+- 同一轮只提示一次；AI 按时答完则不会出现；
+- 私聊总是提示；群里只有 **被 @/引用** 的那条才提示（闲聊不打扰）；
+- 提示文案可改（`slow_ack_text`）。
+
+配置页新增两项：**慢响应提示（秒）**、**慢响应提示文案**。
+
+另外提醒：`01:10:06` 入队 → `01:12:47` 才发出来（161 秒），这个不是 AI 慢，是**模块轮询线程当时死了**
+（1.2 已修：单轮异常不再退出线程）。升级后正常应在 1 秒内发出，最长不超过一个 hold（25 秒）。
+
+## 2.6.7：别把 Agent 的进度行和半截回答发出去
+
+日志里那条 `AI 回答 363 字 / 73.8s` 有两个问题：
+
+1. **73.8s 超过了旧默认 45s**：`_read_sse_lines` 到点就 break，拿到的是**流到一半的内容**
+   （你看到的 `（查询了 1 个技能说明）…（执行了 ` 就是截断点），这类半截话发到微信只会更迷惑；
+2. Agent 会把工具进度（`（查询了 N 个技能说明）`、`（执行了 …）`）混进正文，
+   以前原样透传，发出来像乱码。
+
+2.6.7 的处理：
+
+- 默认 `ai_timeout` 45 → **90 秒**（Agent 带工具实测 70s+）；
+- 新增 `strip_agent_status()`：按行剥掉 `（查询/执行/调用/使用/读取/搜索…）` 进度行，
+  以及**未闭合的进度尾巴**（`（执行了 `）；
+- `_looks_unfinished()`：结尾停在 `（ : ： ， 、 …` 上视为截断，**按失败处理**（不发这条），
+  由上层回「AI 这次没答上来」提示，而不是发半句话；
+- 日志会写 `AI 到达超时上限（…）` / `AI 回答不完整，按失败处理：timeout-partial(…)`。
+
+另外模块 1.2 修了两个会“消息永远发不出”的隐患：`pollLoop` 单轮异常现在被 catch（以前一次坏快照
+就能让轮询线程退出，之后所有待发消息永远拉不到），`BotClient` 读超时 60s → 120s（比 AI 的 90s 长）。
+
+## 2.6.6：系统通知可以发到多个会话
+
+「系统通知发到哪个会话」原来是单值，只能 `filehelper` 或一个群。2.6.6 起支持**逗号分隔多个**：
+
+```
+filehelper, wxid_abc, 48354422284@chatroom
+```
+
+- 广播通知（`userid` 为空）会**逐个入队**，每个会话一条；用户回复（带 `userid`）仍然只回原会话；
+- 每一项都过 `_RE_WECHAT_TALKER` 校验，不合法（昵称、空格串）会被忽略并告警；
+- 全不合法时落点为空（通知不发），默认值仍是 `filehelper`；
+- 去重按 `(talker, content)`，多落点互不影响；状态页返回 `notifyTalkers`。
+
+## 2.6.5：引用回复（type=49）也能触发
+
+微信的「引用回复」是 `type=49` 的 appmsg，整段 XML 在 `content` 里（模块 `M1()` 原样带走）。
+以前它被 `nontext` 策略当非文本丢掉；2.6.5 起：
+
+- 带 `<refermsg>` 的 49 **不算非文本**，正常进流程；
+- 正文取 `<title>`（这次真正说的话），引用原文取 `<refermsg><content>`；
+- **判断“引用的是不是机器人”**：模块 0.9 新增 `selfWxid`（`x0()`），服务端比
+  `refermsg/chatusr == selfWxid` 即精确命中；拿不到时退回「和最近回复相似」的兜底；
+- `at` 策略下，**引用机器人的消息 = 在叫它**，即使没有 @ 也会回；
+- `smart` 策略下，引用原文会作为上下文加进提示，让 AI 看懂“他在回我哪句”；
+- 没有 `<refermsg>` 的 49（链接/文件/小程序）仍然按非文本忽略。
+
+日志示例：
+
+```
+入站消息 talker=123@chatroom type=49 isSelf=0 sender='' quote_from='wxid_bot' content='SKAM 还有吗'
+```
+
+## 2.6.4：群聊优雅触发（smart / at / all）
+
+2.4.0 取消了「群消息必须 @ 我」的门槛，结果群里每句话都进 AI，无关闲聊也会接。2.6.4 把
+触发权做成三档策略（配置页「群聊策略」）：
+
+| 策略 | 行为 | 适合 |
+|---|---|---|
+| `smart`（默认） | 照常问 AI，但 system 里加一段：*只有 @你 / 点名 / 问片库订阅下载站点才回，其余只输出 `<SKIP>`*。模型回 `<SKIP>` 就不发消息 | 想让 AI 偶尔接话，但别刷屏 |
+| `at` | **只有被 @（或点名命中 `group_at_names`）才进 AI**，其它群消息直接静默 | 群很吵，只要有人叫才干活 |
+| `all` | 全部进 AI（旧行为） | 私有小群 |
+
+配套两个细节：
+
+- **点名识别**：用模块给的 `atText` / `rawContent`，`group_at_names` 留空 = 任意 `@`（含 `@所有人`）都算叫你；
+- **群冷却**（`group_cooldown`，默认 8 秒）：刚在群里回过，短时间内不再接话；被 @ 时无视冷却。
+  这样有人连续聊天时，AI 不会一句接一句。
+
+日志里能看到判定结果：
+
+```
+群聊判定无需回复（<SKIP>）：talker=… content='中午吃啥'
+群聊未被 @，静默：talker=… content='随便聊聊'
+群聊冷却中，静默：talker=…
+```
+
+成本提示：`smart` 仍会为每条群消息调用一次 AI（只是可能不回）；想省调用就选 `at`。
+
+## 2.6.3：把「入站原文」和「发给 AI 的请求」打进日志
+
+之前日志里只有 `AI 请求：talker=… 带 0 轮上下文`，看不到内容，原因是：
+
+- `message_parser` 的每请求日志在 2.5.1 被降到了 `debug`；
+- `ask_ai` 只记 talker 和轮数，正文一个字都不打（降噪 + 隐私）。
+
+2.6.3 补上两条 `INFO`：
+
+```
+入站消息 talker=wxid_… type=1 isSelf=0 sender='' content='SKAM 订阅还有吗'
+AI 请求：talker=wxid_… user=wxid_…#1 system=126字 本地历史=0轮 本轮='SKAM 订阅还有吗'
+```
+
+需要看**完整请求体**（含 system / messages 全文）时，配置页打开
+**「记录 AI 完整请求体（排查用，含聊天内容）」**（`ai_log_payload`，默认关），日志会多一行：
+
+```
+AI 请求体：{"model":"moviepilot-agent","user":"wxid_…#1","messages":[…],"stream":true}
+```
+
+注意：插件发的是 OpenAI 格式；宿主 `build_prompt()` 收到后会改写成
+「系统要求：…\n\n当前用户消息：…」再交给 Agent（服务端会话开启时**不带**本地历史）。
+所以 AI 真正看到的就是「我们的 system 提示 + 这一条微信原文」，再加宿主自己的
+Agent 提示/工具/记忆。
+
+## 2.6.2：同会话按顺序答，过期的回答直接丢
+
+你贴的日志里真正的问题不是记忆，是**乱序**：
+
+```
+00:08:43 AI 回答 137 字 / 35.9s   ← 这条请求其实 00:08:07 就发出了
+00:08:42 AI 回答   9 字 /  8.2s
+00:08:46 AI 回答 101 字 /  3.9s
+```
+
+`/inbox` 允许 4 个请求并发，同一个 talker 的多条消息会同时在跑；慢的那条 36 秒后才回来，
+看起来就像「突然回复很久以前的问题」。2.6.2 在 AI 分支加了两件事：
+
+- **同会话串行**：每个 talker 一把锁，上一条答完才处理下一条（`begin_turn / talker_lock`）；
+- **过期丢弃**：拿锁前先记一个 `seq`；答完发现期间又来了新消息（`is_stale_turn`），
+  这条回答不再发出去，只记日志 `回答已过期（期间有新消息），丢弃`。
+
+配置页新增开关 **「同会话按顺序答（过期回答丢弃）」**（`order_guard`，默认开）。
+关掉就退回并发（不推荐，除非你确定 Agent 很快）。
+
+顺带说明日志里那两句：
+
+- `我在，你想问什么？` 是 2.6.1 加的 prompt 兜底句（模型判断「用户消息像自己上一轮的话」时才会说），
+  说明当时那条入站仍然像回读；配合同步升级模块 0.7 的 `dropSelf` 才会彻底消失；
+- `我是 MoviePilot 的智能助手…` 是对**更早那条「你是谁」**的迟到回答，不是新记忆。
+
+## 2.6.1：再加一道「相似度回读」保护
+
+2.6.0 之后仍可能复读，只剩两种可能：**模块还是旧版**（没有 `dropSelf`），或者回读被微信
+加上了 `wxid_xxx:` / `@昵称` / 标点，**精确匹配失败**。2.6.1 补的是后者：
+
+- 记住每个会话最近 12 条「我们说过的话」（10 分钟 TTL）；
+- 入站先归一化（去 `@前缀`、`wxid_xxx:` 前缀、空白、标点，只留字母数字汉字），
+  再做「完全相同」或「短句完整包含在长句里且占比 ≥85%」判定；
+- 命中就按 `mirror` 忽略，计入状态页的忽略计数，日志会写
+  `入站内容与本会话最近的回复高度相似，按回读忽略`；
+- 配置页新增开关 **「回读相似度保护（防复读）」**（`mirror_guard`，默认开）；
+- System prompt 也加了一句：如果用户消息和上一轮回复几乎一样，别复读，只回「我在，你想问什么？」。
+
+至此四道防线：模块 `dropSelf`（精确、手机侧）→ 插件 `botEcho/self` 硬拦截 → 插件相似度 `mirror`
+→ prompt 兜底。任一道生效都不会让 AI 把自己的话当用户输入。
+
+## 2.6.0：修「AI 复读自己的话 / 翻旧账」
+
+两个根因，各修一处：
+
+1. **回读污染**：模块把服务端发出去、又被微信回读的回复当成入站消息转发过来。
+   插件侧「入站忽略」一旦被清空（或旧配置没有这个键），AI 就会把「自己刚说的话」当用户输入，
+   于是复读、翻旧账、越聊越乱。
+   - 插件：`botEcho` / `isSelf` 改成**硬拦截**，不受 `ingress_skip` 影响（[`ingress_reason`](plugins.v3/wxmoviebot/__init__.py)）。
+   - 模块：WxBridge 0.7 新增 `dropSelf=true`（默认开），自己发的 + 机器人回读在手机侧直接丢弃，不再依赖服务端配置。
+2. **宿主 Agent 会话太长/被污染**：`payload.user = talker` 会一直复用同一个 session，
+   旧记忆（包括以前被污染的那些轮）永远带着。
+   新增设置 **「AI 会话版本」**（`ai_session_epoch`）：+1 就换 `user = talker#N`，
+   宿主把它当新会话，旧记忆立刻甩掉；不想清就保持 0。
+
+## 入站策略：模块全转发，服务器判断（v2.4.1）
+
+WxBridge 0.4 改了职责边界：**手机端不再决定「这条不推」**。收到的消息一律原样 POST 过来，
+判断依据放在 `flags` 里；回不回、忽略哪种，全在插件这边用「入站忽略」多选决定。
+
+```json
+{"talker":"filehelper","sender":"","content":"你好","rawContent":"你好",
+ "atText":"","type":1,"isGroup":false,"isSelf":0,"msgId":17968...
+ "bridge":"WxBridge/0.4","forwardMode":"all",
+ "flags":{"botEcho":false,"nonText":false,"unlisted":false,
+          "selfSent":false,"throttled":false,"recentCount":1,"localCommand":false}}
+```
+
+插件侧对应的判断（[`message_parser`](plugins.v3/wxmoviebot/__init__.py) → `ingress_reason()`）：
+
+| 勾选项 | 命中条件 | 默认 |
+|---|---|---|
+| `echo` 机器人回复被回读 | `flags.botEcho` | ✅ |
+| `self` 本机发出的消息 | `isSelf=1` 或 `flags.selfSent` | ✅ |
+| `command` 模块本地指令 | `flags.localCommand` 或正文以 `/wx` 开头 | ✅ |
+| `nontext` 非文本、非名片 | `flags.nonText` 或 `type ∉ {1,42}` 且无 `cardUser` | ✅ |
+| `unlisted` 白名单外的会话 | `flags.unlisted` | ✅ |
+| `throttled` 模块标记的刷屏 | `flags.throttled`（60 秒 > 12 条） | ⬜ |
+
+要点：
+
+- 默认勾选前五项 = 和 0.3 的本地过滤效果一致，只是**判决搬到了服务器**，日志能看到
+  `入站消息按服务器策略忽略：echo …`。
+- **回读 / 本机发出的消息是硬拦截**（不看清单、不可取消勾选）：清空清单只会放开
+  「本地指令 / 非文本 / 白名单外 / 刷屏」，`botEcho` 与 `isSelf` 永远不进 AI ——
+  这两类会造成 AI 把自己的话当用户输入，表现为复读、翻旧账、自激。
+  模块侧还有第二道保险 `dropSelf=true`（默认开），两边各拦一次。
+- 模块 `/wx …` 本机指令仍然会执行（那是模块自己的调试口），只是执行完照样转发过来，
+  由 `command` 开关决定要不要让服务器看见。
+- 状态页多一行：`入站忽略（服务器判断）：echo、self、command、nontext、unlisted　已忽略 3 条`。
+- 模块侧对应开关 `forwardAll`（默认 `true`），关掉就退回 0.3 的本地丢消息，用于回滚。
+
 ## AI 优先（v1.4.0）
 
 自然语言先问 MoviePilot 内建的「智能助手」（Agent），答不上再退回原来的关键词指令。
@@ -284,8 +906,13 @@ POST /api/v1/openai/v1/chat/completions   Bearer <API_TOKEN>
 | `ai_first` | `true` | AI 优先总开关；关掉就完全走关键词 |
 | `ai_timeout` | `20` | 一次问 AI 的总超时（秒，3–120）。**注意**：WxBridge 的 `BotClient` 读超时是 15s（`src/main/java/com/yg/wxbridge/BotClient.java:132`），想让 AI 答长问题要么把 `aiTimeout` 调到 ≤12，要么把模块那边抬到 ≥40 |
 | `ai_history` | `6` | 每个 talker 保留最近几轮上下文（0 = 不带），存在插件数据里，按 talker 隔离 |
-| `ai_model` | `moviepilot-agent` | 模型名（宿主 OpenAI 兼容层只认这个） |
-| `ai_base_url` | 空 | 空 = 打本机 MoviePilot（`127.0.0.1:<PORT>`，插件就在 MP 进程里，凭证用宿主自己的 `API_TOKEN`）；填了就打远端 |
+| ~~`ai_model`~~ | — | **已移除**（v2.3.0）。宿主 `/api/v1/openai/v1/chat/completions` 的 `model`
+ 是写死的 `MODEL_ID = "moviepilot-agent"`，不参与任何分发，响应也一律回写这个名字 ——
+  做成设置项只会误导。要换「大脑」去 MoviePilot 的「设置 → 智能助手」改 `LLM_MODEL`。 |
+| `notify_types` | `[]` | 通知类型多选（空 = 全部）。照 `MoviePilot-Plugins` 的 IYUU 消息通知做法，
+  选项由宿主枚举生成、存枚举名（`Download`/`Organize`/`Subscribe`/`SiteMessage`/
+  `MediaServer`/`Manual`/`Plugin`/`Agent`/`Other`）。只过滤「系统通知 → 微信」这条广播路径，
+  会话内回复不受影响 |
 | `media_accounts` | 空 | 名片识别用的媒体账号（wxid/昵称，逗号分隔） |
 
 ### 什么不进 AI
@@ -372,7 +999,7 @@ WxBridge 推 `type=42` 的名片，线上原样长这样（另一个 agent 在�
 ```
 WxBridge（微信进程）                       MoviePilot 插件
   ├─ 每 syncInterval 秒 ──GET /wxbridge/config──▶  {version, enabled, autoReply,
-  │                                                 whitelist, groupAtOnly, atNames,
+  │                                                 whitelist, groupAtOnly(恒 false),
   │                                                 aiFirst, commands[]}
   ├─ version 变大 → 写 properties + 热重载配置
   ├─ 逐条发 commands，按结果分组
@@ -384,7 +1011,7 @@ WxBridge（微信进程）                       MoviePilot 插件
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/api/v1/plugin/WxMovieBot/wxbridge/config` | WxBridge 轮询：配置 + 待发队列 |
-| POST | `/api/v1/plugin/WxMovieBot/wxbridge/config` | 改配置（`enabled/autoReply/whitelist/groupAtOnly/atNames/aiFirst`），`version += 1` |
+| POST | `/api/v1/plugin/WxMovieBot/wxbridge/config` | 改配置（`enabled/autoReply/whitelist/aiFirst`），`version += 1` |
 | POST | `/api/v1/plugin/WxMovieBot/wxbridge/report` | 发送结果回报，插件据此清队列 |
 | GET | `/api/v1/plugin/WxMovieBot/wxbridge/status` | 版本、待发条数、最近回报时间、消息统计 |
 | POST | `/api/v1/plugin/WxMovieBot/wxbridge/send` | `{"talker","content"}` → 生成一条 command 等模块来拉 |
@@ -395,10 +1022,12 @@ WxBridge（微信进程）                       MoviePilot 插件
 ```json
 {"success": true,
  "data": {"version": 3, "enabled": true, "autoReply": true, "whitelist": "",
-          "groupAtOnly": true, "atNames": "あ", "aiFirst": true,
+          "groupAtOnly": false, "aiFirst": true,
           "commands": [{"id":"c-1796896605","talker":"filehelper","content":"今晚有什么新片","ts":1796896605000}]}}
 ```
 
+- **群聊不再要求 @（v2.4.0）**：`groupAtOnly` 常量下发 `false`、`atNames` 不再下发；
+  插件自己也不再看 `atText`，群里任何消息都进 AI / 命令。
 - `version` **单调递增**：`POST /wxbridge/config`、`POST /wxbridge/send`、`POST /wxbridge/reload` 都会 +1；
   模块只在变大时应用，避免每 60 秒重写 properties。
 - `commands` 最多 **50** 条，超了丢最老的（模块长时间不在线也不会把队列堆爆）。
@@ -410,7 +1039,7 @@ WxBridge（微信进程）                       MoviePilot 插件
 {"version":3,
  "sent":[{"id":"c-1796896605","ok":true}],
  "failed":[{"id":"c-1796896701","ok":false,"error":"no account scope"}],
- "stats":{"handled":1345,"lastMsgTs":1796896700000,"groupAtOnly":true}}
+ "stats":{"handled":1345,"lastMsgTs":1796896700000,"groupAtOnly":false}}
 → {"success":true,"data":{"removed":2,"pending":0,"version":3}}
 ```
 
