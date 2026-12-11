@@ -1434,8 +1434,9 @@ class EmbySignup:
             logger.error(f"[EmbySignup] 命令 {action} 处理异常：{error!r}")
             texts = ["Emby 账号命令出错了，稍后再试；一直这样就把日志里 [EmbySignup] 那段发给管理员。"]
             self._last_result = f"{action}: 异常 {error!r}"
-        for text in texts:
-            self.send(talker, text)
+        body = "\n".join(t for t in texts if t)
+        if body:
+            self.send(talker, body)
         logger.info(f"[EmbySignup] 命令 {action} · {wxid} · {talker} · 结果 {self._last_result or '已回'}")
         return True
 
@@ -1792,8 +1793,8 @@ class EmbySignup:
         if not rec:
             return ["📗 你还没绑定 Emby 账号。\n"
                     "发 /注册 用户名 开个新号，或 /绑定 用户名 绑定已有的。"]
-        return [f"📗 你绑定的是：{rec.get('emby_username') or '?'}",
-                f"状态：{self._state_text(rec)}"]
+        return ["\n".join([f"📗 你绑定的是：{rec.get('emby_username') or '?'}",
+                            f"状态：{self._state_text(rec)}"])]
 
     def list_users(self, is_admin: bool) -> List[str]:
         if not is_admin:
@@ -2083,7 +2084,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.1"
+    plugin_version = "3.9.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

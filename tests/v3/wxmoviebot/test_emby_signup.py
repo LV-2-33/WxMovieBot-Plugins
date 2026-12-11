@@ -837,3 +837,22 @@ def test_user_list_does_not_count_standalone_as_bound():
     text = _reply(plugin)
     assert "已绑定 0" in text and "未绑定 1" in text
     assert "1. 老账号" in text
+
+
+def test_my_account_sends_one_message_only():
+    """/我的账号 以前把「绑定的是」「状态」拆成两条入队，微信里就是连发两条。"""
+    plugin, module, signup, fake = _with_fake()
+    _seed(signup, wxid="wxid_a", username="张三", rotate_at=time.time() + 120)
+    _parse(module, _payload(talker="wxid_a", content="/我的账号"))
+    replies = _replies(plugin)
+    assert len(replies) == 1
+    assert "你绑定的是：张三" in replies[0] and "状态：" in replies[0]
+
+
+def test_every_single_command_reply_is_one_message():
+    """除了一行超长要切条，一条命令只该出一条微信消息。"""
+    plugin, module, signup, fake = _with_fake(users=[{"Id": "u1", "Name": "张三"}])
+    for content in ("/菜单", "/我的账号", "/注册 李四", "/绑定 张三", "/解绑", "/用户列表"):
+        plugin._bridge.setdefault("cmds", []).clear()
+        _parse(module, _payload(talker="wxid_a", msgId=hash(content) & 0xFFFF, content=content))
+        assert len(_replies(plugin)) == 1, content
