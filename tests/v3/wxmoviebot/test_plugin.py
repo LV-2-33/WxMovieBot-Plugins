@@ -262,6 +262,21 @@ def test_plain_text_truncates():
     assert "已截断" in out
 
 
+def test_plain_text_truncates_on_line_boundary():
+    """3.9.7：超长时在最后一个换行/句末截，别把一句话切半。"""
+    text = "\n".join(["第一段讲的是这部片的年份和画质情况" for _ in range(30)])
+    out = WxMovieBotRef._plain_text(text, 120)
+    body = out.split("\n…（内容较长")[0]
+    assert len(body) <= 120
+    assert body.split("\n")[-1].endswith("情况")     # 整行收尾，不是半句
+    assert "已截断" in out
+
+
+def test_default_text_limit_is_1500():
+    assert WxMovieBotRef._plain_text("啊" * 1600).count("已截断") == 1
+    assert len(WxMovieBotRef._plain_text("啊" * 1400)) == 1400
+
+
 # ---------------------------------------------------------------- 判定
 
 def test_looks_like_title():
@@ -1130,6 +1145,15 @@ def test_notify_single_talker_still_works():
 
 
 # ---------------------------------------------------------------- Agent 进度行 / 半截回答
+
+def test_agent_status_lines_are_stripped_extra_verbs():
+    """3.9.7：进度行的动词补全，别只认「查询/执行」。"""
+    strip = WxMovieBotRef.strip_agent_status
+    for line in ("（正在获取片库信息）", "（检索中）", "（加载了 3 个条目）",
+                 "（解析了 1 个页面）", "（准备工具调用）"):
+        assert "（" not in strip(line + "\n正文"), line
+    assert "（共 3 条结果）" == strip("（共 3 条结果）")
+
 
 def test_agent_status_lines_are_stripped():
     plugin = _plugin()
@@ -2019,3 +2043,17 @@ def test_session_key_shared_across_talkers():
     plugin = _plugin(ai_session_epoch=0)
     assert plugin._ai_shared_session is True
     assert plugin._ai_user_key("filehelper") == plugin._ai_user_key("123@chatroom") == "__shared__"
+
+
+def test_system_prompt_has_current_time_and_no_fabrication_clause():
+    """3.9.7：system 里带当前时间，并明确「查不到就说没查到，不要编」。"""
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [GOOD])
+    plugin.ask_ai("filehelper", "这周更新了什么",
+                  extra_system="[当前会话身份]\n会话类型：私聊")
+    system = calls[0]["messages"][0]["content"]
+    assert "[当前时间]" in system and "星期" in system
+    assert "不要编" in system and "没发生的结果" in system
+    # 时间行和身份段都在，顺序是「固定段 → 时间 → 追加段」
+    assert system.index("[当前时间]") < system.index("[当前会话身份]")

@@ -275,6 +275,8 @@ _AI_SYSTEM_PROMPT = (
     "用简体中文，直接给结论；不要用 Markdown 表格、代码块、标题或 ** 粗体，"
     "需要列点就用「· 」。默认 300 字以内，除非用户明确要求详细。"
     "需要片库/站点/订阅/下载信息时，直接用 MoviePilot 的工具去查，不要猜。"
+    "片名、年份、评分、画质、链接、订阅 ID 这类事实必须来自工具返回；"
+    "查不到就照实说没查到，不要编，也不要说「已订阅/已下载」这种没发生的结果。"
     "如果用户消息和你上一轮的回复几乎一样，那多半是回声：直接忽略，不要复读、"
     "不要分析，也不要主动追问。"
 )
@@ -284,15 +286,19 @@ _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未
 _REFUSAL_RETRY_HINT = "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。"
 #: 拒答重试策略：off=不重试 / same=同会话带说明重试（保记忆） / two_stage=先同会话，仍拒再换会话
 _REFUSAL_MODES = ("off", "same", "two_stage")
-_AI_TEXT_LIMIT = 900
+_AI_TEXT_LIMIT = 1500
 # MoviePilot Agent 会在正文里夹带「（查询了 1 个技能说明）」「（执行了 …）」这类进度行，
 # 直接发给微信就是半截废话；统一剥掉。
+_AGENT_STATUS_VERBS = (
+    "查询|检索|搜索|执行|调用|使用|读取|技能|获取|加载|解析|整理|准备|正在|处理"
+)
 _RE_AGENT_STATUS_LINE = re.compile(
-    r"^\s*[（(][^（()）\n]{0,40}?(?:查询|执行|调用|使用|读取|搜索|技能)[^（()）\n]{0,80}?[）)]\s*$",
+    r"^\s*[（(][^（()）\n]{0,40}?(?:" + _AGENT_STATUS_VERBS + r")"
+    r"[^（()）\n]{0,80}?[）)]\s*$",
     re.M,
 )
 _RE_AGENT_STATUS_TAIL = re.compile(
-    r"[（(]\s*(?:查询|执行|调用|使用|读取|搜索)[^）)\n]*$"
+    r"[（(]\s*(?:" + _AGENT_STATUS_VERBS + r")[^）)\n]*$"
 )
 _AI_FAILED_REPLY = (
     "AI 这次没答上来（超时或服务繁忙）。\n"
@@ -2092,7 +2098,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.6"
+    plugin_version = "3.9.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2759,6 +2765,13 @@ class WxMovieBot(_PluginBase):
         return _AI_FAILED_REPLY
 
     @staticmethod
+    def _now_line() -> str:
+        """告诉模型「现在几点」：查「这周更新」「播到第几集」全靠它。"""
+        now = time.localtime()
+        weekday = "一二三四五六日"[now.tm_wday]
+        return f"[当前时间] {time.strftime('%Y-%m-%d %H:%M', now)} 星期{weekday}"
+
+    @staticmethod
     def strip_agent_status(text: str) -> str:
         """剥掉 Agent 的进度行和未闭合的进度尾巴，避免把「（执行了」这种半截话发给微信。"""
         raw = str(text or "")
@@ -2785,7 +2798,9 @@ class WxMovieBot(_PluginBase):
             return None
 
         history = self._ai_messages(talker)
-        system_text = _AI_SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
+        system_text = _AI_SYSTEM_PROMPT + "\n\n" + self._now_line()
+        if extra_system:
+            system_text += "\n\n" + extra_system
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
         messages.extend(history)
         messages.append({"role": "user", "content": content})
@@ -3217,7 +3232,14 @@ class WxMovieBot(_PluginBase):
         result = "\n".join(lines).strip()
         result = re.sub(r"\n{3,}", "\n\n", result)
         if limit and len(result) > limit:
-            result = result[:limit].rstrip() + "\n…（内容较长，已截断）"
+            head = result[:limit]
+            # 别把一句话切半：优先落在换行/句末，位置太靠前就干脆硬切
+            cut = max(head.rfind("\n"), head.rfind("。"), head.rfind("！"),
+                      head.rfind("？"), head.rfind("；"), head.rfind("!"),
+                      head.rfind("?"), head.rfind(";"))
+            if cut >= limit * 0.6:
+                head = head[: cut + 1]
+            result = head.rstrip() + "\n…（内容较长，已截断）"
         return result
 
     # ------------------------------------------------------------------ 微信桥：队列与版本
