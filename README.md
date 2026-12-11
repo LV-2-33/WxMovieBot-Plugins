@@ -1258,3 +1258,24 @@ SSE 老客户端用 `http://<地址>:3112/sse?token=<访问令牌>`。
 Emby 4.10.2.0：建号 → 复制模板 Policy → 设密码 → `AuthenticateByName` 验证登录 → 删号，全通；
 复制模板时会丢掉 `LockedOutDate` / `InvalidLoginAttemptCount` / `AccessSchedules`，
 否则新号一出生就被锁在门外。
+
+## 接进 MoviePilot 的 Agent（外部 MCP）
+
+MoviePilot 3.x 的 Agent 可以挂外部 MCP 服务器，填法：
+
+| 字段 | 值 |
+|---|---|
+| transport | `streamable_http`（填 `http` 也认） |
+| url | `http://127.0.0.1:3112/mcp` |
+| headers | `{"Authorization": "Bearer <插件配置页里的访问令牌>"}` |
+
+**同容器必须用 `127.0.0.1`**：插件跑在 MoviePilot 进程里，从宿主 IP 连需要 Docker 映射 3112，
+没映射就是"连不上"。选 `sse` 传输的话 url 填 `.../sse`（v1.0.4 起 `.../mcp` 带
+`Accept: text/event-stream` 也能当 SSE 用）。
+
+排查顺序：
+
+1. `curl http://127.0.0.1:3112/health` —— 服务起没起（不需要令牌）。
+2. 不带令牌 POST 一次，返回 401 说明服务正常、只是 headers 没填。
+3. MP 里点「测试」，能列出工具数就说明通了；`transport` 默认是 `stdio`，忘了改就会报
+   "stdio MCP 服务器缺少启动命令"。
