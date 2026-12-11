@@ -888,3 +888,12 @@ def test_admin_menu_has_unbind_member_menu_does_not():
     plugin._bridge.setdefault("cmds", []).clear()
     _parse(module, _payload(talker="wxid_member", msgId=2, content="/菜单"))
     assert "/解绑" not in _replies(plugin)[-1]
+
+
+def test_status_page_and_api_show_plugin_version():
+    """排查「装的是哪一版」不用猜：状态页第一行和 /wxbridge/status 都带版本号。"""
+    plugin = _plugin()
+    plugin.emby_signup().stop()
+    text = _page_text(plugin)
+    assert f"v{plugin.plugin_version}" in text
+    assert plugin._bridge_status()["pluginVersion"] == plugin.plugin_version

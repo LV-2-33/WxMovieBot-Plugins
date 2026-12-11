@@ -278,6 +278,12 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 `app.schemas.types.NotificationType`），插件先带 `mtype` 试一次，报错就不带 `mtype` 再试一次，
 两次都失败才判失败——这样宿主换版本也不会让推送整体挂掉。
 
+## 3.9.5：状态页 / status 里带版本号
+
+状态页第一行变成 `插件：启用（v3.9.5）`，`/wxbridge/status` 多了 `pluginVersion`。
+起因很实际：升级后还看到旧文案，第一件事就是确认「装的到底是哪一版」——
+以前只能翻容器里的 `__init__.py` 或插件页，现在一眼能看到。
+
 ## 3.9.4：解绑仅管理员 + 绑定/解绑回包去掉括号
 
 - **普通成员不能再解绑**（包括解绑自己）：`/解绑` 回「解绑只能由管理员操作，找管理员帮你解绑」。

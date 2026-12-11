@@ -2088,7 +2088,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.4"
+    plugin_version = "3.9.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3931,6 +3931,7 @@ class WxMovieBot(_PluginBase):
         state = self._bridge_state()
         return {
             "version": int(state.get("version") or 0),
+            "pluginVersion": self.plugin_version,
             "pendingCmds": len(state.get("cmds") or []),
             "module": bool(self._module is not None),
             "channel": WxBridgeModule.CHANNEL_NAME,
@@ -4881,7 +4882,7 @@ class WxMovieBot(_PluginBase):
         # 之前用 VTable + 原生 tr/td，MoviePilot 的前端组件不认这种结构，
         # Vue 渲染抛异常会把整页搞成空白。
         lines = [
-            f"插件：{'启用' if self._enabled else '停用'}",
+            f"插件：{'启用' if self._enabled else '停用'}（v{self.plugin_version}）",
             f"渠道模块：{status.get('channel')}（{'已注入' if status.get('module') else '未注入'}）",
             f"宿主遍历到本模块：{'是' if status.get('hasOurModule') else '否'}",
             f"入站命中：{status.get('parserHits')} 次　　模块自测：{status.get('selfTest') or '未执行'}",
