@@ -3,12 +3,13 @@
     "name": "微信影视助手",
     "description": "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。",
     "labels": "工具,微信,搜索,订阅",
-    "version": "3.9.9",
+    "version": "3.9.10",
     "icon": "Moviepilot_A.png",
     "author": "YG",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.9.10": "3.9.10：清掉源码里写死的外网地址——登录地址兜底原指向作者自己的 Emby 站点，现改为「宿主读不到就返回空」，注册/重置回复显示「登录地址：未配置（请在插件设置里填「登录地址」）」；配置页固定回复示例的域名换成 example.com；文档与测试里的私人域名/内网 IP 一并换掉。另把已并入本插件的独立 EmbyMCP 插件（plugins/embymcp）连同 package.v3.json 条目、图标一起移除，Emby 建号/改密/绑定仍由本插件命令提供。",
       "v3.9.9": "3.9.9：三段式超时——读超时改为空闲超时 ai_idle_timeout（默认 20s，可配），首字/空闲超时立刻换 #empty 临时会话重试一次，提前收工但内容已到句末按成功发出（不发半句）；总超时 ai_timeout 保留。Agent 工具进度（查询/执行）连同时间记入日志与 lastAiToolEvents，状态页显示最近 3 条。背景：hy4flash-free 模型第二次 LLM 调用挂了 98 秒，120s 到点断开触发宿主取消整轮。",
       "v3.9.8": "3.9.8：AI 答不上来默认回一句提示（私聊总回、群里仅被 @ 时回；「完全不回」变成可关开关，老配置的 True 迁一次成回提示）；重试/空流的临时会话后缀固定为 #retry / #empty，不再按时间戳新建；去掉 3.9.7 加的 [当前时间] 行（宿主智能体自己能读时间）。",
       "v3.9.7": "3.9.7：system 加当前时间行（[当前时间] YYYY-MM-DD HH:MM 星期X）；输出上限 900→1500 字且按换行/句末截断；Agent 进度行动词补全（获取/检索/加载/解析/准备/正在/处理）；提示词加防编造条款（片名/评分/链接/订阅 ID 必须来自工具，查不到就说没查到）。",
@@ -85,25 +86,6 @@
       "v2.0.4": "修状态页把 MoviePilot 前端搞崩的问题：get_page 用了 VTable + 原生 tr/td，宿主组件不认，Vue 渲染抛异常导致整页文字消失。改成 VRow + VCol + VAlert 一行一条。",
       "v3.7.9": "图片也去重：3.7.8 只给文字加了通知去重，图片仍会出两张 —— 图片走的同样是 on_notice + post_message 两条路径。现在 enqueue_image_for_wechat 按「会话 + 图片 URL」共用同一套去重窗口（notice_dedupe_seconds，默认 30 秒），日志打「同一张图重复，已跳过」。",
       "v3.8.0": "配置页精简：固定回复重写为多行编辑器（一行一条「关键词 => 回复」，附匹配规则说明），删掉固定回复备用字段 fixed_replies_line（仍兼容数组/字符串老配置）；删掉 SSE 通道（/wxbridge/stream、_sse_emit、订阅者集合，只留长轮询）；删掉用户昵称映射 user_aliases 与群名映射 group_aliases（AI 身份说明改用入站 senderName + 角色）；删掉「微信侧不再走 插件自己的 /inbox」提示条。"
-    }
-  },
-  "EmbyMCP": {
-    "name": "Emby MCP",
-    "description": "把 Emby 用户管理做成 MCP 工具：无需邀请码直接建号（复制模板权限）、改权限、封禁、踢会话、看统计；Emby 地址与 Key 自动取 MoviePilot 配置",
-    "labels": "工具,MCP,Emby",
-    "version": "1.0.6",
-    "icon": "https://raw.githubusercontent.com/LV-2-33/WxMovieBot-Plugins/main/icons/embymcp.png",
-    "author": "YG",
-    "level": 1,
-    "system_version": ">=3.0.0",
-    "history": {
-      "v1.0.6": "SSE 客户端把令牌放在 GET /sse?token= 上时，后续 POST /messages 只带 session_id 也放行（客户端不支持自定义 header 也能用 SSE）；插件页的 MP 填法提示改为「headers 两栏分开」或「URL 带 ?token=」两种。",
-      "v1.0.5": "401 会说明收到的令牌长什么样（长度/前缀/是否带 =），并新增 GET /token 返回当前令牌与可直接抄的 MP 外部 MCP 配置；MP 的「MCP 密钥」与插件访问令牌不是一回事（前者 33 位带 =，后者 32 位字母数字）。",
-      "v1.0.4": "兼容 MoviePilot 的 Agent 外部 MCP：initialize 回显客户端协议版本（MP 用 2025-11-25）；响应带 Mcp-Session-Id；GET /mcp 带 Accept: text/event-stream 时也能当 SSE 用（transport 选 sse 但 URL 填 /mcp 不再 405）；插件页直接给出 MP 外部 MCP 的填法（transport/url/headers）。",
-      "v1.0.3": "加回「权限模板用户 ID（可选）」：填了就从该用户复制权限，留空仍用 Emby 新建用户的默认权限。其余四项（Emby 地址、API Key、登录地址、请求超时）继续从界面移除。",
-      "v1.0.2": "配置页去掉 5 个输入框（Emby 地址、API Key、权限模板用户 ID、登录地址、请求超时）：地址/Key 自动取 MoviePilot 媒体服务器配置，登录地址用它外网地址，新号权限以 Emby 自带的默认 Policy 为底再按开关覆盖，不需要模板用户。",
-      "v1.0.1": "Emby 地址与 API Key 改为自动读取：插件配置留空时，V3 从「设置 → 媒体服务器」里取启用的 emby（config.host / config.apikey），V2 读 EMBY_HOST / EMBY_API_KEY；登录地址留空时用媒体服务器里的外网地址。新增 GET /emby-detect 诊断接口（Key 打码），emby_server_info 会显示配置来源。",
-      "v1.0.0": "首个版本：纯标准库 MCP 服务（Streamable HTTP + SSE，Bearer 认证），17 个工具；注册不需要邀请码——建号→复制模板用户 Policy→设密码→登录验证；配额（用户数/每小时）、命名规则、保留名、管理员保护、操作审计；插件页可查状态、手动建号、重置令牌。"
     }
   }
 }

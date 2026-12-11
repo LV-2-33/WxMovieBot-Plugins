@@ -437,7 +437,6 @@ _EMBY_TEXT_CHUNK = 1500
 _EMBY_ROTATE_TICK = 60          # 轮换线程扫描间隔（秒）
 _EMBY_ROTATE_MAX_FAIL = 6       # 连续失败 6 次标 failed，不再重排
 _EMBY_CFG_TTL = 60.0            # 从宿主读 Emby 地址/Key 的缓存秒数
-_EMBY_LOGIN_URL_FALLBACK = "https://emby.example.com"
 _EMBY_PAGE_MAX_ROWS = 20        # 状态页最多列这么多条绑定，避免整页刷屏
 _EMBY_COMMAND_ALIASES: Dict[str, str] = {
     "/注册": "register",
@@ -1245,10 +1244,17 @@ class EmbySignup:
         creds = self._host_emby()
         host = custom or str(creds.get("play_host") or creds.get("url") or "").strip()
         if not host:
-            return _EMBY_LOGIN_URL_FALLBACK
+            # 没有任何可用地址时返回空串，由调用方提示去设置里填；
+            # 这里不写死任何站点地址。
+            return ""
         if "://" not in host:
             host = "http://" + host
         return host.rstrip("/")
+
+    def _login_line(self) -> str:
+        """回复里那一行登录地址；没配就提示去填，不指向任何固定站点。"""
+        url = self.login_url()
+        return f"登录地址：{url}" if url else "登录地址：未配置（请在插件设置里填「登录地址」）"
 
     # ---------------------------------------------------------------- 存储
 
@@ -1570,7 +1576,7 @@ class EmbySignup:
         lines = ["✅ 账号已开通（已绑定本微信）",
                  f"用户名：{name}",
                  f"密码：{password}",
-                 f"登录地址：{self.login_url()}"]
+                 self._login_line()]
         if minutes > 0:
             lines.append("⏱ " + self._deadline_label(rec["rotate_at"]))
         else:
@@ -1693,7 +1699,7 @@ class EmbySignup:
 
         lines = [f"🔑 密码已重置（{target}）",
                  f"新密码：{password}",
-                 f"登录地址：{self.login_url()}"]
+                 self._login_line()]
         if minutes > 0:
             lines.append("⏱ " + self._deadline_label(now + minutes * 60))
 

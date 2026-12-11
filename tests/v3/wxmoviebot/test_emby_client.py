@@ -212,4 +212,4 @@ def test_login_url_normalizes_scheme():
                                               "api_key": "k", "play_host": None}
     assert signup.login_url() == "http://emby.example:8096"
     signup._host_emby = lambda refresh=False: {}
-    assert signup.login_url().startswith("http")
+    assert signup.login_url() == ""   # 宿主没给地址就返回空，不兜到任何固定站点

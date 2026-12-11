@@ -2,8 +2,7 @@
 
 这是 `WxMovieBot`（微信影视助手）的**插件仓库**，可以直接加进 MoviePilot 的插件市场。
 
-> 仓库里现在有两个插件：**WxMovieBot**（微信影视助手，本文主体）
-> 和 **EmbyMCP**（Emby 用户管理 MCP，见文末「EmbyMCP」一节）。
+> 仓库里只有一个插件：**WxMovieBot**（微信影视助手）。
 
 ```
 WxMovieBot/                     ← 仓库根（推 GitHub 时就是它）
@@ -277,6 +276,16 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 坑：`post_message` 的 `mtype` 枚举各版本位置不同（V3 在 `app.sdk.plugin.MessageType`，旧版在
 `app.schemas.types.NotificationType`），插件先带 `mtype` 试一次，报错就不带 `mtype` 再试一次，
 两次都失败才判失败——这样宿主换版本也不会让推送整体挂掉。
+
+## 3.9.10：去掉写死的外网地址 + 撤掉独立 EmbyMCP 插件
+
+源码里唯一写死的站点地址是「登录地址」的兜底常量（指向作者自己的 Emby 站点）。现在删掉：宿主读不到
+媒体服务器地址时 `login_url()` 返回空串，注册 / 重置回复里显示
+`登录地址：未配置（请在插件设置里填「登录地址」）`，不再把任何人指到别人的服务器上。
+配置页固定回复示例里的域名、README 与测试里的私人域名 / 内网 IP 一并换成 `example.com` / 内网示例段。
+
+同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
+Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
 ## 3.9.9：三段式超时 + 失败立刻重试 + 工具进度进状态页
 
@@ -1001,7 +1010,7 @@ WxBridge 0.4 改了职责边界：**手机端不再决定「这条不推」**。
   增量从 `self.stream_handler.emit(text)` 推给 SSE 队列——**这条路是通的**，
   而且 `usage` 也是流式 handler 才填，所以非流式连 token 数都是 0。
 
-实测（2026-12-10，`192.168.1.10:3001`）：
+实测（2026-12-10，本机 MoviePilot）：
 
 ```
 POST /api/v1/openai/v1/chat/completions   Bearer <API_TOKEN>
@@ -1289,115 +1298,3 @@ cp -a plugins.v3/wxmoviebot/__init__.py plugins/wxmoviebot/__init__.py
 
 漏了这步的症状：市场里显示新版本、`install` 也返回成功，但跑起来还是旧版本
 （因为 `install` 发现 `get_plugin_ids()` 里已有该 id 就只走 `install_reg` 统计，不下载）。
-
-
----
-
-# EmbyMCP —— Emby 用户管理 MCP 插件
-
-把 Emby 的用户管理做成 MCP 工具，**注册不需要邀请码**：大模型说「给他开个号」，
-插件直接调 Emby 管理员接口建号 → 复制模板用户权限 → 设密码 → 登录验证，然后把账号密码吐出来。
-
-## 文件位置
-
-```
-plugins/embymcp/__init__.py        ★ MoviePilot 安装器实际读取（单文件插件）
-plugins.v3/embymcp/__init__.py     市场索引目录（内容与上面完全一致）
-icons/embymcp.png                  图标
-```
-
-单文件是刻意的：本地 zip 安装多文件包会报
-`本地插件安装失败：插件未能加载到运行环境`，单文件是实测能装的形态。
-
-## 装
-
-MoviePilot → 设置 → 插件 → 插件市场 → 添加仓库
-`https://github.com/LV-2-33/WxMovieBot-Plugins` → 刷新 → 搜「Emby MCP」→ 安装 → 启用。
-
-启用后**什么都不用填**，保存即起服务（默认 `0.0.0.0:3112`，避开 MCP Server 的 3111）：
-
-- Emby 地址 / API Key → 自动取 MoviePilot 媒体服务器配置
-- 登录地址 → 自动用那台 Emby 的外网地址
-- 新号权限 → 填了「权限模板用户 ID」就照它复制，没填就用 Emby 自带默认权限，再按开关（下载/转码/外网/直播/全库/并发）覆盖
-
-### 配置从哪来（v1.0.1 起，v1.0.2 起连模板都不用填）
-
-Emby 地址和 API Key **不用手填**：
-
-| 宿主版本 | 取哪里 |
-|---|---|
-| V3 | 「设置 → 媒体服务器」里第一台**启用**的 `emby`，读 `config.host` / `config.apikey` |
-| V2 | `EMBY_HOST` / `EMBY_API_KEY`（外网地址取 `EMBY_PLAY_HOST`） |
-
-「权限模板用户 ID」是**可选**的：填了就从那个用户复制 Policy（连 `IsHidden` 这种细节一起带过来），
-留空则用 Emby 新建用户的默认 Policy（45 个字段）为底，再用插件里的默认开关覆盖。
-
-诊断：`GET /api/v1/plugin/EmbyMCP/emby-detect?apikey=<MP令牌>`，返回地址、来源、Key 打码、登录地址。
-
-## 接 MCP 客户端
-
-```json
-{
-  "mcpServers": {
-    "emby": {
-      "type": "http",
-      "url": "http://<MoviePilot地址>:3112/mcp",
-      "headers": { "Authorization": "Bearer <插件配置页里的访问令牌>" }
-    }
-  }
-}
-```
-
-SSE 老客户端用 `http://<地址>:3112/sse?token=<访问令牌>`。
-自检：`curl http://<地址>:3112/health`（不需要令牌）。
-
-## 工具（17 个）
-
-`emby_server_info`｜`emby_list_users`｜**`emby_register_user`（无邀请码建号）**｜
-`emby_register_batch`｜`emby_get_user`｜`emby_reset_password`｜`emby_update_policy`｜
-`emby_set_enabled`｜`emby_delete_user`｜`emby_list_libraries`｜`emby_set_library_access`｜
-`emby_list_sessions`｜`emby_kick_session`｜`emby_activity_log`｜`emby_stats`｜
-`emby_recent_plays`｜`emby_audit_log`
-
-另有 prompt：`emby-register-guide`、`emby-user-admin-guide`。
-
-## 防滥用
-
-没有邀请码，靠这几层兜：Bearer 令牌、`max_users`（用户数上限）、`register_per_hour`
-（每小时上限）、`name_pattern`（命名正则）、`reserved_names`（保留名）、
-管理员账户默认禁改、全量操作审计（`emby_audit_log` / 插件页 `/audit`）。
-
-## 实测
-
-Emby 4.10.2.0：建号 → 复制模板 Policy → 设密码 → `AuthenticateByName` 验证登录 → 删号，全通；
-复制模板时会丢掉 `LockedOutDate` / `InvalidLoginAttemptCount` / `AccessSchedules`，
-否则新号一出生就被锁在门外。
-
-## 接进 MoviePilot 的 Agent（外部 MCP）
-
-MoviePilot 3.x 的 Agent 可以挂外部 MCP 服务器，填法：
-
-| 字段 | 值 |
-|---|---|
-| transport | `streamable_http`（填 `http` 也认） |
-| url | `http://127.0.0.1:3112/mcp` |
-| headers | 名 `Authorization`、值 `Bearer <插件配置页里的访问令牌>`（两栏分开，**不要贴整段 JSON**） |
-| 或 headers 留空 | url 直接带令牌：`http://127.0.0.1:3112/mcp?token=<令牌>` |
-
-> 填成 `{"Authorization": "Bearer …"}` 整段贴进「名称」会报
-> `Illegal header name b'"Authorization": "Bearer …'`——MP 把它当成一个 header 名了。
-
-> **令牌别搞混**：这里要的是插件配置页「访问令牌」里的 **32 位字母数字**；
-> MoviePilot 自己「MCP 密钥」页生成的是另一把（33 位、常带 `=`），填过来会 401。
-> 拿不准就 `GET /api/v1/plugin/EmbyMCP/token?apikey=<MP令牌>`，它会返回当前令牌和这段配置。
-
-**同容器必须用 `127.0.0.1`**：插件跑在 MoviePilot 进程里，从宿主 IP 连需要 Docker 映射 3112，
-没映射就是"连不上"。选 `sse` 传输的话 url 填 `.../sse`（v1.0.4 起 `.../mcp` 带
-`Accept: text/event-stream` 也能当 SSE 用）。
-
-排查顺序：
-
-1. `curl http://127.0.0.1:3112/health` —— 服务起没起（不需要令牌）。
-2. 不带令牌 POST 一次，返回 401 说明服务正常、只是 headers 没填。
-3. MP 里点「测试」，能列出工具数就说明通了；`transport` 默认是 `stdio`，忘了改就会报
-   "stdio MCP 服务器缺少启动命令"。
