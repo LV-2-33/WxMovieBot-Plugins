@@ -280,6 +280,10 @@ _AI_SYSTEM_PROMPT = (
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
+#: 拒答重试时临时追加的一句（同会话重试也带它）
+_REFUSAL_RETRY_HINT = "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。"
+#: 拒答重试策略：off=不重试 / same=同会话带说明重试（保记忆） / two_stage=先同会话，仍拒再换会话
+_REFUSAL_MODES = ("off", "same", "two_stage")
 _AI_TEXT_LIMIT = 900
 # MoviePilot Agent 会在正文里夹带「（查询了 1 个技能说明）」「（执行了 …）」这类进度行，
 # 直接发给微信就是半截废话；统一剥掉。
@@ -2088,7 +2092,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.5"
+    plugin_version = "3.9.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2170,6 +2174,7 @@ class WxMovieBot(_PluginBase):
     # 是否用 MoviePilot 的服务端会话（payload.user / x-session-id）。
     # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
     _ai_server_session: bool = True
+    _ai_refusal_mode: str = "two_stage"
     _hooks_ok: bool = False
     # Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
     _emby_enabled: bool = True
@@ -2301,6 +2306,11 @@ class WxMovieBot(_PluginBase):
         self._progress_on_tool = self._as_bool(cfg.get("progress_on_tool"), True)
         self._progress_recall = self._as_bool(cfg.get("progress_recall"), True)
         self._ai_refusal_retry = self._as_bool(cfg.get("ai_refusal_retry"), True)
+        _refusal_mode = str(cfg.get("ai_refusal_retry_mode") or "").strip()
+        if _refusal_mode not in _REFUSAL_MODES:
+            # 老配置只有开关：开 → 两段式，关 → 不重试
+            _refusal_mode = "two_stage" if self._ai_refusal_retry else "off"
+        self._ai_refusal_mode = _refusal_mode
         try:
             self._slow_ack_interval = max(1.0, min(120.0,
                 float(cfg.get("slow_ack_interval") if cfg.get("slow_ack_interval") is not None else 5)))
@@ -2846,11 +2856,13 @@ class WxMovieBot(_PluginBase):
                 f"内容可能不完整：{len(raw)} 字"
             )
         if not raw.strip() and not _retry and self._auto_session_reset and elapsed < 10:
-            logger.warning(f"AI 返回空流（{elapsed:.1f}s），自动重置该会话版本后重试：{talker}")
-            self.reset_session(talker)
+            # 原来这里写的是「重置该会话版本」，但 reset_session() 只清本地历史、
+            # 不动 session nonce（服务端会话模式下等于空转）。改成换一条临时会话，
+            # 不碰主会话，别人和后续对话的记忆都不受影响。
+            logger.warning(f"AI 返回空流（{elapsed:.1f}s），换临时会话重试（不动主会话）：{talker}")
             retry_text = self.ask_ai(talker, content, extra_system=extra_system,
                                      progress_cb=progress_cb, _retry=True,
-                                     _session_suffix="#auto" + str(int(time.time())))
+                                     _session_suffix="#empty" + str(int(time.time())))
             if retry_text:
                 return retry_text
         if not raw.strip() or self._looks_unfinished(raw):
@@ -2866,15 +2878,23 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} AI 回答为空（{len(lines)} 行 / {elapsed:.1f}s）")
             return None
 
-        if self._is_refusal(text) and self._ai_refusal_retry and not _retry:
-            logger.info(f"{self.plugin_name} AI 拒绝回答，换新会话重试一次：{text[:60]!r}")
+        mode = self.refusal_retry_mode()
+        if self._is_refusal(text) and mode != "off" and not _retry:
+            hint_extra = (extra_system + "\n" if extra_system else "") + _REFUSAL_RETRY_HINT
+            # 第一步：同一条会话 + 一句说明。绝大多数「误拒」是一时保守，这样能过，且记忆全在。
+            logger.info(f"{self.plugin_name} AI 拒绝回答，同会话加说明重试一次：{text[:60]!r}")
             retry_text = self.ask_ai(
-                talker, content,
-                extra_system=(extra_system + "\n" if extra_system else "")
-                + "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。",
+                talker, content, extra_system=hint_extra,
                 progress_cb=progress_cb, _retry=True,
-                _session_suffix="#retry" + str(int(time.time())),
             )
+            if mode == "two_stage" and (not retry_text or self._is_refusal(retry_text)):
+                # 第二步：确实被上下文带偏了，才换一条临时会话（这次问答不进主会话）
+                logger.info(f"{self.plugin_name} 同会话仍拒答，换临时会话再试一次：{text[:60]!r}")
+                retry_text = self.ask_ai(
+                    talker, content, extra_system=hint_extra,
+                    progress_cb=progress_cb, _retry=True,
+                    _session_suffix="#retry" + str(int(time.time())),
+                )
             if retry_text:
                 return retry_text
 
@@ -3433,6 +3453,11 @@ class WxMovieBot(_PluginBase):
 
     def is_admin_intent(self, text: str) -> bool:
         return bool(self._ai_block_admin and text and _ADMIN_INTENT_RE.search(text))
+
+    def refusal_retry_mode(self) -> str:
+        """拒答重试策略（off / same / two_stage）。"""
+        mode = str(getattr(self, "_ai_refusal_mode", "") or "")
+        return mode if mode in _REFUSAL_MODES else "two_stage"
 
     def ai_fail_silent(self) -> bool:
         return self._ai_fail_silent
@@ -4614,9 +4639,13 @@ class WxMovieBot(_PluginBase):
                                 "model": "progress_recall",
                                 "label": "发新提示前撤回上一条"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "ai_refusal_retry",
-                                "label": "AI 拒绝回答时换会话重试一次"}}]},
+                            {"component": "VSelect", "props": {
+                                "model": "ai_refusal_retry_mode",
+                                "label": "AI 拒绝回答时",
+                                "items": [
+                                    {"title": "先同会话重试，仍拒再换会话", "value": "two_stage"},
+                                    {"title": "只同会话重试（保记忆）", "value": "same"},
+                                    {"title": "不重试", "value": "off"}]}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "slow_ack_text",
@@ -4827,6 +4856,7 @@ class WxMovieBot(_PluginBase):
             "progress_on_tool": True,
             "progress_recall": True,
             "ai_refusal_retry": True,
+            "ai_refusal_retry_mode": "two_stage",
             "slow_ack_second": 8,
             "slow_ack_interval": 5,
             "slow_ack_max": 60,

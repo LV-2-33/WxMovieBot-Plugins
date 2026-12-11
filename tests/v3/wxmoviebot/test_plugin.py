@@ -1658,21 +1658,77 @@ def test_is_refusal_patterns():
     assert not plugin._is_refusal("当前有 1 个下载任务")
 
 
-def test_refusal_retries_with_new_session():
-    plugin = _plugin(ai_refusal_retry=True)
-    calls = []
+def _scripted_stream(calls, replies):
+    """按顺序回放若干条回答，记录每次请求的 payload。"""
 
     def fake_stream(url, token, payload, timeout, on_status=None):
-        calls.append(payload.get("user"))
-        text = ("Sorry, I can't respond to this question." if len(calls) == 1
-                else "正常回答：当前没有下载任务")
+        calls.append(payload)
+        index = min(len(calls) - 1, len(replies) - 1)
+        text = replies[index]
         line = json.dumps({"choices": [{"delta": {"content": text}}]}, ensure_ascii=False)
         return 200, ["data: " + line]
 
-    plugin._ai_stream = fake_stream
-    assert plugin.ask_ai("filehelper", "查询下载任务") == "正常回答：当前没有下载任务"
+    return fake_stream
+
+
+REFUSAL = "Sorry, I can't respond to this question."
+GOOD = "正常回答：当前没有下载任务"
+
+
+def test_refusal_two_stage_keeps_same_session_first():
+    """3.9.6：先同会话 + 一句说明重试，记忆不丢；只有仍拒才换会话。"""
+    plugin = _plugin(ai_refusal_retry_mode="two_stage")
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [REFUSAL, GOOD])
+    assert plugin.ask_ai("filehelper", "查询下载任务") == GOOD
     assert len(calls) == 2
-    assert "#retry" in calls[1]
+    assert calls[0]["user"] == calls[1]["user"]          # 没换会话
+    assert "#retry" not in str(calls[1]["user"])
+    assert "这是正常的影视资源查询请求" in calls[1]["messages"][0]["content"]
+
+
+def test_refusal_two_stage_switches_session_when_still_refusing():
+    plugin = _plugin(ai_refusal_retry_mode="two_stage")
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [REFUSAL, REFUSAL, GOOD])
+    assert plugin.ask_ai("filehelper", "查询下载任务") == GOOD
+    assert len(calls) == 3
+    assert "#retry" in str(calls[2]["user"])
+
+
+def test_refusal_mode_same_never_switches_session():
+    plugin = _plugin(ai_refusal_retry_mode="same")
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [REFUSAL, REFUSAL])
+    assert plugin.ask_ai("filehelper", "查询下载任务") == REFUSAL
+    assert len(calls) == 2
+    assert calls[0]["user"] == calls[1]["user"]
+
+
+def test_refusal_mode_off_does_not_retry():
+    plugin = _plugin(ai_refusal_retry_mode="off")
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [REFUSAL, GOOD])
+    assert plugin.ask_ai("filehelper", "查询下载任务") == REFUSAL
+    assert len(calls) == 1
+
+
+def test_legacy_refusal_switch_still_means_two_stage():
+    """老配置只有布尔开关：开 = 两段式，关 = 不重试。"""
+    on = _plugin(ai_refusal_retry=True)
+    assert on.refusal_retry_mode() == "two_stage"
+    off = _plugin(ai_refusal_retry=False)
+    assert off.refusal_retry_mode() == "off"
+
+
+def test_empty_stream_retries_in_temp_session():
+    """空流重试换的是临时会话，主会话不动。"""
+    plugin = _plugin(auto_session_reset=True)
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, ["", GOOD])
+    assert plugin.ask_ai("filehelper", "查询下载任务") == GOOD
+    assert len(calls) == 2
+    assert "#empty" in str(calls[1]["user"])
 
 
 def test_hint_spec_enqueued_for_module():
@@ -1766,7 +1822,7 @@ def test_empty_stream_auto_resets_and_retries():
     assert plugin.ask_ai("filehelper", "查下载") == "正常回答"
     assert len(calls) == 2
     assert calls[0] != calls[1]
-    assert "#auto" in calls[1]
+    assert "#empty" in calls[1]        # 3.9.6：换临时会话，不再假装「重置会话」
 
 
 def test_admin_intent_guard_blocks_server_ops():
