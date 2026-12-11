@@ -350,8 +350,7 @@ def test_bind_existing_account():
     rec = _binding(signup, "wxid_a")
     assert rec["emby_username"] == "张三" and rec["emby_user_id"] == "u1"
     assert rec["nickname"] == "老王" and rec["rotate_state"] == "off"
-    assert "已绑定：张三" in _reply(plugin)
-    assert "看全部命令" not in _reply(plugin)
+    assert _reply(plugin) == "✅ 已绑定：张三"
 
 
 def test_bind_unknown_account():
@@ -389,7 +388,7 @@ def test_admin_binds_for_other_wxid():
     _parse(module, _payload(talker="wxid_admin", content="/绑定 张三 wxid_b"))
     rec = _binding(signup, "wxid_b")
     assert rec["talker"] == "wxid_b" and rec["bound_by"].startswith("admin:")
-    assert "代绑" in _reply(plugin)
+    assert _reply(plugin) == "✅ 已绑定：张三 → wxid_b"
 
 
 def test_unbind_keeps_emby_account():
@@ -397,14 +396,14 @@ def test_unbind_keeps_emby_account():
     _seed(signup, wxid="wxid_a", username="张三", user_id="u1")
     _parse(module, _payload(talker="wxid_a", content="/解绑"))
     assert _binding(signup, "wxid_a") is None
-    assert fake.users_list and "账号还在" in _reply(plugin)
+    assert fake.users_list and _reply(plugin) == "✅ 已解绑：张三"
 
 
 def test_unbind_other_requires_admin():
     plugin, module, signup, fake = _with_fake(admin_talkers="wxid_admin")
     _seed(signup, wxid="wxid_other", username="张三", user_id="u1")
     _parse(module, _payload(talker="wxid_member", content="/解绑 wxid_other"))
-    assert "只有管理员" in _reply(plugin)
+    assert "解绑只能由管理员操作" in _reply(plugin)
     assert _binding(signup, "wxid_other") is not None
 
 
@@ -435,7 +434,7 @@ def test_menu_differs_by_role():
     _parse(module, _payload(talker="wxid_member", content="/菜单"))
     member_text = _reply(plugin)
     assert "/注册 用户名" in member_text and "当前状态：还没绑定" in member_text
-    assert "/用户列表" not in member_text
+    assert "/用户列表" not in member_text and "/解绑" not in member_text
     _parse(module, _payload(talker="wxid_admin", msgId=2, content="/菜单"))
     admin_text = _replies(plugin)[-1]
     assert "管理员" in admin_text and "/用户列表" in admin_text
@@ -871,3 +870,21 @@ def test_deadline_label_matches_state_page():
     reset_reply = _reply(plugin)
     line = [x for x in reset_reply.split("\n") if x.startswith("⏱")][0]
     assert "密码待改（" in line and "到期）" in line
+
+
+def test_member_cannot_unbind_even_self():
+    """解绑一律走管理员：普通成员发 /解绑 也不给。"""
+    plugin, module, signup, fake = _with_fake(admin_talkers="wxid_admin")
+    _seed(signup, wxid="wxid_member", username="张三", user_id="u1")
+    _parse(module, _payload(talker="wxid_member", content="/解绑"))
+    assert "解绑只能由管理员操作" in _reply(plugin)
+    assert _binding(signup, "wxid_member") is not None
+
+
+def test_admin_menu_has_unbind_member_menu_does_not():
+    plugin, module, signup, fake = _with_fake(admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/菜单"))
+    assert "/解绑 [wxid]" in _replies(plugin)[-1]
+    plugin._bridge.setdefault("cmds", []).clear()
+    _parse(module, _payload(talker="wxid_member", msgId=2, content="/菜单"))
+    assert "/解绑" not in _replies(plugin)[-1]

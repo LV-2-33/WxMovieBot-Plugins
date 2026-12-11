@@ -1745,16 +1745,16 @@ class EmbySignup:
             self._save({"version": self.DATA_VERSION, "bindings": bindings})
         self._last_result = f"绑定 {user_name} → {target_wxid}"
         if target_wxid == wxid:
-            return [f"✅ 已绑定：{user_name}（本微信）"]
-        return [f"✅ 已绑定：{user_name} → {target_wxid}（代绑）"]
+            return [f"✅ 已绑定：{user_name}"]
+        return [f"✅ 已绑定：{user_name} → {target_wxid}"]
 
     def unbind(self, target: str, *, wxid: str, is_admin: bool) -> List[str]:
+        # 解绑一律走管理员：账号和微信脱钩属于「收拾烂摊子」的操作，普通成员不给入口
+        if not is_admin:
+            raise _CommandError("解绑只能由管理员操作，找管理员帮你解绑")
         target_wxid = str(target or "").strip() or wxid
-        if target_wxid != wxid:
-            if not is_admin:
-                raise _CommandError("只有管理员能解绑别人")
-            if not _RE_WECHAT_TALKER.match(target_wxid):
-                raise _CommandError(f"「{target_wxid}」不像一个 wxid / 群 id")
+        if target_wxid != wxid and not _RE_WECHAT_TALKER.match(target_wxid):
+            raise _CommandError(f"「{target_wxid}」不像一个 wxid / 群 id")
         with self._lock:
             data = self._load()
             bindings = self._bindings_of(data)
@@ -1766,7 +1766,7 @@ class EmbySignup:
             self._save({"version": self.DATA_VERSION, "bindings": bindings})
         name = str(rec.get("emby_username") or "?")
         self._last_result = f"解绑 {name} ← {target_wxid}"
-        return [f"✅ 已解绑：{name}（账号还在，密码不变）"]
+        return [f"✅ 已解绑：{name}"]
 
     # ---------------------------------------------------------------- 查询
 
@@ -1865,13 +1865,12 @@ class EmbySignup:
                  "/注册 用户名     建号并绑定本微信",
                  "/重置密码        重置我绑定的账号", "", "账号",
                  "/我的账号        查看绑定与密码状态",
-                 "/绑定 用户名     绑定已有 Emby 账号",
-                 "/解绑            解除绑定"]
+                 "/绑定 用户名     绑定已有 Emby 账号"]
         if is_admin:
             lines += ["", "管理员",
                       "/重置密码 用户名    重置任意账号",
                       "/绑定 用户名 wxid   帮别人绑定",
-                      "/解绑 wxid          解除别人的绑定",
+                      "/解绑 [wxid]        解绑，不填就是解绑自己",
                       "/用户列表           列出所有用户（已绑定 / 未绑定）"]
         if rec:
             lines += ["", f"当前状态：已绑定 {rec.get('emby_username') or '?'}（{self._state_text(rec)}）"]
@@ -2089,7 +2088,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.9.3"
+    plugin_version = "3.9.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
