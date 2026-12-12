@@ -2387,6 +2387,8 @@ def test_system_prompt_asks_for_numbered_lists():
     assert "1. 2. 3." in system and "不要用「· 」" in system
     assert "列资源/搜索结果时不限 300 字" in system
     assert "字幕未核实" in system
+    assert "每个站点各自命中多少条" in system
+    assert "不要 8 条全来自同一个站点" in system
 
 
 # ---------------------------------------------------------------- 3.10.4：新版引用回复（type 822083633）
