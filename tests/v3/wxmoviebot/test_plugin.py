@@ -2583,3 +2583,38 @@ def test_clear_all_memory_aliases():
                                        msgId=hash(cmd) & 0xFFFF)) is None
         assert any("全部会话记忆" in c.get("content", "")
                    for c in plugin._bridge_payload()["commands"]), cmd
+
+
+# ---------------------------------------------------------------- 3.11.2：门控后不再重复群策略 / 90 秒迁移
+
+def test_gated_group_does_not_get_skip_instruction():
+    """门控放行后，主对话不该再收到「默认不回、只输出 <SKIP>」。"""
+    plugin, module = _module(group_cooldown=0)
+    captured = {}
+    plugin.ask_gate = lambda t, c: True
+    plugin._ai_stream = lambda *a, **k: (200, ['data: {"choices":[{"delta":{"content":"YES"}}]}'])
+
+    def fake_ai(t, c, extra_system="", **kw):
+        captured["extra"] = extra_system
+        return "好的"
+
+    plugin.ask_ai = fake_ai
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="这周更新了什么"))
+    assert "默认不回" not in captured["extra"]
+    assert "已确认需要你回答" in captured["extra"]
+
+
+def test_ungated_group_keeps_old_skip_policy():
+    plugin, module = _module(group_cooldown=0, ai_gate_enabled=False)
+    captured = {}
+    plugin.ask_ai = lambda t, c, extra_system="", **kw: captured.update(extra=extra_system) or "好"
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="随便聊聊"))
+    assert "默认不回" in captured["extra"]
+
+
+def test_old_90s_first_byte_timeout_is_migrated():
+    plugin = _plugin(ai_first_byte_timeout=90)
+    assert plugin._ai_first_byte_timeout == 150.0
+    plugin.init_plugin({"enabled": True, "ai_first_byte_timeout": 90})
+    plugin.emby_signup().stop()
+    assert plugin._ai_first_byte_timeout == 90.0     # 迁过一次后尊重用户明确设置

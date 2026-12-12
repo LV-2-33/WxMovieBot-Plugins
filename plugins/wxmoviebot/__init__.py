@@ -413,6 +413,8 @@ _PROGRESS_TEXTS = [
     "AI 还在忙，马上回你…（{elapsed}s）",
 ]
 _GROUP_AT_PROMPT = "在叫你（@或引用），必须回答，不要 <SKIP>，不要只回表情。"
+#: 门控已经判定「要回」之后，主对话就别再让它自己判一遍（否则又会冒 <SKIP>，还白费推理）
+_GROUP_GATED_PROMPT = "群聊，已确认需要你回答：直接回答，不要输出 <SKIP>。"
 _SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
 # 微信「引用回复」是 type=49 的 appmsg，正文 XML 里有 <refermsg>；只有带它的才算引用
 _RE_REFERMSG = re.compile(r"<refermsg>(.*?)</refermsg>", re.S | re.I)
@@ -708,6 +710,9 @@ class WxBridgeModule(_ModuleBase):
                             f"\n这条消息引用了你说过的话：「{quote['content'][:200]}」，"
                             "可以据此理解上下文，但不要复述它。"
                         )
+                elif plugin.gate_enabled():
+                    # 门控已经放行，主对话不再重复「默认不回」的指令
+                    group_extra = _GROUP_GATED_PROMPT
                 else:
                     group_extra = _GROUP_SMART_PROMPT
 
@@ -2137,7 +2142,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.11.1"
+    plugin_version = "3.11.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2379,6 +2384,14 @@ class WxMovieBot(_PluginBase):
                 else _AI_FIRST_BYTE_TIMEOUT)))
         except (TypeError, ValueError):
             self._ai_first_byte_timeout = _AI_FIRST_BYTE_TIMEOUT
+        if self._ai_first_byte_timeout == 90.0 and not self.get_data("ai_first_byte_migrated"):
+            # 90 是旧默认（新版默认 150）：老配置跟着升一次，不然每次都被 90 秒砍
+            logger.info("检测到旧的首段正文超时 90 秒，已迁到 150 秒（可在配置页改）")
+            self._ai_first_byte_timeout = 150.0
+            try:
+                self.save_data("ai_first_byte_migrated", True)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._turn_lock_wait = max(5.0, min(600.0,
                 float(cfg.get("turn_lock_wait") if cfg.get("turn_lock_wait") is not None else 180)))
