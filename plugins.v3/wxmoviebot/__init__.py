@@ -283,7 +283,7 @@ _AI_SYSTEM_PROMPT = (
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
 #: 首字节（其实是「首段正文」）超时：MoviePilot Agent 执行工具期间**一个字节都不发**，
 #: 所以这个窗口要盖住整段工具链（实测工具串 20~40s，留到 90s）。
-_AI_FIRST_BYTE_TIMEOUT = 90.0
+_AI_FIRST_BYTE_TIMEOUT = 150.0
 #: 流式读超时 = 空闲超时：这么久没有新数据就主动收工，不再干等总超时。
 #: 顺带就是「首字节超时」——一个字都没吐时，读超时先到，直接换临时会话重试。
 _AI_IDLE_TIMEOUT = 20.0
@@ -2121,7 +2121,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.7"
+    plugin_version = "3.10.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3364,7 +3364,9 @@ class WxMovieBot(_PluginBase):
             if not got_content and now - started > first_limit:
                 if state is not None:
                     state["reason"] = "first_byte"
-                logger.warning(f"AI {first_limit:.0f}s 没有吐出任何正文（卡在工具或模型），收工")
+                logger.warning(
+                    f"AI {first_limit:.0f}s 没有吐出任何正文（卡在工具或模型），收工。"
+                    f"若经常这样：共用会话太大（关掉 ai_shared_session）或模型太慢（换 LLM_MODEL）")
                 break
             if got_content and now - last_at > idle_limit:
                 if state is not None:
@@ -4873,7 +4875,7 @@ class WxMovieBot(_PluginBase):
                             {"component": "VTextField", "props": {
                                 "model": "ai_first_byte_timeout",
                                 "label": "首段正文超时（秒，盖住工具链静默期）",
-                                "placeholder": "90"}}]},
+                                "placeholder": "150"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
@@ -5156,7 +5158,7 @@ class WxMovieBot(_PluginBase):
             "ai_first": True,
             "ai_timeout": 90,
             "ai_idle_timeout": 20,
-            "ai_first_byte_timeout": 90,
+            "ai_first_byte_timeout": 150,
             "ai_history": 6,
             "ai_shared_session": True,
             "new_conversation": False,

@@ -2266,7 +2266,7 @@ def test_first_byte_timeout_is_configurable_and_exposed():
     status = plugin._bridge_status()
     assert status["aiFirstByteTimeout"] == 45.0
     form, defaults = plugin.get_form()
-    assert defaults["ai_first_byte_timeout"] == 90
+    assert defaults["ai_first_byte_timeout"] == 150
 
 
 # ---------------------------------------------------------------- 3.10.1：工具进度发微信再撤回
