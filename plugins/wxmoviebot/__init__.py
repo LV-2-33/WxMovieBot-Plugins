@@ -658,7 +658,7 @@ class WxBridgeModule(_ModuleBase):
             return self._handle_card(plugin, talker, payload)
 
         # ---- AI 记忆命令（/清空记忆 /新对话）
-        if plugin.handle_ai_command(talker, content):
+        if plugin.handle_ai_command(talker, content, str(payload.get("sender") or "")):
             return None
 
         # ---- Emby 账号命令（/注册 /重置密码 /绑定 /解绑 /我的账号 /用户列表 /菜单）
@@ -2137,7 +2137,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.11.0"
+    plugin_version = "3.11.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2343,6 +2343,7 @@ class WxMovieBot(_PluginBase):
         self._ai_tool_events = []
         self._ai_progress_ctx = {}
         self._ai_progress_lock = threading.RLock()
+        self._ai_turns = {}          # 本地历史键表（/新开对话、清空记忆会遍历它）
         self._session_rot = {}
         self._session_turns = {}
         self._session_lock = threading.RLock()
@@ -3232,7 +3233,7 @@ class WxMovieBot(_PluginBase):
             self.save_data("session_nonce", self._session_nonce)
         except Exception:  # noqa: BLE001
             pass
-        for key in list(self._ai_turns):
+        for key in list(getattr(self, "_ai_turns", {}) or {}):
             self._forget_ai_turns(key)
         logger.info(f"AI 已新开对话：nonce={self._session_nonce}")
         return {"nonce": self._session_nonce, "ok": True}
@@ -3240,7 +3241,7 @@ class WxMovieBot(_PluginBase):
     def reset_session(self, talker: str = "", all_talkers: bool = False) -> Dict[str, Any]:
         """清空 AI 上下文（不再维护会话版本号）。"""
         if all_talkers:
-            for key in list(self._ai_turns):
+            for key in list(getattr(self, "_ai_turns", {}) or {}):
                 self._forget_ai_turns(key)
         elif talker:
             self._forget_ai_turns(talker)
@@ -3823,13 +3824,25 @@ class WxMovieBot(_PluginBase):
     # ---- Emby 账号命令 ----
 
     _AI_MEMORY_COMMANDS = ("/清空记忆", "/新对话", "/重置记忆", "/忘记上下文")
+    _AI_MEMORY_ALL_COMMANDS = ("/清空所有记忆", "/清空全部记忆", "/清空所有对话")
 
-    def handle_ai_command(self, talker: str, content: str) -> bool:
+    def handle_ai_command(self, talker: str, content: str, sender: str = "") -> bool:
         """命中 AI 记忆类命令就直接回，不进 AI。"""
         raw = str(content or "").strip().replace("／", "/")
         if not raw:
             return False
         head = raw.split()[0] if raw.split() else ""
+        if head in self._AI_MEMORY_ALL_COMMANDS:
+            if not self.is_admin_talker(talker, sender):
+                self.enqueue_for_wechat(talker, "这个命令只有管理员能用。")
+                return True
+            try:
+                reply = self.clear_all_ai_memory()
+            except Exception as error:  # noqa: BLE001
+                logger.error(f"{self.plugin_name} 清空全部记忆失败：{error!r}")
+                reply = "清空全部记忆失败了，稍后再试；日志里有 [wxmoviebot] 那段。"
+            self.enqueue_for_wechat(talker, reply)
+            return True
         if head not in self._AI_MEMORY_COMMANDS:
             return False
         try:
@@ -3839,6 +3852,12 @@ class WxMovieBot(_PluginBase):
             reply = "清空记忆失败了，稍后再试；日志里有 [wxmoviebot] 那段。"
         self.enqueue_for_wechat(talker, reply)
         return True
+
+    def clear_all_ai_memory(self) -> str:
+        """`/清空所有记忆`：全局换一代会话 + 清本地历史，所有群/私聊从头开始。"""
+        result = self.start_new_conversation()
+        logger.info(f"{self.plugin_name} 管理员清空全部记忆：nonce={result.get('nonce')}")
+        return f"🧠 已清空全部会话记忆（新一代会话 #{result.get('nonce')}），所有群和私聊都从头开始。"
 
     def reparse_pending(self, payload: Dict[str, Any]) -> None:
         """把「上一轮忙时排队的那条」重新喂给 message_parser（补齐 source / 渠道令牌）。"""

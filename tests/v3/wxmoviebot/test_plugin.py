@@ -2554,3 +2554,32 @@ def test_clear_memory_aliases_and_normal_text_untouched():
     _parse(module, _payload(content="清空记忆", msgId=99))
     assert not any("记忆已清空" in c.get("content", "")
                    for c in plugin._bridge_payload()["commands"])
+
+
+def test_admin_can_clear_all_memory():
+    plugin, module = _module(admin_talkers="wxid_admin")
+    before = plugin._ai_user_key("filehelper")
+    assert _parse(module, _payload(talker="wxid_admin", content="/清空所有记忆")) is None
+    after = plugin._ai_user_key("filehelper")
+    assert after != before and "#" in after
+    assert any("全部会话记忆" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_member_cannot_clear_all_memory():
+    plugin, module = _module(admin_talkers="wxid_admin")
+    before = plugin._ai_user_key("filehelper")
+    assert _parse(module, _payload(talker="wxid_member", content="/清空所有记忆")) is None
+    assert plugin._ai_user_key("filehelper") == before
+    assert any("只有管理员能用" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_clear_all_memory_aliases():
+    plugin, module = _module(admin_talkers="wxid_admin")
+    for cmd in ("/清空全部记忆", "/清空所有对话"):
+        plugin._bridge.setdefault("cmds", []).clear()
+        assert _parse(module, _payload(talker="wxid_admin", content=cmd,
+                                       msgId=hash(cmd) & 0xFFFF)) is None
+        assert any("全部会话记忆" in c.get("content", "")
+                   for c in plugin._bridge_payload()["commands"]), cmd
