@@ -704,6 +704,11 @@ class WxBridgeModule(_ModuleBase):
                 logger.info(f"群聊未被 @，静默：talker={talker} content={content[:40]!r}")
                 return None
             if policy == "smart":
+                if not at_hit and plugin.gate_enabled() and plugin.gate_mode() == "at_only":
+                    # 设置成「只回 @/引用」：没被叫就完全不响（不调门控、不进主对话）
+                    logger.info(f"群聊未 @/未引用，按 at_only 静默：talker={talker} "
+                                f"content={content[:40]!r}")
+                    return None
                 if not at_hit and plugin.group_in_cooldown(talker):
                     logger.info(f"群聊冷却中，静默：talker={talker}")
                     return None
@@ -2235,6 +2240,7 @@ class WxMovieBot(_PluginBase):
     _session_turns: Dict[str, int] = {}
     _session_lock: Any = None
     _ai_gate_enabled: bool = True
+    _ai_gate_mode: str = "at_only"      # at_only=只回 @/引用；smart=再让模型判一次
     _ai_gate_timeout: float = _AI_GATE_TIMEOUT
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
@@ -2371,6 +2377,8 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             self._session_rot = {}
         self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
+        _gate_mode = str(cfg.get("ai_gate_mode") or "").strip().lower()
+        self._ai_gate_mode = _gate_mode if _gate_mode in ("at_only", "smart") else "at_only"
         try:
             self._ai_gate_timeout = max(3.0, min(60.0, float(
                 cfg.get("ai_gate_timeout") if cfg.get("ai_gate_timeout") is not None
@@ -3325,6 +3333,11 @@ class WxMovieBot(_PluginBase):
 
     def gate_enabled(self) -> bool:
         return bool(getattr(self, "_ai_gate_enabled", True))
+
+    def gate_mode(self) -> str:
+        """at_only = 群里只回「@你 / 引用你」，其余直接静默；smart = 让模型再判一次。"""
+        mode = str(getattr(self, "_ai_gate_mode", "") or "")
+        return mode if mode in ("at_only", "smart") else "at_only"
 
     def ask_gate(self, talker: str, content: str) -> bool:
         """单独一条小会话判断「这条要不要回」：True=回，False=跳过。
@@ -5090,10 +5103,16 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_gate_enabled",
-                                "label": "群聊先门控再进主对话"}},
+                                "label": "群聊门控"}},
+                            {"component": "VSelect", "props": {
+                                "model": "ai_gate_mode",
+                                "label": "门控模式",
+                                "items": [
+                                    {"title": "只回 @/引用（其余全静默）", "value": "at_only"},
+                                    {"title": "让模型再判一次", "value": "smart"}]}},
                             {"component": "VTextField", "props": {
                                 "model": "ai_gate_timeout",
-                                "label": "门控超时（秒，超了直接放行）",
+                                "label": "模型门控超时（秒）",
                                 "placeholder": "8"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
@@ -5380,6 +5399,7 @@ class WxMovieBot(_PluginBase):
             "ai_first_byte_timeout": 150,
             "ai_session_max_turns": 20,
             "ai_gate_enabled": True,
+            "ai_gate_mode": "at_only",
             "ai_gate_timeout": 8,
             "ai_history": 6,
             "ai_shared_session": False,

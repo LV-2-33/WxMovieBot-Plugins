@@ -424,7 +424,7 @@ def test_parser_drops_self_messages():
 
 def test_parser_group_without_at_passes():
     """取消 @ 门槛后，群里没 @ 的消息也照样处理。"""
-    plugin, module = _module()
+    plugin, module = _module(ai_gate_mode="smart", )
     plugin._ai_first = True
     plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
     payload = _payload(talker="123@chatroom", content="今天聊什么")
@@ -1012,7 +1012,7 @@ def test_group_smart_skips_when_ai_returns_skip():
 
 
 def test_group_smart_replies_when_relevant():
-    plugin, module = _module()
+    plugin, module = _module(ai_gate_mode="smart", )
     captured = {}
 
     def fake(t, c, extra_system=""):
@@ -1046,7 +1046,7 @@ def test_group_at_policy_respects_names():
 
 
 def test_group_cooldown_stops_chatter():
-    plugin, module = _module(group_cooldown=30)
+    plugin, module = _module(ai_gate_mode="smart", group_cooldown=30)
     plugin.ask_ai = lambda t, c, extra_system="": "答"
     _parse(module, _payload(talker="123@chatroom", content="第一句"))
     assert len(plugin._bridge_payload()["commands"]) == 1
@@ -1862,7 +1862,7 @@ def test_empty_stream_auto_resets_and_retries():
 
 
 def test_admin_intent_guard_blocks_server_ops():
-    plugin, module = _module(ai_block_admin=True, admin_talkers="wxid_admin")
+    plugin, module = _module(ai_gate_mode="smart", ai_block_admin=True, admin_talkers="wxid_admin")
     called = []
     plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
     _parse(module, _payload(talker="123@chatroom", content="帮我重启一下服务器"))
@@ -2008,7 +2008,7 @@ def test_action_result_kept_when_notify_disabled():
 
 
 def test_member_blocked_admin_intent_and_commands():
-    plugin, module = _module(admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
+    plugin, module = _module(ai_gate_mode="smart", admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
     called = []
     plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
     _parse(module, _payload(talker="123@chatroom", content="帮我重启服务器"))
@@ -2027,7 +2027,7 @@ def test_admin_talker_allowed():
 
 
 def test_group_admin_by_sender_wxid():
-    plugin, module = _module(admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
+    plugin, module = _module(ai_gate_mode="smart", admin_talkers="wxid_admin", member_ai=True, group_cooldown=0)
     called = []
     plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
     # 群里的管理员本人
@@ -2406,7 +2406,7 @@ _QUOTE_XML = (
 
 def test_new_quote_type_is_not_dropped_as_nontext():
     """type=822083633 的引用回复以前被当非文本丢掉：现在靠 <refermsg> 认。"""
-    plugin, module = _module()
+    plugin, module = _module(ai_gate_mode="smart", )
     plugin.ask_ai = lambda *a, **k: "收到"
     payload = _payload(talker="52651142785@chatroom", type=822083633,
                        content=_QUOTE_XML, rawContent=_QUOTE_XML, msgId=42)
@@ -2496,7 +2496,7 @@ def test_gate_skips_before_main_conversation():
 
 
 def test_gate_yes_enters_main_conversation():
-    plugin, module = _module(group_cooldown=0)
+    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
     plugin._ai_stream = lambda *a, **k: (200, [
         'data: {"choices":[{"delta":{"content":"YES"}}]}'])
     plugin.ask_ai = lambda *a, **k: "主对话回答"
@@ -2508,7 +2508,7 @@ def test_gate_yes_enters_main_conversation():
 
 def test_gate_failure_fails_open():
     """门控自己挂了不能变成「不理人」：按要回处理。"""
-    plugin, module = _module(group_cooldown=0)
+    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
 
     def boom(*a, **k):
         raise RuntimeError("gate down")
@@ -2589,7 +2589,7 @@ def test_clear_all_memory_aliases():
 
 def test_gated_group_does_not_get_skip_instruction():
     """门控放行后，主对话不该再收到「默认不回、只输出 <SKIP>」。"""
-    plugin, module = _module(group_cooldown=0)
+    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
     captured = {}
     plugin.ask_gate = lambda t, c: True
     plugin._ai_stream = lambda *a, **k: (200, ['data: {"choices":[{"delta":{"content":"YES"}}]}'])
@@ -2654,3 +2654,49 @@ def test_gate_calls_model_for_ambiguous_chat():
         'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
     assert plugin.ask_gate("123@chatroom", "你玩的这是啥") is False
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------- 3.12.0：门控 at_only
+
+def test_at_only_mode_silences_without_at_and_without_gate_call():
+    """门控设成 at_only：没 @ 没引用 → 完全不响，连模型门控都不调用。"""
+    plugin, module = _module(group_cooldown=0)
+    gate_calls = []
+    plugin.ask_gate = lambda t, c: gate_calls.append(1) or True
+    plugin.ask_ai = lambda *a, **k: "不该出现"
+    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                                   content="这周的更新呢")) is None
+    assert gate_calls == []
+    assert not [c for c in plugin._bridge_payload()["commands"]
+                if "不该出现" in c.get("content", "")]
+
+
+def test_at_only_mode_replies_when_at():
+    plugin, module = _module(group_cooldown=0)
+    plugin.ask_ai = lambda *a, **k: "被叫就答"
+    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                                   content="@机器人 这周更新了什么", atText="@机器人")) is None
+    assert any("被叫就答" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_at_only_mode_replies_on_quote_of_bot():
+    plugin, module = _module(group_cooldown=0)
+    plugin.ask_ai = lambda *a, **k: "引用也答"
+    xml = ('<?xml version="1.0"?><msg><appmsg><title>引用问一句</title>'
+           '<refermsg><chatusr>self</chatusr><content>之前的回答</content></refermsg>'
+           '</appmsg></msg>')
+    plugin.quote_is_mine = lambda payload, quote: True
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                            type=822083633, content=xml, rawContent=xml))
+    assert any("引用也答" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_gate_mode_smart_still_uses_model():
+    plugin, module = _module(group_cooldown=0, ai_gate_mode="smart")
+    plugin._ai_stream = lambda *a, **k: (200, ['data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
+    plugin.ask_ai = lambda *a, **k: "不该出现"
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="你玩的这是啥"))
+    assert not [c for c in plugin._bridge_payload()["commands"]
+                if "不该出现" in c.get("content", "")]
