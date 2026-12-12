@@ -2720,3 +2720,15 @@ def test_agent_identity_keeps_sessions_separate():
 def test_empty_agent_identity_keeps_old_key():
     plugin = _plugin()
     assert plugin._ai_user_key("filehelper") == "filehelper"
+
+
+def test_agent_identity_exact_mode_uses_identity_alone():
+    plugin = _plugin(ai_agent_identity="wx", ai_agent_identity_mode="exact")
+    assert plugin._ai_user_key("filehelper") == "wx"
+    assert plugin._bridge_status()["aiAgentIdentityMode"] == "exact"
+
+
+def test_agent_identity_prefix_mode_keeps_sessions_apart():
+    plugin = _plugin(ai_agent_identity="wx")
+    assert plugin._ai_user_key("filehelper") == "wx:filehelper"
+    assert plugin._ai_user_key("123@chatroom") == "wx:123@chatroom"

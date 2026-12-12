@@ -287,6 +287,22 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
 Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
+## 3.12.2：Agent 身份两种用法（对齐真实账号 vs 会话隔离）
+
+你要的是「用新建的普通账号（`wx`，MP 里 id=2）身份跑」。源码里确认了两件事：
+
+1. MP 的 OpenAI 入口**不传 `is_channel_admin`**（`app/application/agent/session.py:process_message`
+   这个参数来自可信渠道入口，OpenAI 路径是 `None`），所以走这条路本身就不是"渠道管理员"；
+2. 但它确实把 `payload.user` 当 `user_id` **和** `username` 用，所以身份怎么写有讲究：
+
+| 模式 | payload.user | 效果 | 代价 |
+|---|---|---|---|
+| `prefix`（默认） | `wx:123@chatroom` | 各群/私聊会话隔离 | 用户名是复合串，可能对不上 `wx` 这个账号 |
+| `exact` | `wx` | 身份就是那个账号，能对上 | **所有聊天共用一条会话**（会重现越聊越慢） |
+
+配 `ai_agent_identity=wx` + `ai_agent_identity_mode=exact` 就是"以 wx 身份跑、共享一条记忆"；
+想保留隔离就留在 `prefix`。若 MP 是按数字 id 查账号，把身份写成 `2` 再试一次即可（status 里能看到回显）。
+
 ## 3.12.1：Agent 身份可配（换一个「账号」）
 
 MoviePilot 的 OpenAI 兼容层把 `payload.user` **同时**当 session_key 和 username/user_id
