@@ -294,7 +294,7 @@ _AI_GATE_PROMPT = (
     "判断这条微信群消息是否需要回复：需要就只输出 YES，不需要就只输出 SKIP。"
     "只输出一个词，不要解释，不要调用任何工具。"
 )
-_AI_GATE_TIMEOUT = 20.0
+_AI_GATE_TIMEOUT = 8.0
 
 #: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
 _TOOL_PROGRESS_MAX = 12
@@ -2142,7 +2142,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.11.2"
+    plugin_version = "3.11.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2230,6 +2230,7 @@ class WxMovieBot(_PluginBase):
     _session_turns: Dict[str, int] = {}
     _session_lock: Any = None
     _ai_gate_enabled: bool = True
+    _ai_gate_timeout: float = _AI_GATE_TIMEOUT
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
     _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
@@ -2365,6 +2366,12 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             self._session_rot = {}
         self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
+        try:
+            self._ai_gate_timeout = max(3.0, min(60.0, float(
+                cfg.get("ai_gate_timeout") if cfg.get("ai_gate_timeout") is not None
+                else _AI_GATE_TIMEOUT)))
+        except (TypeError, ValueError):
+            self._ai_gate_timeout = _AI_GATE_TIMEOUT
         self._progress_tool_to_wechat = self._as_bool(cfg.get("progress_tool_to_wechat"), True)
         try:
             self._progress_tool_gap = max(2.0, min(60.0, float(
@@ -3334,18 +3341,26 @@ class WxMovieBot(_PluginBase):
             ],
             "user": f"__gate__{self._cache_key(talker)}",
         }
+        started = time.monotonic()
         try:
             status, lines = self._ai_stream(
-                self._ai_endpoint(), self._ai_credential(), payload, _AI_GATE_TIMEOUT)
+                self._ai_endpoint(), self._ai_credential(), payload,
+                float(getattr(self, "_ai_gate_timeout", _AI_GATE_TIMEOUT)),
+                label="门控会话")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 门控请求失败，按「回」处理：{error!r}")
             return True
         if status and status >= 400:
             return True
+        elapsed = time.monotonic() - started
         answer = self._ai_collect(lines or []).strip().upper()
         if "SKIP" in answer or answer in ("不", "NO", "不回"):
-            logger.info(f"{self.plugin_name} 门控判定不回：{text[:40]!r}")
+            logger.info(f"{self.plugin_name} 门控判定不回（{elapsed:.1f}s）：{text[:40]!r}")
             return False
+        if not answer:
+            logger.info(f"{self.plugin_name} 门控没有明确结论（{elapsed:.1f}s），按要回处理")
+        else:
+            logger.info(f"{self.plugin_name} 门控放行（{elapsed:.1f}s）")
         return True
 
     def clear_ai_memory(self, talker: str) -> str:
@@ -3413,7 +3428,8 @@ class WxMovieBot(_PluginBase):
         return re.sub(r"[^0-9A-Za-z_@.-]", "_", talker or "")[:80] or "default"
 
     def _ai_stream(self, url: str, token: str, payload: Dict[str, Any],
-                   timeout: float, on_status: Any = None, on_tick: Any = None) -> Tuple[int, List[str]]:
+                   timeout: float, on_status: Any = None, on_tick: Any = None,
+                   label: str = "AI") -> Tuple[int, List[str]]:
         """发一次流式请求，返回 (HTTP 状态, SSE 原始行)。总超时由 deadline 控制。"""
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
@@ -3450,7 +3466,7 @@ class WxMovieBot(_PluginBase):
         state: Dict[str, Any] = {"reason": ""}
         try:
             lines = self._read_sse_lines(response, deadline, on_status, on_tick, state=state,
-                                         first_byte=first_byte, idle=idle)
+                                         first_byte=first_byte, idle=idle, label=label)
         finally:
             self._close_response(response)
         reason = str(state.get("reason") or "")
@@ -3465,7 +3481,8 @@ class WxMovieBot(_PluginBase):
     def _read_sse_lines(response: Any, deadline: float, on_status: Any = None,
                         on_tick: Any = None, state: Any = None,
                         first_byte: Optional[float] = None,
-                        idle: Optional[float] = None) -> List[str]:
+                        idle: Optional[float] = None,
+                        label: str = "AI") -> List[str]:
         """边收边判三个窗口：首段正文 / 空闲 / 总量。
 
         为什么用后台线程收：宿主 Agent 跑工具时**一个字节都不发**，同步
@@ -3500,7 +3517,7 @@ class WxMovieBot(_PluginBase):
             if now > deadline:
                 if state is not None:
                     state["reason"] = "deadline"
-                logger.warning("AI 响应到达总超时，使用已收到的部分内容")
+                logger.warning(f"{label} 响应到达总超时（{time.monotonic() - started:.0f}s），使用已收到的部分内容")
                 break
             if not got_content and now - started > first_limit:
                 if state is not None:
@@ -3512,7 +3529,7 @@ class WxMovieBot(_PluginBase):
             if got_content and now - last_at > idle_limit:
                 if state is not None:
                     state["reason"] = "idle"
-                logger.warning(f"AI 流 {idle_limit:.0f}s 没有新数据，主动收工")
+                logger.warning(f"{label} 流 {idle_limit:.0f}s 没有新数据，主动收工")
                 break
             try:
                 item = box.get(timeout=0.2)
@@ -5061,7 +5078,11 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_gate_enabled",
-                                "label": "群聊先门控再进主对话"}}]},
+                                "label": "群聊先门控再进主对话"}},
+                            {"component": "VTextField", "props": {
+                                "model": "ai_gate_timeout",
+                                "label": "门控超时（秒，超了直接放行）",
+                                "placeholder": "8"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
@@ -5347,6 +5368,7 @@ class WxMovieBot(_PluginBase):
             "ai_first_byte_timeout": 150,
             "ai_session_max_turns": 20,
             "ai_gate_enabled": True,
+            "ai_gate_timeout": 8,
             "ai_history": 6,
             "ai_shared_session": False,
             "new_conversation": False,
