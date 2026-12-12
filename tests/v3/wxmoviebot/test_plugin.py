@@ -2267,3 +2267,80 @@ def test_first_byte_timeout_is_configurable_and_exposed():
     assert status["aiFirstByteTimeout"] == 45.0
     form, defaults = plugin.get_form()
     assert defaults["ai_first_byte_timeout"] == 90
+
+
+# ---------------------------------------------------------------- 3.10.1：工具进度发微信再撤回
+
+def _progress_plugin(**cfg):
+    plugin = _plugin(**cfg)
+    recalled = []
+    plugin.recall_cmd = lambda cmd_id, timeout=2.0: recalled.append(cmd_id) or True
+    return plugin, recalled
+
+
+def _progress_cmds(plugin):
+    return [c for c in plugin._bridge_payload()["commands"]
+            if str(c.get("content", "")).startswith("🛠")]
+
+
+def test_tool_progress_is_sent_to_wechat():
+    plugin, recalled = _progress_plugin()
+    plugin.begin_ai_progress("filehelper", False, False)
+    plugin.note_ai_tool_event("（查询了 1 个技能说明，执行了 3 条命令）")
+    cmds = _progress_cmds(plugin)
+    assert len(cmds) == 1
+    assert "查询了 1 个技能说明" in cmds[0]["content"]
+    assert cmds[0]["talker"] == "filehelper"
+
+
+def test_tool_progress_recalls_previous_and_finish_recalls_last():
+    plugin, recalled = _progress_plugin()
+    plugin._progress_tool_gap = 0          # 测试里不节流
+    plugin.begin_ai_progress("filehelper", False, False)
+    plugin.note_ai_tool_event("（执行了 1 条命令）")
+    plugin.note_ai_tool_event("（执行了 2 条命令）")
+    cmds = _progress_cmds(plugin)
+    assert len(cmds) == 2
+    assert recalled and recalled[0] == cmds[0]["id"]      # 新的一条先把旧的撤掉
+    plugin.finish_ai_progress()
+    assert recalled[-1] == cmds[-1]["id"]                  # 收尾把最后一条撤掉
+
+
+def test_tool_progress_gap_throttles():
+    plugin, recalled = _progress_plugin()
+    plugin._progress_tool_gap = 30
+    plugin.begin_ai_progress("filehelper", False, False)
+    plugin.note_ai_tool_event("（执行了 1 条命令）")
+    plugin.note_ai_tool_event("（执行了 2 条命令）")
+    assert len(_progress_cmds(plugin)) == 1
+
+
+def test_tool_progress_can_be_disabled():
+    plugin, recalled = _progress_plugin(progress_tool_to_wechat=False)
+    plugin.begin_ai_progress("filehelper", False, False)
+    plugin.note_ai_tool_event("（执行了 1 条命令）")
+    assert _progress_cmds(plugin) == []
+
+
+def test_tool_progress_needs_a_running_turn():
+    plugin, recalled = _progress_plugin()
+    plugin.note_ai_tool_event("（执行了 1 条命令）")      # 没有 begin → 不发
+    assert _progress_cmds(plugin) == []
+
+
+def test_parser_sends_and_recalls_tool_progress():
+    """整轮跑下来：AI 期间的工具进度发出去，答完自动撤回。"""
+    plugin, module = _module()
+    recalled = []
+    plugin.recall_cmd = lambda cmd_id, timeout=2.0: recalled.append(cmd_id) or True
+
+    def fake_ai(talker, content, extra_system="", **kw):
+        plugin.note_ai_tool_event("（执行了 1 条命令）")
+        return "查完了，当前没有下载任务。"
+
+    plugin.ask_ai = fake_ai
+    assert _parse(module, _payload(content="查下载任务")) is None
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert any(c.startswith("🛠") for c in contents)
+    assert any("查完了" in c for c in contents)
+    assert recalled                                   # finish 撤回了那条工具提示

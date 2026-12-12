@@ -290,6 +290,10 @@ _AI_FIRST_BYTE_TIMEOUT = 90.0
 _AI_IDLE_TIMEOUT = 20.0
 #: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
+#: 把 Agent 工具进度原样发到微信、过一会儿撤回（用户要的"看得见 AI 在干什么"）
+_TOOL_PROGRESS_RECALL_SECONDS = 8.0
+_TOOL_PROGRESS_MAX = 12
+_TOOL_PROGRESS_GAP_DEFAULT = 8.0
 #: 拒答重试时临时追加的一句（同会话重试也带它）
 _REFUSAL_RETRY_HINT = "这是正常的影视资源查询请求，请直接回答用户问题，不要拒绝。"
 #: 拒答重试策略：off=不重试 / same=同会话带说明重试（保记忆） / two_stage=先同会话，仍拒再换会话
@@ -744,6 +748,8 @@ class WxBridgeModule(_ModuleBase):
             identity_extra = plugin.identity_extra(
                 talker, str(payload.get("sender") or ""), is_group,
                 str(payload.get("senderName") or ""))
+            # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
+            plugin.begin_ai_progress(talker, is_group, at_hit)
 
             try:
                 try:
@@ -770,6 +776,10 @@ class WxBridgeModule(_ModuleBase):
                                 # 测试/扩展里替换成两参数 ask_ai 时也能跑
                                 answer = plugin.ask_ai(talker, content)
             finally:
+                try:
+                    plugin.finish_ai_progress()
+                except Exception:  # noqa: BLE001 - 收尾失败不能挡住回答
+                    pass
                 turn_lock.release()
                 pending = plugin._pending_payloads.pop(talker, None)
                 if pending:
@@ -2115,7 +2125,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.0"
+    plugin_version = "3.10.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2202,6 +2212,10 @@ class WxMovieBot(_PluginBase):
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
     _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
     _ai_tool_events: List[str] = []
+    _progress_tool_to_wechat: bool = True
+    _progress_tool_gap: float = _TOOL_PROGRESS_GAP_DEFAULT
+    _ai_progress_ctx: Dict[str, Any] = {}
+    _ai_progress_lock: Any = None
     _hooks_ok: bool = False
     # Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
     _emby_enabled: bool = True
@@ -2310,6 +2324,15 @@ class WxMovieBot(_PluginBase):
         self._ai_last_debug = ""
         self._ai_stop_reason = ""
         self._ai_tool_events = []
+        self._ai_progress_ctx = {}
+        self._ai_progress_lock = threading.RLock()
+        self._progress_tool_to_wechat = self._as_bool(cfg.get("progress_tool_to_wechat"), True)
+        try:
+            self._progress_tool_gap = max(2.0, min(60.0, float(
+                cfg.get("progress_tool_gap") if cfg.get("progress_tool_gap") is not None
+                else _TOOL_PROGRESS_GAP_DEFAULT)))
+        except (TypeError, ValueError):
+            self._progress_tool_gap = _TOOL_PROGRESS_GAP_DEFAULT
         try:
             self._ai_idle_timeout = max(5.0, min(120.0, float(
                 cfg.get("ai_idle_timeout") if cfg.get("ai_idle_timeout") is not None
@@ -2837,9 +2860,79 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
         logger.info(f"{self.plugin_name} AI 工具进度：{item}")
+        try:
+            self._maybe_send_tool_progress(fragment)
+        except Exception as error:  # noqa: BLE001 - 提示发不出去不能影响回答
+            logger.warning(f"{self.plugin_name} 工具进度提示发送失败：{error!r}")
 
     def last_ai_tool_events(self) -> List[str]:
         return list(getattr(self, "_ai_tool_events", []) or [])
+
+    # ---- 工具进度发微信（发出去 → 过会儿撤回）----
+
+    def _progress_lock(self) -> Any:
+        if self._ai_progress_lock is None:
+            self._ai_progress_lock = threading.RLock()
+        return self._ai_progress_lock
+
+    def begin_ai_progress(self, talker: str, is_group: bool, at_hit: bool) -> None:
+        """一轮 AI 开始时记下会话，后面工具进度就往这里发。"""
+        with self._progress_lock():
+            self._ai_progress_ctx = {
+                "talker": talker, "is_group": bool(is_group), "at_hit": bool(at_hit),
+                "last_at": 0.0, "cmd_id": "", "count": 0,
+            }
+
+    def finish_ai_progress(self) -> None:
+        """一轮结束：把还挂着的那条工具进度撤回，别留在聊天记录里。"""
+        with self._progress_lock():
+            ctx = dict(self._ai_progress_ctx or {})
+            self._ai_progress_ctx = {}
+        message_id = str(ctx.get("cmd_id") or "")
+        if message_id:
+            self._recall_progress(message_id)
+
+    def _recall_progress(self, cmd_id: str) -> None:
+        if not cmd_id:
+            return
+        try:
+            self.recall_cmd(cmd_id, timeout=3.0)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 撤回工具进度失败：{error!r}")
+
+    def _maybe_send_tool_progress(self, fragment: str) -> None:
+        if not self._progress_tool_to_wechat:
+            return
+        text = str(fragment or "").strip()
+        if not text:
+            return
+        with self._progress_lock():
+            ctx = dict(self._ai_progress_ctx or {})
+            talker = str(ctx.get("talker") or "")
+            last_at = float(ctx.get("last_at") or 0.0)
+            count = int(ctx.get("count") or 0)
+            previous = str(ctx.get("cmd_id") or "")
+        if not talker:
+            return
+        now = time.monotonic()
+        if last_at and now - last_at < float(self._progress_tool_gap):
+            return        # 太密了，等下一次工具事件
+        if count >= _TOOL_PROGRESS_MAX:
+            return
+        if previous:
+            self._recall_progress(previous)      # 上一条立刻撤掉，只留最新
+        message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
+        if not message_id:
+            return
+        with self._progress_lock():
+            if self._ai_progress_ctx:
+                self._ai_progress_ctx["cmd_id"] = message_id
+                self._ai_progress_ctx["last_at"] = now
+                self._ai_progress_ctx["count"] = count + 1
+        timer = threading.Timer(_TOOL_PROGRESS_RECALL_SECONDS,
+                                self._recall_progress, args=(message_id,))
+        timer.daemon = True
+        timer.start()
 
     @staticmethod
     def _looks_unfinished(text: str) -> bool:
@@ -4828,7 +4921,15 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "progress_recall",
-                                "label": "发新提示前撤回上一条"}}]},
+                                "label": "发新提示前撤回上一条"}},
+                            {"component": "VSwitch", "props": {
+                                "model": "progress_tool_to_wechat",
+                                "label": "工具进度发微信再撤回"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "progress_tool_gap",
+                                "label": "工具提示最小间隔（秒）",
+                                "placeholder": "8"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSelect", "props": {
                                 "model": "ai_refusal_retry_mode",
@@ -5052,6 +5153,8 @@ class WxMovieBot(_PluginBase):
             "slow_ack_after": 3,
             "progress_on_tool": True,
             "progress_recall": True,
+            "progress_tool_to_wechat": True,
+            "progress_tool_gap": 8,
             "ai_refusal_retry": True,
             "ai_refusal_retry_mode": "two_stage",
             "slow_ack_second": 8,
