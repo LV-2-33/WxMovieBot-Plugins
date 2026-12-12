@@ -287,6 +287,23 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
 Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
+## 3.10.3：修好「忙时排队的那条消息永远丢失」
+
+12:33:14 群里有人 @ 机器人发「我是谁」，没有任何回复。日志对下来是两条问题叠在一起：
+
+1. 12:33:01 已经有一轮在跑（`hy4flash-free` 慢，跑满 90s 首段正文超时）；
+2. 「我是谁」在这轮没结束时到达 → 进 `_pending_payloads` 排队；
+3. 那轮结束后按设计要「1 秒后重放排队消息」，但重放调的是
+   `message_parser("WxBridge", payload)` —— **没带 `args` 里的 `source` / `channel_token`**，
+   `message_parser` 第一行 `if source != "wxbridge": return None` 直接丢掉。
+   于是这条消息**永远不会被回答**（这个 bug 从早期就在，只是很少碰到"上一轮还在跑"）。
+
+修法：新增 `WxMovieBot.reparse_pending(payload)`，重放时补齐 `source=wxbridge` 和渠道令牌；
+定时器改成调它。另外那轮的答案是 `<SKIP>`（群里没 @，smart 策略默认不回），
+所以整段看起来就是「安静了 90 秒 + 没有任何回复」。
+
+顺带按你的要求改提示词：列点从「· 」改成 `1. 2. 3.` 数字编号。
+
 ## 3.10.2：工具进度只在「下一条来了」时撤回
 
 3.10.1 是「8 秒后自动撤」——看到一半就消失，也容易出现"撤了又发"的跳动。

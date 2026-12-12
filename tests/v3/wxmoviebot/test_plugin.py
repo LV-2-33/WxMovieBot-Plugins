@@ -2358,3 +2358,30 @@ def test_tool_progress_never_recalls_by_time():
     assert recalled == []                       # 时间过去多久都不撤
     plugin.note_ai_tool_event("（执行了 2 条命令）")
     assert recalled and recalled[0] == _progress_cmds(plugin)[0]["id"]
+
+
+# ---------------------------------------------------------------- 3.10.3：排队消息重放
+
+def test_reparse_pending_uses_channel_token():
+    """忙时排队的那条消息要能真的重放（以前少了 source/token，第一行就 return None）。"""
+    plugin, module = _module()
+    plugin.ask_ai = lambda *a, **k: "补上的回答"
+    payload = _payload(content="我是谁", msgId=999)
+    plugin.reparse_pending(payload)
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert "补上的回答" in contents
+
+
+def test_reparse_pending_without_module_is_safe():
+    plugin = _plugin()
+    plugin._module = None
+    plugin.reparse_pending({"talker": "filehelper", "content": "x"})   # 不抛异常即可
+
+
+def test_system_prompt_asks_for_numbered_lists():
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = _scripted_stream(calls, [GOOD])
+    plugin.ask_ai("filehelper", "列一下")
+    system = calls[0]["messages"][0]["content"]
+    assert "1. 2. 3." in system and "不要用「· 」" in system

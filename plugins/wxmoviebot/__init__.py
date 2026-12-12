@@ -273,7 +273,7 @@ _AI_MODEL_ID = "moviepilot-agent"
 _AI_SYSTEM_PROMPT = (
     "你在微信里跟用户对话，用户看不到网页，只能看纯文本。"
     "用简体中文，直接给结论；不要用 Markdown 表格、代码块、标题或 ** 粗体，"
-    "需要列点就用「· 」。默认 300 字以内，除非用户明确要求详细。"
+    "需要列点就用「1. 2. 3.」这种数字编号（不要用「· 」）。默认 300 字以内，除非用户明确要求详细。"
     "需要片库/站点/订阅/下载信息时，直接用 MoviePilot 的工具去查，不要猜。"
     "片名、年份、评分、画质、链接、订阅 ID 这类事实必须来自工具返回；"
     "查不到就照实说没查到，不要编，也不要说「已订阅/已下载」这种没发生的结果。"
@@ -782,7 +782,9 @@ class WxBridgeModule(_ModuleBase):
                 turn_lock.release()
                 pending = plugin._pending_payloads.pop(talker, None)
                 if pending:
-                    threading.Timer(1.0, lambda p=pending: self.message_parser("WxBridge", p)).start()
+                    # 必须走插件的 reparse_pending：直接调 message_parser("WxBridge", p)
+                    # 少了 args 里的 source/channel_token，会第一行就 return None（这条消息就没了）
+                    threading.Timer(1.0, lambda p=pending: plugin.reparse_pending(p)).start()
             if answer and answer.strip().lower() in _SILENT_TOKENS:
                 if is_group and at_hit:
                     logger.info(f"被 @ 但模型想沉默，改成正常应答：talker={talker}")
@@ -2124,7 +2126,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.2"
+    plugin_version = "3.10.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3690,6 +3692,20 @@ class WxMovieBot(_PluginBase):
                    for t in self._admin_talkers)
 
     # ---- Emby 账号命令 ----
+
+    def reparse_pending(self, payload: Dict[str, Any]) -> None:
+        """把「上一轮忙时排队的那条」重新喂给 message_parser（补齐 source / 渠道令牌）。"""
+        module = self._module
+        if module is None or not payload:
+            return
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            module.message_parser(
+                body=body, form={},
+                args={"source": SOURCE_TAG, "channel_token": self._channel_secret},
+            )
+        except Exception as error:  # noqa: BLE001 - 排队消息处理失败只记日志
+            logger.error(f"{self.plugin_name} 重放排队消息失败：{error!r}")
 
     def emby_signup(self) -> Optional[EmbySignup]:
         return getattr(self, "_emby", None)
