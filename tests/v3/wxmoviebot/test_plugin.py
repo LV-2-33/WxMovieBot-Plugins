@@ -2515,7 +2515,7 @@ def test_gate_failure_fails_open():
 
     plugin._ai_stream = boom
     plugin.ask_ai = lambda *a, **k: "主对话回答"
-    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="在吗"))
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="今天在忙什么呢"))
     assert any("主对话回答" in c.get("content", "")
                for c in plugin._bridge_payload()["commands"])
 
@@ -2618,3 +2618,39 @@ def test_old_90s_first_byte_timeout_is_migrated():
     plugin.init_plugin({"enabled": True, "ai_first_byte_timeout": 90})
     plugin.emby_signup().stop()
     assert plugin._ai_first_byte_timeout == 90.0     # 迁过一次后尊重用户明确设置
+
+
+# ---------------------------------------------------------------- 3.11.4：门控收紧 + 快通道
+
+def test_gate_prompt_is_strict_about_others():
+    import importlib
+    mod = _load_plugin()
+    assert "拿不准就 SKIP" in mod._AI_GATE_PROMPT
+    assert "别人之间的闲聊" in mod._AI_GATE_PROMPT
+
+
+def test_gate_fastpass_on_media_keywords():
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [
+        'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
+    assert plugin.ask_gate("123@chatroom", "搜索泥面人 4K") is True
+    assert calls == []          # 没起门控请求
+
+
+def test_gate_short_message_skips_without_request():
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [])
+    assert plugin.ask_gate("123@chatroom", "？") is False
+    assert plugin.ask_gate("123@chatroom", "1") is False
+    assert calls == []
+
+
+def test_gate_calls_model_for_ambiguous_chat():
+    plugin = _plugin()
+    calls = []
+    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [
+        'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
+    assert plugin.ask_gate("123@chatroom", "你玩的这是啥") is False
+    assert len(calls) == 1

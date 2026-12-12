@@ -291,9 +291,14 @@ _AI_IDLE_TIMEOUT = 20.0
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
 #: 群消息「要不要回」的门控（单独一条小会话，只输出 YES/SKIP，不调工具）
 _AI_GATE_PROMPT = (
-    "判断这条微信群消息是否需要回复：需要就只输出 YES，不需要就只输出 SKIP。"
-    "只输出一个词，不要解释，不要调用任何工具。"
+    "你在判断群里一条消息要不要@机器人（MoviePilot 影视助手）回复。只输出 YES 或 SKIP，不要解释、不要调工具。"
+    "属于 YES 的只有三类：①@机器人或点名机器人；②引用机器人的话；③问片库/站点/订阅/下载/片源/字幕。"
+    "其余一律 SKIP，包括：别人之间的闲聊、聊游戏/生活/设备/工作、表情和单字、"
+    "看起来像在问群里其他人而不是问机器人的话。拿不准就 SKIP。"
 )
+#: 命中这些词就跳过门控直接进主对话（明显是找片/查库的请求）
+_RE_GATE_FASTPASS = re.compile(
+    r"(片|电影|剧|字幕|4K|2160|1080|下载|订阅|搜索|搜一下|资源|种子|站点|emby|Emby|片源|洗版|磁力|入库)")
 _AI_GATE_TIMEOUT = 8.0
 
 #: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
@@ -3332,6 +3337,13 @@ class WxMovieBot(_PluginBase):
         text = str(content or "").strip()
         if not text:
             return False
+        if len(text) <= 2:
+            # 单字/表情这类不值得起一次模型请求
+            logger.info(f"{self.plugin_name} 门控：内容太短，直接不回：{text!r}")
+            return False
+        if _RE_GATE_FASTPASS.search(text):
+            logger.info(f"{self.plugin_name} 门控：命中影视关键词，直接放行：{text[:40]!r}")
+            return True
         payload = {
             "model": _AI_MODEL_ID,
             "stream": True,
