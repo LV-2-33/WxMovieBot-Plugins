@@ -2427,3 +2427,44 @@ def test_old_quote_type_still_works():
     assert plugin.parse_quote(_QUOTE_XML)["title"] == "原始副标题"
     payload = _payload(type=49, content=_QUOTE_XML, rawContent=_QUOTE_XML)
     assert plugin.ingress_reason(payload, {"nonText": True}) == ""
+
+
+# ---------------------------------------------------------------- 3.10.9：会话自动轮换
+
+def test_session_rotates_after_max_turns():
+    """同一会话满 N 轮就换新 key，避免上下文越滚越慢。"""
+    plugin = _plugin(ai_session_max_turns=2)
+    before = plugin._ai_user_key("filehelper")
+    assert "r" not in before.split("#")[-1][:1]
+    plugin.note_ai_session_turn("filehelper")
+    assert plugin._ai_user_key("filehelper") == before
+    plugin.note_ai_session_turn("filehelper")      # 第 2 轮 → 轮换
+    after = plugin._ai_user_key("filehelper")
+    assert after == before + "r1"
+    assert plugin.get_data("session_rot") == {"filehelper": 1}
+
+
+def test_session_rotation_can_be_disabled():
+    plugin = _plugin(ai_session_max_turns=0)
+    before = plugin._ai_user_key("filehelper")
+    for _ in range(30):
+        plugin.note_ai_session_turn("filehelper")
+    assert plugin._ai_user_key("filehelper") == before
+
+
+def test_session_rotation_is_per_talker():
+    plugin = _plugin(ai_session_max_turns=1)
+    plugin.note_ai_session_turn("filehelper")
+    assert plugin._ai_user_key("filehelper").endswith("r1")
+    assert not plugin._ai_user_key("123@chatroom").endswith("r1")
+
+
+def test_rotation_survives_reload_from_saved_data():
+    plugin = _plugin(ai_session_max_turns=1)
+    plugin.note_ai_session_turn("filehelper")
+    saved = plugin.get_data("session_rot")
+    again = _plugin(ai_session_max_turns=1)
+    again.save_data("session_rot", saved)
+    again.init_plugin({"enabled": True, "ai_session_max_turns": 1})
+    again.emby_signup().stop()
+    assert again._ai_user_key("filehelper").endswith("r1")

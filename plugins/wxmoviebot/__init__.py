@@ -2121,7 +2121,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.8"
+    plugin_version = "3.10.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2204,6 +2204,10 @@ class WxMovieBot(_PluginBase):
     # 关掉就退回「每轮自己拼历史 messages」，上下文能力弱很多。
     _ai_server_session: bool = True
     _ai_refusal_mode: str = "two_stage"
+    _ai_session_max_turns: int = 20
+    _session_rot: Dict[str, int] = {}
+    _session_turns: Dict[str, int] = {}
+    _session_lock: Any = None
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
     _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
@@ -2322,6 +2326,21 @@ class WxMovieBot(_PluginBase):
         self._ai_tool_events = []
         self._ai_progress_ctx = {}
         self._ai_progress_lock = threading.RLock()
+        self._session_rot = {}
+        self._session_turns = {}
+        self._session_lock = threading.RLock()
+        try:
+            self._ai_session_max_turns = max(0, min(500, int(
+                cfg.get("ai_session_max_turns") if cfg.get("ai_session_max_turns") is not None
+                else 20)))
+        except (TypeError, ValueError):
+            self._ai_session_max_turns = 20
+        try:
+            self._session_rot = {
+                str(k): int(v) for k, v in (self.get_data("session_rot") or {}).items()
+            }
+        except Exception:  # noqa: BLE001
+            self._session_rot = {}
         self._progress_tool_to_wechat = self._as_bool(cfg.get("progress_tool_to_wechat"), True)
         try:
             self._progress_tool_gap = max(2.0, min(60.0, float(
@@ -3090,6 +3109,10 @@ class WxMovieBot(_PluginBase):
         self._ai_last_text = text[:200]
         logger.info(f"{self.plugin_name} AI 回答 {len(text)} 字 / {elapsed:.1f}s")
         self._remember_ai_turn(talker, content, text)
+        try:
+            self.note_ai_session_turn(talker)
+        except Exception:  # noqa: BLE001 - 计数失败不该影响回答
+            pass
         return text
 
     @staticmethod
@@ -3142,6 +3165,9 @@ class WxMovieBot(_PluginBase):
         base = "__shared__" if self._ai_shared_session else talker
         if self._session_nonce:
             base = f"{base}#{self._session_nonce}"
+        rot = int((self._session_rot or {}).get(talker, 0) or 0)
+        if rot:
+            base = f"{base}r{rot}"      # 该会话已经轮换过 rot 次
         return base + suffix
 
     @staticmethod
@@ -3249,6 +3275,35 @@ class WxMovieBot(_PluginBase):
             if role in ("user", "assistant") and isinstance(content, str) and content:
                 messages.append({"role": role, "content": content})
         return messages[-2 * self._ai_history:]
+
+    def note_ai_session_turn(self, talker: str) -> None:
+        """一轮答完记一笔；到 ai_session_max_turns 就给这个会话换一条新的。
+
+        为什么要轮换：宿主把工具结果也留在会话里（见过单条 64 万字符），
+        同一条会话越用越慢——实测首轮从十几秒涨到 90 秒以上。
+        """
+        limit = int(getattr(self, "_ai_session_max_turns", 0) or 0)
+        if limit <= 0 or not talker:
+            return
+        lock = getattr(self, "_session_lock", None)
+        if lock is None:
+            lock = self._session_lock = threading.RLock()
+        with lock:
+            turns = int((self._session_turns or {}).get(talker, 0) or 0) + 1
+            if turns < limit:
+                self._session_turns[talker] = turns
+                return
+            self._session_turns[talker] = 0
+            rot = int((self._session_rot or {}).get(talker, 0) or 0) + 1
+            self._session_rot[talker] = rot
+            try:
+                self.save_data("session_rot", dict(self._session_rot))
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 保存会话轮换标记失败：{error!r}")
+        logger.info(
+            f"{self.plugin_name} 会话自动轮换：talker={talker} 满 {limit} 轮 → 新会话 r{rot}"
+            f"（旧上下文不再带入，避免越用越慢）"
+        )
 
     def _remember_ai_turn(self, talker: str, question: str, answer: str) -> None:
         if self._ai_history <= 0 or self._ai_server_session:
@@ -4877,6 +4932,11 @@ class WxMovieBot(_PluginBase):
                                 "label": "首段正文超时（秒，盖住工具链静默期）",
                                 "placeholder": "150"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ai_session_max_turns",
+                                "label": "会话多少轮后自动换新（0=不换）",
+                                "placeholder": "20"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
@@ -5159,6 +5219,7 @@ class WxMovieBot(_PluginBase):
             "ai_timeout": 90,
             "ai_idle_timeout": 20,
             "ai_first_byte_timeout": 150,
+            "ai_session_max_turns": 20,
             "ai_history": 6,
             "ai_shared_session": True,
             "new_conversation": False,
