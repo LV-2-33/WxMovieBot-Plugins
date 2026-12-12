@@ -2385,6 +2385,8 @@ def test_system_prompt_asks_for_numbered_lists():
     plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
     assert "1. 2. 3." in system and "不要用「· 」" in system
+    assert "列资源/搜索结果时不限 300 字" in system
+    assert "字幕未核实" in system
 
 
 # ---------------------------------------------------------------- 3.10.4：新版引用回复（type 822083633）
