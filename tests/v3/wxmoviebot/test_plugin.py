@@ -2785,3 +2785,17 @@ def test_web_channel_requires_credentials_to_enable():
     ok = _plugin(ai_channel="web", ai_web_user="wx", ai_web_password="p")
     assert ok.ai_first_enabled() is True
     assert ok._bridge_status()["aiChannel"] == "web"
+
+
+def test_plugin_version_matches_package_metadata():
+    """3.13.2：源码里的 plugin_version 必须等于 package.v3.json 的 version。
+
+    这个断言就是为了防 3.11.4~3.13.1 那次事故：打包脚本替换没生效、也没断言，
+    结果包名是 3.13.1、插件页显示 3.11.3。
+    """
+    import json
+    import pathlib
+
+    meta_path = pathlib.Path(__file__).parents[3] / "package.v3.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))["WxMovieBot"]
+    assert WxMovieBotRef.plugin_version == meta["version"]
