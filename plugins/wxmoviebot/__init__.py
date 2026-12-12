@@ -290,8 +290,7 @@ _AI_FIRST_BYTE_TIMEOUT = 90.0
 _AI_IDLE_TIMEOUT = 20.0
 #: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
-#: 把 Agent 工具进度原样发到微信、过一会儿撤回（用户要的"看得见 AI 在干什么"）
-_TOOL_PROGRESS_RECALL_SECONDS = 8.0
+#: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
 _TOOL_PROGRESS_MAX = 12
 _TOOL_PROGRESS_GAP_DEFAULT = 8.0
 #: 拒答重试时临时追加的一句（同会话重试也带它）
@@ -2125,7 +2124,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.1"
+    plugin_version = "3.10.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2876,7 +2875,11 @@ class WxMovieBot(_PluginBase):
         return self._ai_progress_lock
 
     def begin_ai_progress(self, talker: str, is_group: bool, at_hit: bool) -> None:
-        """一轮 AI 开始时记下会话，后面工具进度就往这里发。"""
+        """一轮 AI 开始时记下会话，后面工具进度就往这里发。
+
+        撤回策略：**只由下一条触发**——新工具进度来了先撤旧的；整轮结束（回答发出）撤最后一条。
+        不再按固定秒数自动撤，这样一条工具进度可以一直挂在聊天里，直到有下一条取代它。
+        """
         with self._progress_lock():
             self._ai_progress_ctx = {
                 "talker": talker, "is_group": bool(is_group), "at_hit": bool(at_hit),
@@ -2884,7 +2887,7 @@ class WxMovieBot(_PluginBase):
             }
 
     def finish_ai_progress(self) -> None:
-        """一轮结束：把还挂着的那条工具进度撤回，别留在聊天记录里。"""
+        """一轮结束（回答即将发出）：撤掉还挂着的那条工具进度——它就是"下一条"。"""
         with self._progress_lock():
             ctx = dict(self._ai_progress_ctx or {})
             self._ai_progress_ctx = {}
@@ -2920,7 +2923,7 @@ class WxMovieBot(_PluginBase):
         if count >= _TOOL_PROGRESS_MAX:
             return
         if previous:
-            self._recall_progress(previous)      # 上一条立刻撤掉，只留最新
+            self._recall_progress(previous)      # 下一条来了才撤上一条，不按时间
         message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
         if not message_id:
             return
@@ -2929,10 +2932,6 @@ class WxMovieBot(_PluginBase):
                 self._ai_progress_ctx["cmd_id"] = message_id
                 self._ai_progress_ctx["last_at"] = now
                 self._ai_progress_ctx["count"] = count + 1
-        timer = threading.Timer(_TOOL_PROGRESS_RECALL_SECONDS,
-                                self._recall_progress, args=(message_id,))
-        timer.daemon = True
-        timer.start()
 
     @staticmethod
     def _looks_unfinished(text: str) -> bool:

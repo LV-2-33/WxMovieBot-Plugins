@@ -2344,3 +2344,17 @@ def test_parser_sends_and_recalls_tool_progress():
     assert any(c.startswith("🛠") for c in contents)
     assert any("查完了" in c for c in contents)
     assert recalled                                   # finish 撤回了那条工具提示
+
+
+def test_tool_progress_never_recalls_by_time():
+    """3.10.2：撤回只由「下一条」触发，不按秒数自动撤。"""
+    import time
+    plugin, recalled = _progress_plugin()
+    plugin._progress_tool_gap = 0
+    plugin.begin_ai_progress("filehelper", False, False)
+    plugin.note_ai_tool_event("（执行了 1 条命令）")
+    assert len(_progress_cmds(plugin)) == 1
+    time.sleep(0.4)
+    assert recalled == []                       # 时间过去多久都不撤
+    plugin.note_ai_tool_event("（执行了 2 条命令）")
+    assert recalled and recalled[0] == _progress_cmds(plugin)[0]["id"]
