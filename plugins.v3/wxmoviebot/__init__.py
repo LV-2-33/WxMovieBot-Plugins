@@ -590,7 +590,7 @@ class WxBridgeModule(_ModuleBase):
         content = str(payload.get("content") or "").strip()
         if not talker:
             return None
-        quote = plugin.parse_quote(content) if str(payload.get("type")) == "49" else {}
+        quote = plugin.parse_quote(content) if "<refermsg>" in content.lower() else {}
         if quote and quote.get("title"):
             # 引用消息的 M1 是整段 XML，本轮真正说的话在 <title> 里
             payload = dict(payload)
@@ -2126,7 +2126,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.3"
+    plugin_version = "3.10.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2679,13 +2679,19 @@ class WxMovieBot(_PluginBase):
             return "command"
         if "nontext" in skip:
             raw = str(payload.get("rawContent") or payload.get("content") or "")
-            is_quote = mtype == 49 and "<refermsg>" in raw.lower()
-            non_text = self._flag(flags, "nonText") or (
-                payload.get("type") is not None
-                and mtype not in (1, 42)
-                and not payload.get("cardUser")
-                and not is_quote
-            )
+            # 新版微信的引用回复不是 49（实测 type=822083633，appmsg <type>57</type>），
+            # 所以只认 <refermsg> 这个特征，别再拿类型号卡
+            is_quote = "<refermsg>" in raw.lower()
+            # 模块对引用回复也会把 nonText 标成 true（它只看类型号），
+            # 所以这里必须最后再「按 <refermsg> 豁免」，否则引用回复一律被丢
+            non_text = (
+                self._flag(flags, "nonText")
+                or (
+                    payload.get("type") is not None
+                    and mtype not in (1, 42)
+                    and not payload.get("cardUser")
+                )
+            ) and not is_quote
             if non_text:
                 return "nontext"
         if "unlisted" in skip and self._flag(flags, "unlisted"):
@@ -3584,7 +3590,7 @@ class WxMovieBot(_PluginBase):
 
     def parse_quote(self, content: str) -> Dict[str, str]:
         """
-        解析引用回复（type=49 的 appmsg XML）。
+        解析引用回复（appmsg XML，带 <refermsg> 就算；类型号 49 / 822083633 都见过）。
 
         返回 {} = 不是引用；否则 ``title`` 是本轮正文，``content``/``sender`` 是被引用的原文与发送者。
         """

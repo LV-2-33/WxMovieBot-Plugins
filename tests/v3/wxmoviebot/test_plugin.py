@@ -2385,3 +2385,40 @@ def test_system_prompt_asks_for_numbered_lists():
     plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
     assert "1. 2. 3." in system and "不要用「· 」" in system
+
+
+# ---------------------------------------------------------------- 3.10.4：新版引用回复（type 822083633）
+
+_QUOTE_XML = (
+    '<?xml version="1.0"?>\n<msg>\n\t<appmsg>\n\t\t<title>原始副标题</title>\n'
+    '\t\t<type>57</type>\n\t\t<refermsg>\n\t\t\t<displayname>新萌</displayname>\n'
+    '\t\t\t<chatusr>wxid_other</chatser>\n\t\t\t<content>泥面人 2026 1080p</content>\n'
+    '\t\t</refermsg>\n\t</appmsg>\n</msg>'
+).replace("chatser", "chatusr")
+
+
+def test_new_quote_type_is_not_dropped_as_nontext():
+    """type=822083633 的引用回复以前被当非文本丢掉：现在靠 <refermsg> 认。"""
+    plugin, module = _module()
+    plugin.ask_ai = lambda *a, **k: "收到"
+    payload = _payload(talker="52651142785@chatroom", type=822083633,
+                       content=_QUOTE_XML, rawContent=_QUOTE_XML, msgId=42)
+    assert plugin.ingress_reason(payload, {"nonText": True}) == ""
+    assert _parse(module, payload) is None
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert "收到" in contents
+
+
+def test_new_quote_type_extracts_typed_text():
+    plugin = _plugin()
+    quote = plugin.parse_quote(_QUOTE_XML)
+    assert quote["title"] == "原始副标题"          # 用户这轮打的字
+    assert "泥面人" in quote["content"]            # 被引用的原文
+    assert quote["display"] == "新萌"
+
+
+def test_old_quote_type_still_works():
+    plugin = _plugin()
+    assert plugin.parse_quote(_QUOTE_XML)["title"] == "原始副标题"
+    payload = _payload(type=49, content=_QUOTE_XML, rawContent=_QUOTE_XML)
+    assert plugin.ingress_reason(payload, {"nonText": True}) == ""

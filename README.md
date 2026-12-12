@@ -287,6 +287,33 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
 Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
+## 3.10.4：修好新版微信的「引用回复」被当非文本丢弃
+
+12:47:33 群里发的「原始副标题」没有任何反应。日志里这条是**引用回复**：
+
+```
+type=822083633   appmsg 内 <type>57</type>
+外层 <title>原始副标题</title>      ← 你打的字
+<refermsg><content>泥面人 2026 1080p</content></refermsg>   ← 被引用的原文
+```
+
+插件里有两处把引用写死成老类型 `49`：
+
+1. `parse_quote()` 只在 `type == "49"` 时调用 → 新版类型不解析，你打的字留在 XML 里；
+2. 入站 `nontext` 判定里 `is_quote = mtype == 49 and "<refermsg>" in raw` → 新版判不出引用。
+
+更坑的是**模块侧**也按类型号把这条标成 `flags.nonText=true`，所以即使服务端认出 `<refermsg>`，
+也会被这个 flag 短路丢掉（`ingressSkips: {'nontext': 3}` 就是它）。
+
+改法：
+
+- 引用判定**只认 `<refermsg>`**，不再看类型号（49 和新号都覆盖）；
+- `flags.nonText` 也按 `<refermsg>` 豁免：`non_text = (...) and not is_quote`；
+- `parse_quote` 的触发条件同步改成 `<refermsg>`。
+
+> 手机模块（Java）的 nonText 判定也还是按类型号，建议后续一起改成按 `<refermsg>` 认；
+> 插件侧这层豁免已经能兜住，不改模块也能用。
+
 ## 3.10.3：修好「忙时排队的那条消息永远丢失」
 
 12:33:14 群里有人 @ 机器人发「我是谁」，没有任何回复。日志对下来是两条问题叠在一起：
