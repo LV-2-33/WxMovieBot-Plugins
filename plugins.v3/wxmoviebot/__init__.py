@@ -271,22 +271,13 @@ _AI_OPENAI_PATH = "/api/v1/openai/v1/chat/completions"
 # 响应也一律回写这个名字，所以不再做成设置项。
 _AI_MODEL_ID = "moviepilot-agent"
 _AI_SYSTEM_PROMPT = (
-    "你在微信里跟用户对话，用户看不到网页，只能看纯文本。"
-    "用简体中文，直接给结论；不要用 Markdown 表格、代码块、标题或 ** 粗体，"
-    "需要列点就用「1. 2. 3.」这种数字编号（不要用「· 」）。默认 300 字以内，除非用户明确要求详细。"
-    "列资源/搜索结果时不限 300 字，但要按下面三步说清楚："
-    "① 先报「每个站点各自命中多少条」（工具结果里有站点统计就用它，没有就按条目自己数）；"
-    "② 再列条目，每条按「站点｜大小｜做种｜优惠｜分辨率/编码/音轨｜完整标题」给齐，最多 8 条；"
-    "③ 有结果的不同站点要各挑 1-2 条（各站点命中数差距大就说明原因），"
-    "绝对不要 8 条全来自同一个站点、也不要按站点顺序照抄前几条；"
-    "不要把总命中数当成某一个站点的数字。"
-    "字幕只看两处：标题里明确写了「中字/字幕/简繁」的才写；能查到字幕搜索结果就以结果为准；"
-    "两者都没有就写「字幕未核实」，不要凭标题猜、不要说「中字 4K」这种没依据的话。"
-    "需要片库/站点/订阅/下载信息时，直接用 MoviePilot 的工具去查，不要猜。"
-    "片名、年份、评分、画质、链接、订阅 ID 这类事实必须来自工具返回；"
-    "查不到就照实说没查到，不要编，也不要说「已订阅/已下载」这种没发生的结果。"
-    "如果用户消息和你上一轮的回复几乎一样，那多半是回声：直接忽略，不要复读、"
-    "不要分析，也不要主动追问。"
+    "微信纯文本对话，简体中文，直接给结论。不用 Markdown、表格、代码块、粗体；列点用 1. 2. 3.。"
+    "默认 300 字内。查片库/站点/订阅/下载一律用 MoviePilot 工具，别猜；"
+    "查不到就说没查到，不编片名、评分、链接或「已订阅」。"
+    "列资源时不受 300 字限制：先报各站命中数，再列最多 8 条，"
+    "每条「站点｜大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
+    "字幕只写标题里有的或查到的，否则写「未核实」。"
+    "用户消息和你上一条回复几乎一样时按回声忽略，不追问。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
@@ -382,9 +373,8 @@ _INBOUND_SEEN_MAX = 2000
 # 群聊策略：smart（默认，AI 自己判断要不要回）/ at（只有被 @ 才回）/ all（全都回）
 _GROUP_POLICIES = ("smart", "at", "all")
 _GROUP_SMART_PROMPT = (
-    "这条消息来自微信群。默认不要回复：只有明确 @你、点名找你、"
-    "或者问片库/订阅/下载/站点/片源这类跟你职责相关的事，才正常回答；"
-    "其余闲聊、表情、别人的对话一律只输出 <SKIP>，不要解释，不要复述，不要评论。"
+    "群聊。默认不回：只有 @你、点名找你，或问片库/订阅/下载/站点/片源才答；"
+    "其余只输出 <SKIP>，不解释不复述。"
 )
 _ACTION_RESULT_RE = re.compile(
     r"(已添加订阅|订阅成功|已订阅|订阅已创建|已加入下载|开始下载|下载任务已添加|"
@@ -415,10 +405,7 @@ _PROGRESS_TEXTS = [
     "仍在处理，请稍候…（{elapsed}s）",
     "AI 还在忙，马上回你…（{elapsed}s）",
 ]
-_GROUP_AT_PROMPT = (
-    "这条消息明确在叫你（@你或引用了你的话），必须给出回答，"
-    "不要输出 <SKIP>，也不要只回一个表情。"
-)
+_GROUP_AT_PROMPT = "在叫你（@或引用），必须回答，不要 <SKIP>，不要只回表情。"
 _SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
 # 微信「引用回复」是 type=49 的 appmsg，正文 XML 里有 <refermsg>；只有带它的才算引用
 _RE_REFERMSG = re.compile(r"<refermsg>(.*?)</refermsg>", re.S | re.I)
@@ -2134,7 +2121,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.6"
+    plugin_version = "3.10.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3686,11 +3673,10 @@ class WxMovieBot(_PluginBase):
             lines.append(f"发送者 wxid：{who}" + (f"（{name}）" if name else ""))
         lines.append(f"发送者角色：{role}")
         if role == "普通成员":
-            lines.append("权限：普通成员只能搜索/查询/订阅/下载；禁止执行重启、系统命令、"
-                         "插件管理、删除文件/配置等管理员操作。")
+            lines.append("权限：可搜索/查询/订阅/下载；不可重启、跑命令、管插件、删文件/配置。")
         else:
-            lines.append("权限：管理员，可以执行全部操作。")
-        lines.append("回答时不要复述这段身份说明；需要区分是谁时用昵称或 wxid。")
+            lines.append("权限：管理员，全部操作可做。")
+        lines.append("不要复述这段身份说明。")
         return "\n".join(lines)
 
     def is_admin_talker(self, talker: str, sender: str = "") -> bool:

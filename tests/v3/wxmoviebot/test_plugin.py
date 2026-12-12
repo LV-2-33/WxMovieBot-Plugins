@@ -1482,9 +1482,9 @@ def test_group_at_prompt_forbids_skip():
     plugin.ask_ai = fake
     _parse(module, _payload(talker="54560843942@chatroom", content="@机器人\u2005还在吗",
                             atText="@机器人\u2005"))
-    assert "必须给出回答" in captured["extra"]
-    assert "不要输出 <SKIP>" in captured["extra"]
-    assert "默认不要回复" not in captured["extra"]
+    assert "必须回答" in captured["extra"]
+    assert "不要 <SKIP>" in captured["extra"]
+    assert "默认不回" not in captured["extra"]
 
 
 def test_private_skip_is_converted_to_reply():
@@ -2066,7 +2066,7 @@ def test_system_prompt_has_no_time_line_but_has_no_fabrication_clause():
                   extra_system="[当前会话身份]\n会话类型：私聊")
     system = calls[0]["messages"][0]["content"]
     assert "[当前时间]" not in system
-    assert "不要编" in system and "没发生的结果" in system
+    assert "不编片名、评分、链接" in system
 
 
 def test_temp_session_keys_are_fixed():
@@ -2384,11 +2384,12 @@ def test_system_prompt_asks_for_numbered_lists():
     plugin._ai_stream = _scripted_stream(calls, [GOOD])
     plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
-    assert "1. 2. 3." in system and "不要用「· 」" in system
-    assert "列资源/搜索结果时不限 300 字" in system
-    assert "字幕未核实" in system
-    assert "每个站点各自命中多少条" in system
-    assert "不要 8 条全来自同一个站点" in system
+    assert "1. 2. 3." in system
+    assert "列资源时不受 300 字限制" in system
+    assert "字幕只写标题里有的或查到的" in system
+    assert "先报各站命中数" in system
+    assert "不同站各挑 1-2 条" in system
+    assert len(system) < 1200          # 3.10.7：提示词保持精简，别越堆越长
 
 
 # ---------------------------------------------------------------- 3.10.4：新版引用回复（type 822083633）
