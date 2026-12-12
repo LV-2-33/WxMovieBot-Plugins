@@ -1184,9 +1184,27 @@ class EmbySignup:
         self._generation = 0
         self._thread: Optional[threading.Thread] = None
         self._creds: Dict[str, Any] = {}
+        #: 同一个 wxid 的账号命令串行（并发两条 /注册 会各建一个号，绑定表只留后一个）
+        self._command_locks: Dict[str, Any] = {}
         self._creds_at = 0.0
         self._last_tick = 0.0
         self._last_result = ""
+
+    # ---------------------------------------------------------------- 串行锁
+
+    def _command_lock(self, wxid: str) -> Any:
+        """同一个微信的命令用同一把锁；表太大就顺手清掉没人在用的。"""
+        key = str(wxid or "-")
+        with self._lock:
+            lock = self._command_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._command_locks[key] = lock
+                if len(self._command_locks) > 200:
+                    for other, held in list(self._command_locks.items()):
+                        if other != key and not getattr(held, "_is_owned", lambda: False)():
+                            self._command_locks.pop(other, None)
+            return lock
 
     # ---------------------------------------------------------------- 配置
 
@@ -1489,8 +1507,9 @@ class EmbySignup:
         except Exception:  # noqa: BLE001 - 宿主接口变了也别让命令哑掉
             is_admin = False
         try:
-            texts = self.dispatch(action, args, wxid=wxid, talker=talker,
-                                  nickname=nickname, is_admin=is_admin, is_group=is_group)
+            with self._command_lock(wxid):
+                texts = self.dispatch(action, args, wxid=wxid, talker=talker,
+                                      nickname=nickname, is_admin=is_admin, is_group=is_group)
         except _CommandError as error:
             texts = [str(error)]
             self._last_result = f"{action}: 拒绝（{error}）"

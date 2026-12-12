@@ -897,3 +897,46 @@ def test_status_page_and_api_show_plugin_version():
     text = _page_text(plugin)
     assert f"v{plugin.plugin_version}" in text
     assert plugin._bridge_status()["pluginVersion"] == plugin.plugin_version
+
+
+# ---------------------------------------------------------------- 3.13.1：同 wxid 并发注册只建一个号
+
+def test_concurrent_register_same_wxid_creates_one_account():
+    """两条 /注册 同时到：命令锁让它们串行，第二条看到已绑定，不会再建号。"""
+    import threading
+    plugin, module, signup, fake = _with_fake()
+    original_create = fake.create_user
+
+    def slow_create(name):
+        time.sleep(0.2)              # 把窗口拉大，没有锁的话两条都会穿过去
+        return original_create(name)
+
+    fake.create_user = slow_create
+    payload_a = _payload(talker="wxid_a", msgId=7001, content="/注册 张三")
+    payload_b = _payload(talker="wxid_a", msgId=7002, content="/注册 李四")
+    threads = [threading.Thread(target=lambda p=p: _parse(module, p))
+               for p in (payload_a, payload_b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert len(fake.created) == 1                    # 只建了一个号（谁先到不确定）
+    rec = _binding(signup, "wxid_a")
+    assert rec and rec["emby_username"] == fake.created[0]
+    text = _reply(plugin)
+    assert "已绑定" in text                          # 第二条被告知已经绑过了
+
+
+def test_concurrent_register_different_wxid_still_works():
+    import threading
+    plugin, module, signup, fake = _with_fake()
+    payloads = [_payload(talker="wxid_a", msgId=7101, content="/注册 甲甲"),
+                _payload(talker="wxid_b", msgId=7102, content="/注册 乙乙")]
+    threads = [threading.Thread(target=lambda p=p: _parse(module, p)) for p in payloads]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert sorted(fake.created) == ["乙乙", "甲甲"]
+    assert _binding(signup, "wxid_a") and _binding(signup, "wxid_b")
