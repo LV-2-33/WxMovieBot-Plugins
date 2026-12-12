@@ -287,6 +287,41 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
 Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
+## 3.13.0：换路——走网页 Agent 流（身份=网页账号，权限按账号）
+
+`/openai/v1/chat/completions` 的鉴权是 **API Token（系统级）**，`payload.user` 只是会话键，
+所以换账号不影响权限（实测：`user=wx` 仍能读站点账号数据）。
+网页那条路不一样：`POST /api/v1/message/agent/stream` 走 `get_current_active_user`（**用户 JWT**），
+权限按登录账号判。
+
+实测（用 lv233 的 JWT）：
+
+```
+POST /api/v1/message/agent/stream
+{"text":"…","display_text":"…","session_id":"probe-session-1"}
+→ SSE：{"type":"start","session_id":"web-agent:1:…"}
+        {"type":"thinking","status":"running"} ×12
+        {"type":"tool","message":"（查询了 1 次数据）"} ×6
+        {"type":"delta","content":"当前登录账号名是 `lv233`（超级管理员）。"}
+        {"type":"done"}
+```
+
+所以新增「AI 通道」配置：
+
+| 通道 | 端点 | 身份/权限 | 说明 |
+|---|---|---|---|
+| `openai`（默认） | `/api/v1/openai/v1/chat/completions` | API Token，系统级 | 现有行为 |
+| `web` | `/api/v1/message/agent/stream` | **网页账号 JWT**，按账号权限 | 填 `ai_web_user` / `ai_web_password`，插件自动登录并缓存 JWT（过期前 60s 重登） |
+
+web 通道的实现细节：
+
+- `session_id` 用我们的会话键（`talker` + 轮换/身份），所以记忆仍按会话分开；
+- `text` 前面拼上系统规则，`display_text` 保留用户原话（网页历史里不会看到规则）；
+- `delta.content` 拼正文，`tool.message` 进工具进度（状态页可见），`error` 当失败；
+- 超时窗口沿用首段/空闲/总量三段式。
+
+> 注意：网页 Agent 是「网页聊天」语义，和 openai 通道的会话不共享记忆；换通道等于换了一段记忆。
+
 ## 3.12.2：Agent 身份两种用法（对齐真实账号 vs 会话隔离）
 
 你要的是「用新建的普通账号（`wx`，MP 里 id=2）身份跑」。源码里确认了两件事：

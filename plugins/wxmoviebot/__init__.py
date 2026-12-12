@@ -266,6 +266,9 @@ def _notify_type_enum() -> Any:
 # ---------------------------------------------------------------- 常量
 
 _AI_OPENAI_PATH = "/api/v1/openai/v1/chat/completions"
+#: 换路：走网页 Agent 的流式接口（用网页账号的 JWT，权限按该账号判）
+_AI_WEB_STREAM_PATH = "/api/v1/message/agent/stream"
+_AI_LOGIN_PATH = "/api/v1/login/access-token"
 # 宿主 OpenAI 兼容层只认这一个模型 ID（app/api/endpoints/openai.py 的 MODEL_ID）。
 # 它代表「MoviePilot 内置 Agent」，不是可切换的 LLM —— 请求里的 model 字段宿主不做任何分发，
 # 响应也一律回写这个名字，所以不再做成设置项。
@@ -2244,6 +2247,12 @@ class WxMovieBot(_PluginBase):
     #: 以哪个身份跑 Agent（MP 的 OpenAI 兼容层把 payload.user 同时当 session_key 和 username）
     _ai_agent_identity: str = ""
     _ai_agent_identity_mode: str = "prefix"   # prefix=身份:会话（隔离）；exact=只用身份（会话合并）
+    #: openai = /openai/v1/chat/completions（系统级，权限不跟账号）；web = 网页 Agent 流（JWT，权限按账号）
+    _ai_channel: str = "openai"
+    _ai_web_user: str = ""
+    _ai_web_password: str = ""
+    _web_token: str = ""
+    _web_token_exp: float = 0.0
     _ai_gate_timeout: float = _AI_GATE_TIMEOUT
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
@@ -2381,6 +2390,11 @@ class WxMovieBot(_PluginBase):
             self._session_rot = {}
         self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
         self._ai_agent_identity = str(cfg.get("ai_agent_identity") or "").strip()
+        _channel = str(cfg.get("ai_channel") or "openai").strip().lower()
+        self._ai_channel = _channel if _channel in ("openai", "web") else "openai"
+        self._ai_web_user = str(cfg.get("ai_web_user") or "").strip()
+        self._ai_web_password = str(cfg.get("ai_web_password") or "")
+        self._web_token, self._web_token_exp = "", 0.0
         _identity_mode = str(cfg.get("ai_agent_identity_mode") or "").strip().lower()
         self._ai_agent_identity_mode = _identity_mode if _identity_mode in ("prefix", "exact") else "prefix"
         _gate_mode = str(cfg.get("ai_gate_mode") or "").strip().lower()
@@ -2903,7 +2917,131 @@ class WxMovieBot(_PluginBase):
     # ---- AI 门面（模块在入站时调） ----
 
     def ai_first_enabled(self) -> bool:
+        if self._ai_channel == "web":
+            return bool(self._ai_web_user and self._ai_web_password)
         return bool(self._ai_first and self._ai_credential())
+
+    # ---- 换路：网页 Agent 流（JWT 身份，权限按账号）----
+
+    def _ai_web_login(self, force: bool = False) -> str:
+        """用网页账号登录拿 JWT（缓存到过期前 60 秒）。"""
+        now = time.time()
+        if not force and self._web_token and now < self._web_token_exp - 60:
+            return self._web_token
+        if not self._ai_web_user or not self._ai_web_password:
+            raise RuntimeError("没有配置网页账号/密码")
+        import base64  # noqa: PLC0415
+
+        import requests  # noqa: PLC0415
+
+        _, port = self._host_credential()
+        url = f"http://127.0.0.1:{port}{_AI_LOGIN_PATH}"
+        resp = requests.post(url, data={"username": self._ai_web_user,
+                                        "password": self._ai_web_password}, timeout=15)
+        if int(getattr(resp, "status_code", 0)) >= 400:
+            raise RuntimeError(f"网页账号登录失败：HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        token = str(data.get("access_token") or "")
+        if not token:
+            raise RuntimeError("网页账号登录没拿到 access_token")
+        exp = now + 1800
+        try:
+            payload = token.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            exp = float(json.loads(base64.urlsafe_b64decode(payload)).get("exp") or exp)
+        except Exception:  # noqa: BLE001
+            pass
+        self._web_token, self._web_token_exp = token, exp
+        return token
+
+    @staticmethod
+    def _collect_web_deltas(lines: List[str]) -> str:
+        """网页 Agent 的 SSE：`data: {"type":"delta","content":"…"}` 拼正文。"""
+        parts: List[str] = []
+        for line in lines or []:
+            text = str(line or "").strip()
+            if not text.startswith("data:"):
+                continue
+            raw = text[5:].strip()
+            if not raw or raw == "[DONE]":
+                continue
+            try:
+                event = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            kind = str(event.get("type") or "")
+            if kind == "delta":
+                parts.append(str(event.get("content") or ""))
+            elif kind == "error":
+                raise RuntimeError(str(event.get("message") or "网页 Agent 报错"))
+            elif kind == "done":
+                break
+        return "".join(parts)
+
+    def _ask_ai_web(self, talker: str, content: str, extra_system: str = "") -> Optional[str]:
+        """走 /api/v1/agent/stream：身份=网页账号，权限按那个账号判。"""
+        try:
+            token = self._ai_web_login()
+        except Exception as error:  # noqa: BLE001
+            self._ai_error = f"web-login: {error}"
+            logger.warning(f"{self.plugin_name} 网页 Agent 登录失败：{error!r}")
+            return None
+        _, port = self._host_credential()
+        rules = (extra_system or "").strip()
+        body = {
+            "text": (rules + "\n\n" + content) if rules else content,
+            "display_text": content,
+            "session_id": self._ai_user_key(talker),
+        }
+
+        def _tool_status(raw: str) -> None:
+            text = str(raw or "").strip()
+            if not text.startswith("data:"):
+                return
+            try:
+                event = json.loads(text[5:].strip())
+            except (ValueError, TypeError):
+                return
+            if str(event.get("type") or "") == "tool" and event.get("message"):
+                self.note_ai_tool_event(str(event["message"]))
+
+        started = time.monotonic()
+        try:
+            status, lines = self._ai_stream(
+                f"http://127.0.0.1:{port}{_AI_WEB_STREAM_PATH}", token, body,
+                self._ai_timeout, on_status=_tool_status, label="网页Agent")
+        except Exception as error:  # noqa: BLE001
+            self._ai_error = f"web-stream: {error}"
+            logger.warning(f"{self.plugin_name} 网页 Agent 请求失败：{error!r}")
+            return None
+        if status and status >= 400:
+            self._ai_error = f"web-http-{status}"
+            logger.warning(f"{self.plugin_name} 网页 Agent 返回 HTTP {status}")
+            if status == 401:
+                self._web_token = ""
+            return None
+        try:
+            raw = self._collect_web_deltas(lines)
+        except Exception as error:  # noqa: BLE001
+            self._ai_error = f"web-parse: {error}"
+            return None
+        elapsed = time.monotonic() - started
+        text = self._plain_text(self.strip_agent_status(raw), _AI_TEXT_LIMIT)
+        if not text:
+            self._ai_error = f"web-empty({elapsed:.1f}s)"
+            logger.warning(f"{self.plugin_name} 网页 Agent 没有正文（{elapsed:.1f}s）")
+            return None
+        self._ai_last_elapsed = round(elapsed, 1)
+        self._ai_last_chars = len(text)
+        self._ai_last_text = text[:200]
+        self._ai_last_debug = f"web status={status} lines={len(lines or [])}"
+        logger.info(f"{self.plugin_name} 网页 Agent 回答 {len(text)} 字 / {elapsed:.1f}s")
+        self._remember_ai_turn(talker, content, text)
+        try:
+            self.note_ai_session_turn(talker)
+        except Exception:  # noqa: BLE001
+            pass
+        return text
 
     def ai_failed_reply(self) -> str:
         return _AI_FAILED_REPLY
@@ -3028,6 +3166,9 @@ class WxMovieBot(_PluginBase):
         ready = self.ai_first_enabled()
         if not ready:
             return None
+
+        if self._ai_channel == "web":
+            return self._ask_ai_web(talker, content, extra_system)
 
         history = self._ai_messages(talker)
         system_text = _AI_SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
@@ -4490,6 +4631,8 @@ class WxMovieBot(_PluginBase):
             "aiTimeout": self._ai_timeout,
             "aiIdleTimeout": self._ai_idle_timeout,
             "aiFirstByteTimeout": self._ai_first_byte_timeout,
+            "aiChannel": self._ai_channel,
+            "aiWebUser": self._ai_web_user,
             "aiAgentIdentity": self._ai_agent_identity,
             "aiAgentIdentityMode": self._ai_agent_identity_mode,
             "lastAiStopReason": self._ai_stop_reason,
@@ -5117,10 +5260,24 @@ class WxMovieBot(_PluginBase):
                                 "label": "会话多少轮后自动换新（0=不换）",
                                 "placeholder": "20"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "ai_channel",
+                                "label": "AI 通道",
+                                "items": [
+                                    {"title": "openai（系统级，权限不跟账号）", "value": "openai"},
+                                    {"title": "网页 Agent 流（JWT，权限按账号）", "value": "web"}]}},
+                            {"component": "VTextField", "props": {
+                                "model": "ai_web_user",
+                                "label": "网页账号（web 通道用）",
+                                "placeholder": "wx"}},
+                            {"component": "VTextField", "props": {
+                                "model": "ai_web_password",
+                                "label": "网页密码（web 通道用）",
+                                "type": "password"}},
                             {"component": "VTextField", "props": {
                                 "model": "ai_agent_identity",
                                 "label": "Agent 身份（空=用会话 id）",
-                                "placeholder": "如 wx（你建的普通账号）"}},
+                                "placeholder": "仅 openai 通道用"}},
                             {"component": "VSelect", "props": {
                                 "model": "ai_agent_identity_mode",
                                 "label": "身份用法",
@@ -5427,6 +5584,9 @@ class WxMovieBot(_PluginBase):
             "ai_session_max_turns": 20,
             "ai_gate_enabled": True,
             "ai_gate_mode": "at_only",
+            "ai_channel": "openai",
+            "ai_web_user": "",
+            "ai_web_password": "",
             "ai_agent_identity": "",
             "ai_agent_identity_mode": "prefix",
             "ai_gate_timeout": 8,

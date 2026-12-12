@@ -2732,3 +2732,56 @@ def test_agent_identity_prefix_mode_keeps_sessions_apart():
     plugin = _plugin(ai_agent_identity="wx")
     assert plugin._ai_user_key("filehelper") == "wx:filehelper"
     assert plugin._ai_user_key("123@chatroom") == "wx:123@chatroom"
+
+
+# ---------------------------------------------------------------- 3.13.0：网页 Agent 通道
+
+_WEB_FRAMES = [
+    'data: {"type": "start", "session_id": "web-agent:1:abc"}',
+    'data: {"type": "thinking", "status": "running"}',
+    'data: {"type": "tool", "message": "（查询了 1 次数据）"}',
+    'data: {"type": "delta", "content": "当前订阅 3 个，"}',
+    'data: {"type": "delta", "content": "都在追更。"}',
+    'data: {"type": "done"}',
+]
+
+
+def test_collect_web_deltas_joins_text():
+    text = WxMovieBotRef._collect_web_deltas(_WEB_FRAMES)
+    assert text == "当前订阅 3 个，都在追更。"
+
+
+def test_collect_web_deltas_surfaces_errors():
+    import pytest
+    with pytest.raises(RuntimeError):
+        WxMovieBotRef._collect_web_deltas(['data: {"type":"error","message":"boom"}'])
+
+
+def test_web_channel_uses_jwt_and_records_tool_events():
+    plugin = _plugin(ai_channel="web", ai_web_user="wx", ai_web_password="p")
+    seen = {}
+    plugin._ai_web_login = lambda force=False: "jwt-token"
+
+    def fake_stream(url, token, payload, timeout, on_status=None, on_tick=None, label="AI"):
+        seen["url"], seen["token"], seen["body"] = url, token, payload
+        for frame in _WEB_FRAMES:
+            if on_status:
+                on_status(frame)
+        return 200, list(_WEB_FRAMES)
+
+    plugin._ai_stream = fake_stream
+    answer = plugin.ask_ai("123@chatroom", "订阅情况")
+    assert answer == "当前订阅 3 个，都在追更。"
+    assert seen["token"] == "jwt-token"
+    assert seen["url"].endswith("/api/v1/message/agent/stream")
+    assert seen["body"]["display_text"] == "订阅情况"
+    assert seen["body"]["session_id"] == "123@chatroom"
+    assert any("查询了 1 次数据" in e for e in plugin.last_ai_tool_events())
+
+
+def test_web_channel_requires_credentials_to_enable():
+    plugin = _plugin(ai_channel="web")
+    assert plugin.ai_first_enabled() is False
+    ok = _plugin(ai_channel="web", ai_web_user="wx", ai_web_password="p")
+    assert ok.ai_first_enabled() is True
+    assert ok._bridge_status()["aiChannel"] == "web"
