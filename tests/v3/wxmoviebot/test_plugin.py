@@ -2700,3 +2700,23 @@ def test_gate_mode_smart_still_uses_model():
     _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="你玩的这是啥"))
     assert not [c for c in plugin._bridge_payload()["commands"]
                 if "不该出现" in c.get("content", "")]
+
+
+# ---------------------------------------------------------------- 3.12.1：Agent 身份
+
+def test_agent_identity_prefixes_session_key():
+    plugin = _plugin(ai_agent_identity="wechat-agent")
+    key = plugin._ai_user_key("filehelper")
+    assert key.startswith("wechat-agent:")
+    assert key.endswith("filehelper")
+    assert plugin._bridge_status()["aiAgentIdentity"] == "wechat-agent"
+
+
+def test_agent_identity_keeps_sessions_separate():
+    plugin = _plugin(ai_agent_identity="wechat-agent")
+    assert plugin._ai_user_key("filehelper") != plugin._ai_user_key("123@chatroom")
+
+
+def test_empty_agent_identity_keeps_old_key():
+    plugin = _plugin()
+    assert plugin._ai_user_key("filehelper") == "filehelper"

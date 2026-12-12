@@ -2241,6 +2241,8 @@ class WxMovieBot(_PluginBase):
     _session_lock: Any = None
     _ai_gate_enabled: bool = True
     _ai_gate_mode: str = "at_only"      # at_only=只回 @/引用；smart=再让模型判一次
+    #: 以哪个身份跑 Agent（MP 的 OpenAI 兼容层把 payload.user 同时当 session_key 和 username）
+    _ai_agent_identity: str = ""
     _ai_gate_timeout: float = _AI_GATE_TIMEOUT
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
@@ -2377,6 +2379,7 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             self._session_rot = {}
         self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
+        self._ai_agent_identity = str(cfg.get("ai_agent_identity") or "").strip()
         _gate_mode = str(cfg.get("ai_gate_mode") or "").strip().lower()
         self._ai_gate_mode = _gate_mode if _gate_mode in ("at_only", "smart") else "at_only"
         try:
@@ -3223,6 +3226,11 @@ class WxMovieBot(_PluginBase):
         rot = int((self._session_rot or {}).get(talker, 0) or 0)
         if rot:
             base = f"{base}r{rot}"      # 该会话已经轮换过 rot 次
+        identity = str(getattr(self, "_ai_agent_identity", "") or "").strip()
+        if identity:
+            # MP 没有独立身份字段：payload.user 同时是 session_key 和 username。
+            # 用「身份:会话」既能换身份，又不会把各群/私聊的会话合并成一条。
+            base = f"{identity}:{base}"
         return base + suffix
 
     @staticmethod
@@ -4476,6 +4484,7 @@ class WxMovieBot(_PluginBase):
             "aiTimeout": self._ai_timeout,
             "aiIdleTimeout": self._ai_idle_timeout,
             "aiFirstByteTimeout": self._ai_first_byte_timeout,
+            "aiAgentIdentity": self._ai_agent_identity,
             "lastAiStopReason": self._ai_stop_reason,
             "lastAiToolEvents": self.last_ai_tool_events(),
             "aiHistory": self._ai_history,
@@ -5101,6 +5110,11 @@ class WxMovieBot(_PluginBase):
                                 "label": "会话多少轮后自动换新（0=不换）",
                                 "placeholder": "20"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ai_agent_identity",
+                                "label": "Agent 身份（空=用会话 id）",
+                                "placeholder": "如 lv233 或 wechat-agent"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_gate_enabled",
                                 "label": "群聊门控"}},
@@ -5400,6 +5414,7 @@ class WxMovieBot(_PluginBase):
             "ai_session_max_turns": 20,
             "ai_gate_enabled": True,
             "ai_gate_mode": "at_only",
+            "ai_agent_identity": "",
             "ai_gate_timeout": 8,
             "ai_history": 6,
             "ai_shared_session": False,

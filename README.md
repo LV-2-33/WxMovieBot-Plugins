@@ -287,6 +287,21 @@ POST /notify {"title":"x","text":"y","webhook":"file:///etc/passwd","host":false
 同时移除已并入本插件的独立插件 **EmbyMCP**（`plugins/embymcp`、`plugins.v3/embymcp`、图标、`package.v3.json` 条目）：
 Emby 建号 / 改密 / 绑定能力仍在本插件的 `/注册`、`/重置密码`、`/绑定` 等命令里，不再有独立插件和 MCP 协议层。
 
+## 3.12.1：Agent 身份可配（换一个「账号」）
+
+MoviePilot 的 OpenAI 兼容层把 `payload.user` **同时**当 session_key 和 username/user_id
+（`app/api/endpoints/openai.py`：`session_key = payload.user`、`username = payload.user or "openai-client"`，
+没有独立身份字段）。所以想换 Agent 的身份只能用「身份前缀」：
+
+- 新配置 `ai_agent_identity`（默认空 = 用会话 id）；
+- 填了以后 `payload.user = "<身份>:<会话>"`，例如 `wechat-agent:123@chatroomr2`：
+  - Agent 看到的 username/user_id 变成这个前缀身份；
+  - 各群/私聊的会话仍然分开（不会因为换身份把所有人并成一条）；
+- `/wxbridge/status` 会回显 `aiAgentIdentity`，方便确认。
+
+用途：想让它以「不是管理员」的身份跑（渠道授权里查不到这个用户名 → 走未绑定/普通身份），
+或想让它的记忆与之前的会话彻底分开，填一个新名字即可（配 `ai_session_max_turns` 一起用效果最好）。
+
 ## 3.12.0：群聊门控改成「只回 @/引用」
 
 按你的要求：群里**没被 @、没引用机器人**的消息，一律不响——而且**连门控模型调用都不发**（0 延迟、0 token）。
