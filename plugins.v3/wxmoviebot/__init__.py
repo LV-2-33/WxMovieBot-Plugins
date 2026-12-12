@@ -289,6 +289,13 @@ _AI_FIRST_BYTE_TIMEOUT = 150.0
 _AI_IDLE_TIMEOUT = 20.0
 #: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
+#: 群消息「要不要回」的门控（单独一条小会话，只输出 YES/SKIP，不调工具）
+_AI_GATE_PROMPT = (
+    "判断这条微信群消息是否需要回复：需要就只输出 YES，不需要就只输出 SKIP。"
+    "只输出一个词，不要解释，不要调用任何工具。"
+)
+_AI_GATE_TIMEOUT = 20.0
+
 #: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
 _TOOL_PROGRESS_MAX = 12
 _TOOL_PROGRESS_GAP_DEFAULT = 8.0
@@ -650,6 +657,10 @@ class WxBridgeModule(_ModuleBase):
         if msg_type == 42 or payload.get("cardUser"):
             return self._handle_card(plugin, talker, payload)
 
+        # ---- AI 记忆命令（/清空记忆 /新对话）
+        if plugin.handle_ai_command(talker, content):
+            return None
+
         # ---- Emby 账号命令（/注册 /重置密码 /绑定 /解绑 /我的账号 /用户列表 /菜单）
         # 拦截点放在这里：上面那几道护栏（echo/self/去重/回读/过旧）已经跑完，
         # 但还没进「宿主斜杠命令」和「AI」——命中就直接回，宿主不认识 /注册，AI 会抢答成说明。
@@ -729,6 +740,11 @@ class WxBridgeModule(_ModuleBase):
         if plugin.ai_first_enabled() and not plugin.is_deterministic_command(content) \
                 and (plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
                      or plugin._member_ai):
+            # 群聊没被叫：先用一条小会话判定要不要回（不通过就不进主对话、不占队列）
+            if is_group and not at_hit and plugin.gate_enabled() \
+                    and not plugin.ask_gate(talker, content):
+                plugin.enqueue_hint_stop(talker)
+                return None
             seq = plugin.begin_turn(talker)
             turn_lock = plugin.talker_lock(talker)
             if not turn_lock.acquire(timeout=1.0):
@@ -2121,7 +2137,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.10.9"
+    plugin_version = "3.11.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2208,6 +2224,7 @@ class WxMovieBot(_PluginBase):
     _session_rot: Dict[str, int] = {}
     _session_turns: Dict[str, int] = {}
     _session_lock: Any = None
+    _ai_gate_enabled: bool = True
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
     _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
@@ -2341,6 +2358,7 @@ class WxMovieBot(_PluginBase):
             }
         except Exception:  # noqa: BLE001
             self._session_rot = {}
+        self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
         self._progress_tool_to_wechat = self._as_bool(cfg.get("progress_tool_to_wechat"), True)
         try:
             self._progress_tool_gap = max(2.0, min(60.0, float(
@@ -3163,6 +3181,9 @@ class WxMovieBot(_PluginBase):
     def _ai_user_key(self, talker: str, suffix: str = "") -> str:
         """默认所有聊天共用一条 Agent 会话；关掉 ai_shared_session 才按 talker 分开。"""
         base = "__shared__" if self._ai_shared_session else talker
+        if base == "__shared__" and int(self._ai_session_max_turns or 0) > 0:
+            # 轮换按 talker 计数，共用键 + 轮换编号会串味（A 群 r1 和 B 群 r1 撞成同一条）
+            base = talker
         if self._session_nonce:
             base = f"{base}#{self._session_nonce}"
         rot = int((self._session_rot or {}).get(talker, 0) or 0)
@@ -3275,6 +3296,57 @@ class WxMovieBot(_PluginBase):
             if role in ("user", "assistant") and isinstance(content, str) and content:
                 messages.append({"role": role, "content": content})
         return messages[-2 * self._ai_history:]
+
+    def gate_enabled(self) -> bool:
+        return bool(getattr(self, "_ai_gate_enabled", True))
+
+    def ask_gate(self, talker: str, content: str) -> bool:
+        """单独一条小会话判断「这条要不要回」：True=回，False=跳过。
+
+        用独立会话（`__gate__`），不碰主对话上下文；失败/超时一律按「回」处理（fail-open），
+        绝不因为门控坏掉就不理人。
+        """
+        if not self.ai_first_enabled():
+            return True
+        text = str(content or "").strip()
+        if not text:
+            return False
+        payload = {
+            "model": _AI_MODEL_ID,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": _AI_GATE_PROMPT},
+                {"role": "user", "content": text[:300]},
+            ],
+            "user": f"__gate__{self._cache_key(talker)}",
+        }
+        try:
+            status, lines = self._ai_stream(
+                self._ai_endpoint(), self._ai_credential(), payload, _AI_GATE_TIMEOUT)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 门控请求失败，按「回」处理：{error!r}")
+            return True
+        if status and status >= 400:
+            return True
+        answer = self._ai_collect(lines or []).strip().upper()
+        if "SKIP" in answer or answer in ("不", "NO", "不回"):
+            logger.info(f"{self.plugin_name} 门控判定不回：{text[:40]!r}")
+            return False
+        return True
+
+    def clear_ai_memory(self, talker: str) -> str:
+        """`/清空记忆`：这条会话换新 key（旧上下文不再带入），并清掉本地历史。"""
+        with self._session_lock or threading.RLock():
+            rot = int((self._session_rot or {}).get(talker, 0) or 0) + 1
+            self._session_rot[talker] = rot
+            self._session_turns[talker] = 0
+            try:
+                self.save_data("session_rot", dict(self._session_rot))
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 保存会话轮换标记失败：{error!r}")
+            self._forget_ai_turns(talker)
+        logger.info(f"{self.plugin_name} 手动清空记忆：talker={talker} → 新会话 r{rot}")
+        return f"🧠 本会话记忆已清空（新会话 r{rot}），接着聊就行。"
 
     def note_ai_session_turn(self, talker: str) -> None:
         """一轮答完记一笔；到 ai_session_max_turns 就给这个会话换一条新的。
@@ -3749,6 +3821,24 @@ class WxMovieBot(_PluginBase):
                    for t in self._admin_talkers)
 
     # ---- Emby 账号命令 ----
+
+    _AI_MEMORY_COMMANDS = ("/清空记忆", "/新对话", "/重置记忆", "/忘记上下文")
+
+    def handle_ai_command(self, talker: str, content: str) -> bool:
+        """命中 AI 记忆类命令就直接回，不进 AI。"""
+        raw = str(content or "").strip().replace("／", "/")
+        if not raw:
+            return False
+        head = raw.split()[0] if raw.split() else ""
+        if head not in self._AI_MEMORY_COMMANDS:
+            return False
+        try:
+            reply = self.clear_ai_memory(talker)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 清空记忆失败：{error!r}")
+            reply = "清空记忆失败了，稍后再试；日志里有 [wxmoviebot] 那段。"
+        self.enqueue_for_wechat(talker, reply)
+        return True
 
     def reparse_pending(self, payload: Dict[str, Any]) -> None:
         """把「上一轮忙时排队的那条」重新喂给 message_parser（补齐 source / 渠道令牌）。"""
@@ -4931,11 +5021,15 @@ class WxMovieBot(_PluginBase):
                                 "model": "ai_first_byte_timeout",
                                 "label": "首段正文超时（秒，盖住工具链静默期）",
                                 "placeholder": "150"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "ai_session_max_turns",
                                 "label": "会话多少轮后自动换新（0=不换）",
                                 "placeholder": "20"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "ai_gate_enabled",
+                                "label": "群聊先门控再进主对话"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
@@ -5220,8 +5314,9 @@ class WxMovieBot(_PluginBase):
             "ai_idle_timeout": 20,
             "ai_first_byte_timeout": 150,
             "ai_session_max_turns": 20,
+            "ai_gate_enabled": True,
             "ai_history": 6,
-            "ai_shared_session": True,
+            "ai_shared_session": False,
             "new_conversation": False,
             "ai_log_payload": False,
             "group_policy": "smart",

@@ -2051,10 +2051,12 @@ def test_identity_extra_contains_sender_and_role():
     assert "普通成员" in other and "wxid_other" in other
 
 
-def test_session_key_shared_across_talkers():
+def test_session_key_shared_only_without_rotation():
+    """3.11.0：默认按会话分开（轮换按 talker 计，共用键会串味）；轮换关掉才允许共用。"""
     plugin = _plugin(ai_session_epoch=0)
-    assert plugin._ai_shared_session is True
-    assert plugin._ai_user_key("filehelper") == plugin._ai_user_key("123@chatroom") == "__shared__"
+    assert plugin._ai_user_key("filehelper") != plugin._ai_user_key("123@chatroom")
+    shared = _plugin(ai_session_epoch=0, ai_shared_session=True, ai_session_max_turns=0)
+    assert shared._ai_user_key("filehelper") == shared._ai_user_key("123@chatroom") == "__shared__"
 
 
 def test_system_prompt_has_no_time_line_but_has_no_fabrication_clause():
@@ -2468,3 +2470,87 @@ def test_rotation_survives_reload_from_saved_data():
     again.init_plugin({"enabled": True, "ai_session_max_turns": 1})
     again.emby_signup().stop()
     assert again._ai_user_key("filehelper").endswith("r1")
+
+
+# ---------------------------------------------------------------- 3.11.0：门控会话 / 清空记忆 / 会话隔离
+
+def test_shared_session_is_forced_per_talker_when_rotation_on():
+    """共用键 + 按 talker 轮换会串味（A 的 r1 撞上 B 的 r1），所以轮换开着就强制分会话。"""
+    plugin = _plugin(ai_shared_session=True, ai_session_max_turns=20)
+    assert plugin._ai_user_key("filehelper") != plugin._ai_user_key("123@chatroom")
+    off = _plugin(ai_shared_session=True, ai_session_max_turns=0)
+    assert off._ai_user_key("filehelper") == off._ai_user_key("123@chatroom") == "__shared__"
+
+
+def test_gate_skips_before_main_conversation():
+    """群聊没被 @：门控说不回 → 不进主对话，也不占会话队列。"""
+    plugin, module = _module(group_cooldown=0)
+    called = []
+    plugin._ai_stream = lambda *a, **k: (200, [
+        'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
+    plugin.ask_ai = lambda *a, **k: called.append(1) or "主对话回答"
+    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                                   content="今天好热")) is None
+    assert not called
+    assert not [c for c in plugin._bridge_payload()["commands"] if "主对话回答" in c.get("content", "")]
+
+
+def test_gate_yes_enters_main_conversation():
+    plugin, module = _module(group_cooldown=0)
+    plugin._ai_stream = lambda *a, **k: (200, [
+        'data: {"choices":[{"delta":{"content":"YES"}}]}'])
+    plugin.ask_ai = lambda *a, **k: "主对话回答"
+    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                                   content="这片有 4K 吗")) is None
+    assert any("主对话回答" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_gate_failure_fails_open():
+    """门控自己挂了不能变成「不理人」：按要回处理。"""
+    plugin, module = _module(group_cooldown=0)
+
+    def boom(*a, **k):
+        raise RuntimeError("gate down")
+
+    plugin._ai_stream = boom
+    plugin.ask_ai = lambda *a, **k: "主对话回答"
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="在吗"))
+    assert any("主对话回答" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_gate_not_used_when_at():
+    plugin, module = _module(group_cooldown=0)
+    gate_calls = []
+    plugin.ask_gate = lambda t, c: gate_calls.append(1) or False
+    plugin.ask_ai = lambda *a, **k: "被叫时的回答"
+    _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
+                            content="@机器人 在吗", atText="@机器人"))
+    assert gate_calls == []
+    assert any("被叫时的回答" in c.get("content", "")
+               for c in plugin._bridge_payload()["commands"])
+
+
+def test_clear_memory_command_rotates_and_replies():
+    plugin, module = _module()
+    before = plugin._ai_user_key("filehelper")
+    assert _parse(module, _payload(content="/清空记忆")) is None
+    after = plugin._ai_user_key("filehelper")
+    assert after == before + "r1"
+    contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
+    assert any("记忆已清空" in c for c in contents)
+
+
+def test_clear_memory_aliases_and_normal_text_untouched():
+    plugin, module = _module()
+    for cmd in ("/新对话", "/重置记忆", "/忘记上下文"):
+        plugin._bridge.setdefault("cmds", []).clear()
+        assert _parse(module, _payload(content=cmd, msgId=hash(cmd) & 0xFFFF)) is None
+        assert any("记忆已清空" in c.get("content", "")
+                   for c in plugin._bridge_payload()["commands"]), cmd
+    plugin.ask_ai = lambda *a, **k: "正常回答"
+    plugin._bridge.setdefault("cmds", []).clear()
+    _parse(module, _payload(content="清空记忆", msgId=99))
+    assert not any("记忆已清空" in c.get("content", "")
+                   for c in plugin._bridge_payload()["commands"])
