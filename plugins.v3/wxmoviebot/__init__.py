@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.56"
+    plugin_version = "3.14.57"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4925,6 +4925,9 @@ class WxMovieBot(_PluginBase):
     def group_at_hit(self, payload: Dict[str, Any],
                      quote: Optional[Dict[str, str]] = None) -> bool:
         """这条群消息是不是在叫我们（@、点名，或引用我们的话）。"""
+        # 最可靠判据：模块直接从 msgSource 解析出 atuserlist，并比对 selfWxid
+        if payload.get("atSelf") is True:
+            return True
         if quote and self.quote_is_mine(payload, quote):
             return True
         at_text = str(payload.get("atText") or "")
