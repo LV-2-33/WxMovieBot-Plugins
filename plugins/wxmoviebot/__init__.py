@@ -410,19 +410,6 @@ _REFUSAL_RE = re.compile(
     r"|无法(回答|回应|提供|协助)|不能(回答|回应|提供)|抱歉[，,].{0,20}(无法|不能))",
     re.IGNORECASE,
 )
-_PROGRESS_TEXTS = [
-    "还在查，稍等一下…（{elapsed}s）",
-    "正在检索片库，马上好…（{elapsed}s）",
-    "AI 正在翻数据，再等等…（{elapsed}s）",
-    "查询进行中，别急…（{elapsed}s）",
-    "还在跑，快好了…（{elapsed}s）",
-    "稍等，正在整理结果…（{elapsed}s）",
-    "再等一下，马上给你…（{elapsed}s）",
-    "正在核对信息…（{elapsed}s）",
-    "仍在处理，请稍候…（{elapsed}s）",
-    "AI 还在忙，马上回你…（{elapsed}s）",
-]
-_GROUP_AT_PROMPT = "在叫你（@或引用），必须回答，不要 <SKIP>，不要只回表情。"
 #: 门控已经判定「要回」之后，主对话就别再让它自己判一遍（否则又会冒 <SKIP>，还白费推理）
 _GROUP_GATED_PROMPT = "群聊，已确认需要你回答：直接回答，不要输出 <SKIP>。"
 _SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
@@ -693,9 +680,6 @@ class WxBridgeModule(_ModuleBase):
                 plugin._admin_blocked += 1
                 self._reply(talker, plugin._admin_block_reply)
                 return None
-            _is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
-            plugin._hint_for(talker, _is_group,
-                             plugin.group_at_hit(payload, quote) if _is_group else False)
             logger.info(f"WxBridge 入站命令 {content!r} -> MoviePilot")
             return CommingMessage(
                 channel=self.CHANNEL,
@@ -768,7 +752,6 @@ class WxBridgeModule(_ModuleBase):
             # 群聊没被叫：先用一条小会话判定要不要回（不通过就不进主对话、不占队列）
             if is_group and not at_hit and plugin.gate_enabled() \
                     and not plugin.ask_gate(talker, content):
-                plugin.enqueue_hint_stop(talker)
                 return None
             seq = plugin.begin_turn(talker)
             turn_lock = plugin.talker_lock(talker)
@@ -794,7 +777,6 @@ class WxBridgeModule(_ModuleBase):
                 str(payload.get("senderGroupName") or payload.get("senderName") or ""),
                 content,
                 bool(payload.get("isSelf")))
-            plugin._hint_for(talker, is_group, at_hit)
             identity_extra = plugin.identity_extra(
                 talker, str(payload.get("sender") or ""), is_group,
                 str(payload.get("senderName") or ""),
@@ -860,7 +842,6 @@ class WxBridgeModule(_ModuleBase):
                 return None
             if answer:
                 if plugin.should_suppress_ai_action(answer):
-                    plugin.enqueue_hint_stop(talker)
                     logger.info(f"AI 动作结果与通知重复，已抑制 AI 回复：{answer[:60]!r}")
                     return None
                 plugin._last_answer_at[talker] = time.monotonic()
@@ -881,7 +862,6 @@ class WxBridgeModule(_ModuleBase):
                 self._reply(talker, answer, quote=quote)
                 return None
             # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
-            plugin.enqueue_hint_stop(talker)
             if plugin.ai_fail_silent():
                 logger.info(f"WxBridge AI 未命中，按配置完全静默：{content!r}")
                 return None
@@ -893,7 +873,6 @@ class WxBridgeModule(_ModuleBase):
             return None
 
         # 走到这里只剩确定性命令（搜索/订阅/下载…）：也先下发进度提示
-        plugin._hint_for(talker, is_group, at_hit)
         return CommingMessage(
             channel=self.CHANNEL,
             userid=talker,
@@ -2203,7 +2182,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.29"
+    plugin_version = "3.14.30"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2248,10 +2227,7 @@ class WxMovieBot(_PluginBase):
     _group_cooldown: int = 8
     _last_group_reply: Dict[str, float] = {}
     # 进度提示：AI 迟迟不回时，按间隔反复告诉用户「还在查」，避免以为死了
-    _slow_ack_after: float = 10.0     # 没有工具事件时的兜底等待
     _progress_on_tool: bool = True    # 真实工具进度行一出现就发（不等兜底）
-    _slow_ack_second: float = 8.0     # 第二条提示（0=关）
-    _slow_ack_text: str = "正在查询…（已 {elapsed} 秒）"
     _last_incoming: Dict[str, Any] = {}
     _last_incoming_saved: float = 0.0
     _seen_inbound: Dict[str, float] = {}
@@ -2507,40 +2483,13 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             self._group_cooldown = 8
         self._last_group_reply = {}
-        try:
-            self._slow_ack_after = max(0.0, min(300.0,
-                float(cfg.get("slow_ack_after") if cfg.get("slow_ack_after") is not None else 3)))
-        except (TypeError, ValueError):
-            self._slow_ack_after = 3.0
         self._progress_on_tool = self._as_bool(cfg.get("progress_on_tool"), True)
         self._progress_recall = self._as_bool(cfg.get("progress_recall"), True)
         self._ai_refusal_retry = self._as_bool(cfg.get("ai_refusal_retry"), True)
         _refusal_mode = str(cfg.get("ai_refusal_retry_mode") or "").strip()
         if _refusal_mode not in _REFUSAL_MODES:
-            # 老配置只有开关：开 → 两段式，关 → 不重试
             _refusal_mode = "two_stage" if self._ai_refusal_retry else "off"
         self._ai_refusal_mode = _refusal_mode
-        try:
-            self._slow_ack_interval = max(1.0, min(120.0,
-                float(cfg.get("slow_ack_interval") if cfg.get("slow_ack_interval") is not None else 5)))
-        except (TypeError, ValueError):
-            self._slow_ack_interval = 5.0
-        try:
-            self._slow_ack_max = max(1, min(200,
-                int(cfg.get("slow_ack_max") or 60)))
-        except (TypeError, ValueError):
-            self._slow_ack_max = 60
-        raw_texts = str(cfg.get("slow_ack_texts") or "").strip()
-        self._slow_ack_texts = ([t.strip() for t in raw_texts.split("||") if t.strip()]
-                                if raw_texts else list(_PROGRESS_TEXTS))
-        self._last_progress_text = ""
-        try:
-            self._slow_ack_second = max(0.0, min(600.0,
-                float(cfg.get("slow_ack_second") if cfg.get("slow_ack_second") is not None else 8)))
-        except (TypeError, ValueError):
-            self._slow_ack_second = 8.0
-        self._slow_ack_text = str(
-            cfg.get("slow_ack_text") or "正在查询…（已 {elapsed} 秒）").strip() or "正在查询…（已 {elapsed} 秒）"
         self._last_incoming = {}
         self._last_incoming_saved = 0.0
         self._seen_inbound = {}
@@ -2909,7 +2858,6 @@ class WxMovieBot(_PluginBase):
         if not talker or not content:
             return ""
         self._remember_reply(talker, str(content))
-        self._clear_hints(talker)
         result: Dict[str, Any] = {}
         try:
             result = self._bridge_enqueue(talker, str(content), quote=quote)
@@ -4407,14 +4355,6 @@ class WxMovieBot(_PluginBase):
                 [cmd for cmd in cmds if isinstance(cmd, dict)][-_MAX_BRIDGE_CMDS:]
                 if isinstance(cmds, list) else []
             )
-            hints = saved.get("hints")
-            now_ms = int(time.time() * 1000)
-            state["hints"] = (
-                [h for h in hints
-                 if isinstance(h, dict)
-                 and now_ms - int(h.get("ts") or 0) <= 600000][-5:]
-                if isinstance(hints, list) else []
-            )
             stats = saved.get("stats")
             state["stats"] = dict(stats) if isinstance(stats, dict) else {}
             # 群聊不再要求 @：老状态里残留的 groupAtOnly=True / atNames 在这里清掉
@@ -4500,43 +4440,8 @@ class WxMovieBot(_PluginBase):
         # 兜底：模块没带 selfWxid，或老消息，用「最近说过的话」比对（阈值放宽到 4 字）
         return self.is_mirror(str(payload.get("talker") or ""), quoted, min_len=4)
 
-    def slow_ack_after(self) -> float:
-        return self._slow_ack_after
-
-    def slow_ack_text(self) -> str:
-        return self._slow_ack_text
-
     def progress_on_tool(self) -> bool:
         return self._progress_on_tool
-
-    def slow_ack_second(self) -> float:
-        return self._slow_ack_second
-
-    def render_progress(self, elapsed: int) -> str:
-        """进度文案：模板里有 {elapsed} 就替换，没有就自动补「（N 秒）」。"""
-        text = self._slow_ack_text
-        try:
-            if "{elapsed}" in text:
-                return text.format(elapsed=elapsed)
-            return f"{text}（{elapsed} 秒）"
-        except Exception:  # noqa: BLE001
-            return f"正在查询…（{elapsed} 秒）"
-
-    def slow_ack_interval(self) -> float:
-        return self._slow_ack_interval
-
-    def slow_ack_max(self) -> int:
-        return self._slow_ack_max
-
-    def render_random_progress(self, elapsed: int) -> str:
-        """随机一条「再等等」；避免连续重复。"""
-        pool = [t for t in self._slow_ack_texts if t != self._last_progress_text] or self._slow_ack_texts
-        text = random.choice(pool)
-        self._last_progress_text = text
-        try:
-            return text.format(elapsed=elapsed)
-        except (KeyError, IndexError, ValueError):
-            return f"{text}（{elapsed}s）"
 
     def progress_recall_enabled(self) -> bool:
         return self._progress_recall
@@ -4852,41 +4757,6 @@ class WxMovieBot(_PluginBase):
         logger.info(f"进度撤回：cmdId={cmd_id} msgId={mid} talker={talker}")
         return True
 
-    def _clear_hints(self, talker: str) -> None:
-        """发出正文/通知后清掉该会话的 hint 规格，避免模块重启后重放旧提示。"""
-        if not talker:
-            return
-        with self._lock():
-            state = self._bridge_state()
-            hints = [h for h in state.get("hints") or []
-                     if isinstance(h, dict) and h.get("talker") != talker]
-            if len(hints) != len(state.get("hints") or []):
-                state["hints"] = hints
-                self._save_bridge()
-
-    def _hint_for(self, talker: str, is_group: bool, at_hit: bool) -> None:
-        # 进度提示改由服务端按「AI 实际在干什么」发，模块不再用固定文案定时刷屏
-        return
-        if self._slow_ack_after <= 0 and self._slow_ack_second <= 0:
-            return
-        # 上一轮正文刚发出去 1 秒内不启动新提示，避免“正文后残留提示”的交叉
-        last = self._last_answer_at.get(talker, 0.0)
-        delay = 1.0 - (time.monotonic() - last)
-        if delay > 0:
-            threading.Timer(delay, lambda: self._hint_for(talker, is_group, at_hit)).start()
-            return
-        try:
-            self.enqueue_hint(
-                talker,
-                texts=self.progress_text_templates(),
-                after_ms=int(max(0.0, self._slow_ack_after) * 1000),
-                second_ms=int(max(0.0, self._slow_ack_second) * 1000),
-                interval_ms=int(max(1.0, self._slow_ack_interval) * 1000),
-                max_count=self._slow_ack_max,
-            )
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 下发进度提示失败：{error!r}")
-
     def progress(self, talker: str, text: str, min_gap: float = 8.0,
                  max_per_turn: int = 4) -> None:
         """按「实际进展」发一条进度消息（服务端发，模块只负责投递）。"""
@@ -4913,46 +4783,6 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 进度 → {talker}：{body[:40]}")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 进度发送失败：{error!r}")
-
-    def progress_text_templates(self) -> List[str]:
-        """第一条用 slow_ack_text，其余用随机文案；{elapsed} 统一换成模块的 {e}。"""
-        first = self._slow_ack_text.replace("{elapsed}", "{e}")
-        texts = [first]
-        for t in self._slow_ack_texts:
-            t2 = t.replace("{elapsed}", "{e}")
-            if t2 not in texts:
-                texts.append(t2)
-        return texts
-
-    def enqueue_hint_stop(self, talker: str) -> None:
-        try:
-            self._bridge_enqueue(talker, "", kind="hint_stop")
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 停止进度提示失败：{error!r}")
-
-    def enqueue_hint(self, talker: str, texts: List[str], after_ms: int,
-                     second_ms: int, interval_ms: int,
-                     max_count: int) -> Dict[str, Any]:
-        if not talker or not texts:
-            return {}
-        with self._lock():
-            state = self._bridge_state()
-            cmds = [cmd for cmd in state.get("cmds") or [] if isinstance(cmd, dict)]
-            stamp = int(time.time() * 1000)
-            self._cmd_seq += 1
-            cid = f"c-{stamp}-{self._cmd_seq}"
-            item: Dict[str, Any] = {
-                "id": cid, "talker": talker, "content": "", "ts": stamp,
-                "kind": "hint", "texts": texts[:20],
-                "after": int(after_ms), "second": int(second_ms),
-                "interval": int(interval_ms), "max": int(max_count),
-            }
-            hints = [h for h in state.get("hints") or []
-                     if isinstance(h, dict) and h.get("talker") != talker]
-            hints.append(item)
-            state["hints"] = hints[-5:]
-            version = self._bump_bridge(f"新增进度提示 {cid}")
-            return {"id": cid, "version": version, "pending": len(cmds)}
 
     def save_fixed_replies(self, raw: str) -> int:
         """运行时写入固定回复规则（持久化到插件 data，并立即生效）。"""
@@ -5228,11 +5058,6 @@ class WxMovieBot(_PluginBase):
             payload["configVersion"] = int(state.get("configVersion") or 0)
             if not include_config:
                 # 配置没变：只回版本 + 命令，避免每轮都全量带配置
-                payload["hints"] = [dict(h) for h in state.get("hints") or []
-                                    if isinstance(h, dict)][-5:]
-                payload["commands"] = [
-                    dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
-                ]
                 return payload
             for key in _BRIDGE_KEYS:
                 payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
@@ -5249,8 +5074,6 @@ class WxMovieBot(_PluginBase):
             payload["verbose"] = self._as_bool(cfg.get("bridge_verbose"), False)
             if self._channel_secret:
                 payload["channelToken"] = self._channel_secret
-            payload["hints"] = [dict(h) for h in state.get("hints") or []
-                                if isinstance(h, dict)][-5:]
             payload["commands"] = [
                 dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
             ]
@@ -6216,7 +6039,6 @@ class WxMovieBot(_PluginBase):
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_after",
                                 "label": "首条提示（秒，0=关）",
                                 "placeholder": "3"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
@@ -6249,7 +6071,6 @@ class WxMovieBot(_PluginBase):
                                 "label": "答不上来时完全不回（默认回一句提示）"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_text",
                                 "label": "进度文案（{elapsed}=已等秒数）",
                                 "placeholder": "正在查询…（已 {elapsed} 秒）"}}]},
                     ]},
@@ -6293,22 +6114,18 @@ class WxMovieBot(_PluginBase):
                                 "label": "通知带图（海报）"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_second",
                                 "label": "第二条提示（秒，0=关）",
                                 "placeholder": "8"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_interval",
                                 "label": "之后每条间隔（秒）",
                                 "placeholder": "5"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_max",
                                 "label": "最多几条（0=不限）",
                                 "placeholder": "60"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "slow_ack_texts",
                                 "label": "随机文案（|| 分隔，{elapsed}=秒）",
                                 "placeholder": "留空用内置 10 条"}}]},
                     ]},
@@ -6464,17 +6281,12 @@ class WxMovieBot(_PluginBase):
             "group_at_names": "",
             "group_cooldown": 8,
             "fixed_replies": "",
-            "slow_ack_after": 3,
             "progress_on_tool": True,
             "progress_recall": True,
             "progress_tool_to_wechat": True,
             "progress_tool_gap": 8,
             "ai_refusal_retry": True,
             "ai_refusal_retry_mode": "two_stage",
-            "slow_ack_second": 8,
-            "slow_ack_interval": 5,
-            "slow_ack_max": 60,
-            "slow_ack_texts": "",
             "bridge_channel": "poll",
             "bridge_poll_wait": 25,
             "bridge_img_wait_ms": 5000,
@@ -6484,7 +6296,6 @@ class WxMovieBot(_PluginBase):
             "bridge_verbose": False,
             "notify_strip_link": True,
             "notify_images": True,
-            "slow_ack_text": "正在查询…（已 {elapsed} 秒）",
             "ai_token": "",
             "notify_enabled": False,
             "ai_server_session": True,
