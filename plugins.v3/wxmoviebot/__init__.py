@@ -772,13 +772,13 @@ class WxBridgeModule(_ModuleBase):
             try:
                 plugin._last_mention = getattr(plugin, "_last_mention", {}) or {}
                 plugin._last_mention[talker] = str(payload.get("atText") or "")
-                if payload.get("isSelf"):
-                    _auto = getattr(plugin, "_bot_names_auto", None) or set()
-                    for _n in (payload.get("senderGroupName"), payload.get("senderName")):
-                        _n = str(_n or "").strip()
-                        if _n:
-                            _auto.add(_n)
-                    plugin._bot_names_auto = _auto
+                _self_name = str(payload.get("selfName") or "").strip()
+                if _self_name:
+                    _sn = getattr(plugin, "_self_names", None)
+                    if _sn is None:
+                        _sn = {}
+                        plugin._self_names = _sn
+                    _sn[talker] = _self_name
                 plugin._last_sender = getattr(plugin, "_last_sender", {}) or {}
                 plugin._last_sender[talker] = (
                     str(payload.get("sender") or ""),
@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.58"
+    plugin_version = "3.14.59"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2238,7 +2238,6 @@ class WxMovieBot(_PluginBase):
     _order_guard: bool = True
     # 群聊：smart / at / all；@ 名字；冷却秒数（防刷屏）
     _group_policy: str = "smart"
-    _group_at_names: List[str] = []
     _group_cooldown: int = 8
     _last_group_reply: Dict[str, float] = {}
     # 进度提示：AI 迟迟不回时，按间隔反复告诉用户「还在查」，避免以为死了
@@ -2481,7 +2480,6 @@ class WxMovieBot(_PluginBase):
             self._turn_lock_wait = 180.0
         policy = str(cfg.get("group_policy") or "smart").strip().lower()
         self._group_policy = policy if policy in _GROUP_POLICIES else "smart"
-        self._group_at_names = self._as_types(cfg.get("group_at_names"))
         fixed_value = cfg.get("fixed_replies")
         if isinstance(fixed_value, (list, tuple)):
             fixed_value = "\n".join(str(item) for item in fixed_value if str(item).strip())
@@ -3759,7 +3757,7 @@ class WxMovieBot(_PluginBase):
             mention = in_content or str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
             tokens = [t[1:].strip() for t in re.split(r"[\s\u2005]+", mention)
                       if t.startswith("@") and len(t) > 1]
-            bot_names = set(getattr(self, "_group_at_names", None) or [])
+            bot_names = ({str((getattr(self, "_self_names", {}) or {}).get(talker) or "")} - {""})
             # 去掉 @机器人 自己，剩下第一个才是要查的人
             target_name = next((t for t in tokens if t and t not in bot_names), "")
             logger.info(f"{self.plugin_name} MEMBER 分支：mine={mine} mention={mention!r} "
@@ -4924,30 +4922,15 @@ class WxMovieBot(_PluginBase):
 
     def group_at_hit(self, payload: Dict[str, Any],
                      quote: Optional[Dict[str, str]] = None) -> bool:
-        """这条群消息是不是在叫我们（@、点名，或引用我们的话）。"""
-        # 最可靠判据：模块直接从 msgSource 解析出 atuserlist，并比对 selfWxid
-        if payload.get("atSelf") is True:
-            return True
+        """这条群消息是不是在叫我们：只看「@自己显示名」和「引用自己」。"""
         if quote and self.quote_is_mine(payload, quote):
             return True
-        at_text = str(payload.get("atText") or "")
-        raw = str(payload.get("rawContent") or payload.get("content") or "")
-        hay = at_text or raw
-        if "@" not in hay:
-            return False
         self_name = str(payload.get("selfName") or "").strip()
-        names = list(self._group_at_names)
-        for extra in (self_name, *(getattr(self, "_bot_names_auto", None) or set())):
-            extra = str(extra or "").strip()
-            if extra and extra not in names:
-                names.append(extra)
-        if not names:
-            # 没配名字：有任何 @（含 @所有人）就算叫我们
-            return True
-        for name in names:
-            if "@" + name in hay or name and name in hay:
-                return True
-        return False
+        if not self_name:
+            return False          # 模块没给出自己的名字：无法判定，按未 @ 处理
+        hay = str(payload.get("atText") or payload.get("rawContent")
+                  or payload.get("content") or "")
+        return ("@" + self_name) in hay
 
     @staticmethod
     def _parse_fixed_rules(raw: str) -> List[tuple]:
@@ -6368,11 +6351,6 @@ class WxMovieBot(_PluginBase):
                                     {"title": "全都回（旧行为）", "value": "all"}]}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "group_at_names",
-                                "label": "群里叫你的名字（逗号分隔，空=任意 @ 都算）",
-                                "placeholder": "あ,文件助手"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VTextField", "props": {
                                 "model": "group_cooldown",
                                 "label": "群聊冷却（秒，期间不接话，0=关）",
                                 "placeholder": "8"}}]},
@@ -6598,7 +6576,6 @@ class WxMovieBot(_PluginBase):
             "new_conversation": False,
             "ai_log_payload": False,
             "group_policy": "smart",
-            "group_at_names": "",
             "group_cooldown": 8,
             "fixed_replies": "",
             "progress_on_tool": True,

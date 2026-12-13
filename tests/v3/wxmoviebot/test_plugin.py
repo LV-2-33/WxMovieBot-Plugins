@@ -213,7 +213,8 @@ def _module(config=None, **cfg):
 
 def _payload(**over):
     base = {"talker": "filehelper", "content": "搜一下星际穿越",
-            "type": 1, "isSelf": 0, "msgId": 1}
+            "type": 1, "isSelf": 0, "msgId": 1,
+            "selfName": "机器人", "atText": ""}
     base.update(over)
     return base
 
@@ -391,8 +392,8 @@ def test_channel_token_verification():
 # ---------------------------------------------------------------- 群 / 名片
 
 def test_group_message_without_at_reaches_ai():
-    """群消息不再识别 @：没 @ 我 也直接进 AI。"""
-    plugin, module = _module()
+    """策略 all 时，没 @ 我也直接进 AI。"""
+    plugin, module = _module(group_policy="all")
     plugin._ai_first = True
     plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
     assert _parse(module, _payload(talker="123@chatroom", content="没 @ 的消息")) is None
@@ -436,7 +437,8 @@ def test_parser_group_with_at_passes():
     plugin, module = _module()
     plugin._ai_first = True
     plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
-    payload = _payload(talker="123@chatroom", content="@あ\u2005今天聊什么")
+    payload = _payload(talker="123@chatroom", selfName="あ",
+                       content="@あ\u2005今天聊什么")
     assert _parse(module, payload) is None       # AI 直接回了，不交给宿主
     assert plugin._bridge_payload()["commands"][0]["content"] == "AI 答"
 
@@ -1034,14 +1036,14 @@ def test_group_at_policy_ignores_without_at():
 
 
 def test_group_at_policy_respects_names():
-    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin, module = _module(group_policy="at")
     plugin.ask_ai = lambda t, c, extra_system="": "答"
     # @ 别人 → 不回
     assert _parse(module, _payload(talker="123@chatroom",
                                    content="@别人\u2005帮我看看", atText="@别人\u2005")) is None
-    # @ 我 → 回
-    _parse(module, _payload(talker="123@chatroom",
-                           content="@あ\u2005SKAM 有吗", atText="@あ\u2005"))
+    # @ 我（selfName）→ 回
+    _parse(module, _payload(talker="123@chatroom", selfName="あ",
+                            content="@あ\u2005SKAM 有吗", atText="@あ\u2005"))
     assert plugin._bridge_payload()["commands"][-1]["content"] == "答"
 
 
@@ -1066,7 +1068,7 @@ QUOTE_XML = (
 
 def test_quote_from_self_triggers_at_policy():
     """引用我的消息 = 在叫我，即使没 @ 也要回（at 策略）。"""
-    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin, module = _module(group_policy="at")
     plugin.ask_ai = lambda t, c, extra_system="": "答：" + c
     _parse(module, _payload(talker="123@chatroom", type=49, content=QUOTE_XML,
                             selfWxid="wxid_bot"))
@@ -1075,11 +1077,11 @@ def test_quote_from_self_triggers_at_policy():
 
 
 def test_quote_from_other_ignored_under_at_policy():
-    plugin, module = _module(group_policy="at", group_at_names="あ")
+    plugin, module = _module(group_policy="at")
     plugin.ask_ai = lambda t, c, extra_system="": "不该回"
-    xml = QUOTE_XML.replace("wxid_bot", "wxid_someone")
+    xml = QUOTE_XML.replace("wxid_bot", "wxid_someone").replace("机器人", "某人")
     assert _parse(module, _payload(talker="123@chatroom", type=49, content=xml,
-                                   selfWxid="wxid_bot")) is None
+                                   selfWxid="wxid_bot", selfName="某人")) is None
     assert plugin._bridge_payload()["commands"] == []
 
 
@@ -1463,7 +1465,7 @@ def test_config_version_bumps_on_plugin_reload():
 # ---------------------------------------------------------------- 被 @ 必须回答
 
 def test_group_at_never_silent_even_if_model_returns_skip():
-    plugin, module = _module(group_policy="smart", group_at_names="机器人")
+    plugin, module = _module(group_policy="smart")
     plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "<SKIP>"
     _parse(module, _payload(talker="54560843942@chatroom", content="@机器人\u2005还在吗",
                             atText="@机器人\u2005"))
@@ -1472,7 +1474,7 @@ def test_group_at_never_silent_even_if_model_returns_skip():
 
 
 def test_group_at_prompt_forbids_skip():
-    plugin, module = _module(group_policy="smart", group_at_names="机器人")
+    plugin, module = _module(group_policy="smart")
     captured = {}
 
     def fake(t, c, extra_system="", progress_cb=None):
@@ -2071,7 +2073,8 @@ def test_ai_failure_hint_in_group_when_at():
     plugin, module = _module(admin_talkers="wxid_admin", group_cooldown=0)
     plugin.ask_ai = lambda *a, **k: None
     payload = _payload(talker="123@chatroom", sender="wxid_member",
-                       content="@文件助手 这周的更新呢", atText="@文件助手")
+                       content="@文件助手 这周的更新呢", atText="@文件助手",
+                       selfName="文件助手")
     assert _parse(module, payload) is None
     assert any("没答上来" in c.get("content", "")
                for c in plugin._bridge_payload()["commands"])
