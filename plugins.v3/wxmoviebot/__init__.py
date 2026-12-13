@@ -2204,7 +2204,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.72"
+    plugin_version = "3.14.73"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2997,7 +2997,8 @@ class WxMovieBot(_PluginBase):
                 break
         return "".join(parts)
 
-    def _ask_ai_web(self, talker: str, content: str, extra_system: str = "") -> Optional[str]:
+    def _ask_ai_web(self, talker: str, content: str, extra_system: str = "",
+                    base_system: str = "") -> Optional[str]:
         """走 /api/v1/agent/stream：身份=网页账号，权限按那个账号判。"""
         try:
             token = self._ai_web_login()
@@ -3008,7 +3009,7 @@ class WxMovieBot(_PluginBase):
         _, port = self._host_credential()
         # web 通道也要带基础系统提示：MP Agent 有它自己的 system，但我们要求的
         # 纯文本 / 300 字 / 不编造这些规则必须每次都说，否则就丢了。
-        rules = (_AI_SYSTEM_PROMPT + ("\n\n" + extra_system if extra_system else "")).strip()
+        rules = (str(base_system or "") + ("\n\n" + extra_system if extra_system else "")).strip()
         body = {
             "text": (rules + "\n\n" + content) if rules else content,
             "display_text": content,
@@ -3283,8 +3284,9 @@ class WxMovieBot(_PluginBase):
         if len(body) > max_chars:
             body = body[:max_chars] + "\n…（后续省略）"
         try:
+            # 只给整理提示：基础系统提示里「300 字/列资源格式」对压缩没意义，还会抢格式
             return self.ask_ai(talker, body, extra_system=self._INTERNAL_PROMPT,
-                               channel="openai")
+                               channel="openai", base_system=False)
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 内部整理调用失败：{error!r}")
             return None
@@ -4103,21 +4105,24 @@ class WxMovieBot(_PluginBase):
     def ask_ai(self, talker: str, content: str, extra_system: str = "",
                progress_cb: Any = None, _retry: bool = False,
                _session_suffix: str = "", on_tick: Any = None,
-               channel: str = "") -> Optional[str]:
+               channel: str = "", base_system: bool = True) -> Optional[str]:
         """问一次智能助手；失败一律返回 None（调用方回退到 MoviePilot 的搜索）。"""
         ready = self.ai_first_enabled()
         if not ready:
             return None
 
+        base = _AI_SYSTEM_PROMPT if base_system else ""
         mode = str(channel or self._ai_channel or "openai").strip().lower()
         if mode == "web":
-            return self._ask_ai_web(talker, content, extra_system)
+            return self._ask_ai_web(talker, content, extra_system,
+                                    base_system=base)
         if not self._ai_credential():
             # 强制 openai 时需要系统级 token，没有就退回 web
             return self._ask_ai_web(talker, content, extra_system)
 
         history = self._ai_messages(talker)
-        system_text = _AI_SYSTEM_PROMPT + (("\n\n" + extra_system) if extra_system else "")
+        system_text = (base + ("\n\n" + extra_system if extra_system else "")).strip() \
+            or (extra_system or "")
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
         messages.extend(history)
         messages.append({"role": "user", "content": content})
