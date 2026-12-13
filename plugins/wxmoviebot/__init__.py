@@ -62,6 +62,7 @@ _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
 # 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
 _RE_NOISE = re.compile(
     r"^(你?撤回了一条消息|.*拍了拍.*|.*加入了群聊|.*邀请.*加入了?群聊|.*修改群名为.*)$")
+_RE_VOICE_TOOL = re.compile(r"\[\[\s*VOICE\s*[:：]\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_VIDEO_TOOL = re.compile(r"\[\[\s*VIDEO\s*[:：]\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_IMAGE_TOOL = re.compile(r"\[\[\s*IMAGE\s*[:：]\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_MEMBER_TOOL = re.compile(r"\[\[\s*MEMBER\s*[:：]\s*([^\]#\s]{1,24})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
@@ -821,6 +822,7 @@ class WxBridgeModule(_ModuleBase):
                 "· [[GROUP:#天数]]    整群全量记录要点\n"
                 "· [[VIDEO:手机路径或http链接]]  发一个视频（链接会先下载再发）\n"
                 "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
+                "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
                 "最终回答里不要保留这些标记。")
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
@@ -2218,7 +2220,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.77"
+    plugin_version = "3.14.78"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3946,17 +3948,29 @@ class WxMovieBot(_PluginBase):
                 nonlocal system
                 system = (extra_system + f"\n[工具结果 {tag}]\n" + str(body)[:8000])
 
-            m = _RE_VIDEO_TOOL.search(text)
-            if m and used.get("video", 0) < 2:
-                used["video"] = used.get("video", 0) + 1
+            m = _RE_VOICE_TOOL.search(text)
+            if m and used.get("voice", 0) < 2:
+                used["voice"] = used.get("voice", 0) + 1
                 vp = m.group(1).strip()
                 try:
-                    self._bridge_enqueue(talker, vp, kind="video")
-                    logger.info(f"{self.plugin_name} 工具 VIDEO：{vp[:120]}")
-                    _append("VIDEO", f"已提交发送：{vp[:120]}")
+                    self._bridge_enqueue(talker, vp, kind="voice")
+                    logger.info(f"{self.plugin_name} 工具 VOICE：{vp[:120]}")
+                    _append("VOICE", f"已提交发送：{vp[:120]}")
                 except Exception as error:  # noqa: BLE001
-                    _append("VIDEO", f"发送失败：{error!r}")
+                    _append("VOICE", f"发送失败：{error!r}")
                 handled = True
+            if not handled:
+                m = _RE_VIDEO_TOOL.search(text)
+                if m and used.get("video", 0) < 2:
+                    used["video"] = used.get("video", 0) + 1
+                    vp = m.group(1).strip()
+                    try:
+                        self._bridge_enqueue(talker, vp, kind="video")
+                        logger.info(f"{self.plugin_name} 工具 VIDEO：{vp[:120]}")
+                        _append("VIDEO", f"已提交发送：{vp[:120]}")
+                    except Exception as error:  # noqa: BLE001
+                        _append("VIDEO", f"发送失败：{error!r}")
+                    handled = True
             if not handled:
                 m = _RE_IMAGE_TOOL.search(text)
                 if m and used.get("image", 0) < 2:
@@ -4053,7 +4067,7 @@ class WxMovieBot(_PluginBase):
             cleaned = str(answer)
             for rx in (_RE_SQL, _RE_HISTORY, _RE_MEMBER_TOOL, _RE_GROUP_TOOL,
                        _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL,
-                       _RE_VIDEO_TOOL, _RE_IMAGE_TOOL):
+                       _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL):
                 cleaned = rx.sub("", cleaned)
             answer = cleaned.strip() or None
         return answer
