@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.3"
+    plugin_version = "3.14.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3200,9 +3200,72 @@ class WxMovieBot(_PluginBase):
             return True
         return tail[-1] in "（(:：，,、…-"
 
+    _PERIOD_WORDS = (
+        ("一个月", 30), ("30天", 30), ("三十天", 30), ("一个月来", 30),
+        ("一周", 7), ("7天", 7), ("七天", 7), ("本周", 7), ("这周", 7),
+        ("三天", 3), ("3天", 3), ("今天", 1), ("昨天", 2),
+    )
+    _SUMMARY_WORDS = ("总结", "回顾", "汇总", "整理", "概览", "梳理")
+
+    @classmethod
+    def period_summary_days(cls, text: str) -> int:
+        """识别「总结一个月/这周…」这类区间总结请求，返回天数；不是就返回 0。"""
+        body = str(text or "").strip()
+        if not body or not any(w in body for w in cls._SUMMARY_WORDS):
+            return 0
+        for word, days in cls._PERIOD_WORDS:
+            if word in body:
+                return days
+        return 0
+
+    def summarize_period(self, talker: str, days: int = 30,
+                         page_size: int = 200, max_pages: int = 10,
+                         chunk: int = 400) -> Optional[str]:
+        """按时间区间拉群聊并分段压缩，最后汇总（用于「总结一个月」）。"""
+        since_ms = int((time.time() - days * 86400) * 1000)
+        msgs: List[Dict[str, Any]] = []
+        offset = 0
+        for _ in range(max_pages):
+            page = self.fetch_history_sync(talker, page_size, wait=12,
+                                           offset=offset, since_ms=since_ms)
+            if not page:
+                break
+            msgs.extend(page)
+            offset += len(page)
+            if len(page) < page_size:
+                break
+        if not msgs:
+            return f"最近 {days} 天没读到聊天记录。"
+        msgs.reverse()          # 时间正序
+        logger.info(f"{self.plugin_name} 区间总结：{talker} 最近{days}天 共 {len(msgs)} 条")
+        parts: List[str] = []
+        for i in range(0, len(msgs), chunk):
+            block = msgs[i:i + chunk]
+            text = "\n".join(
+                f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
+                for m in block)
+            piece = self.ask_ai(
+                talker,
+                f"把下面这段群聊压缩成要点，保留人名、时间、结论：\n{text}",
+                extra_system="只输出要点，不要寒暄。")
+            if piece:
+                parts.append(piece)
+        if not parts:
+            return "聊天记录太长，这次没能压缩出来。"
+        joined = "\n".join(parts)
+        if len(joined) > 6000:
+            joined = joined[:6000]
+        return self.ask_ai(
+            talker,
+            f"这是最近 {days} 天群聊的分段要点，请汇总成一份总结（时间范围、主要话题、关键结论）：\n{joined}",
+            extra_system="用简体中文，列点，不要逐条复述。")
+
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        days = self.period_summary_days(content)
+        if days:
+            return self.summarize_period(talker, days)
         answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
         rounds = 0
         while answer and rounds < max_rounds:
@@ -3229,14 +3292,17 @@ class WxMovieBot(_PluginBase):
             answer = _RE_HISTORY.sub("", answer).strip()
         return answer
 
-    def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8) -> List[Dict[str, Any]]:
+    def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
+                           offset: int = 0, since_ms: int = 0,
+                           until_ms: int = 0) -> List[Dict[str, Any]]:
         """同步取聊天记录：下发 kind=history 命令，等模块回报（最多 wait 秒）。"""
         target = str(talker or "").strip()
         if not target:
             return []
         before = int((getattr(self, "_history", None) or {}).get(target, {}).get("ts") or 0)
+        payload = f"{target}#{limit}#{max(0, int(offset))}#{int(since_ms)}#{int(until_ms)}#{int(time.time())}"
         try:
-            self._bridge_enqueue(target, f"{target}#{limit}#{int(time.time())}", kind="history")
+            self._bridge_enqueue(target, payload, kind="history")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 取聊天记录失败：{error!r}")
             return []
