@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.26"
+    plugin_version = "3.14.27"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3421,20 +3421,33 @@ class WxMovieBot(_PluginBase):
             for one in lines:
                 buf.append(one)
                 size += len(one) + 1
-                if size >= 2500 or len(buf) >= 80:
+                if size >= 1200 or len(buf) >= 40:
                     chunks.append("\n".join(buf))
                     buf, size = [], 0
             if buf:
                 chunks.append("\n".join(buf))
             logger.info(f"{self.plugin_name} 按人总结分段：{who} 共 {len(msgs)} 条 / {len(chunks)} 段")
             parts: List[str] = []
+            started = time.time()
+            budget = 600            # 整体最多跑 10 分钟，超了就用手上的段落汇总
+            done = 0
             for i, chunk in enumerate(chunks, 1):
+                if time.time() - started > budget:
+                    logger.info(f"{self.plugin_name} 分段超预算，已处理 {done}/{len(chunks)} 段，先汇总")
+                    break
+                t0 = time.time()
                 piece = self.ask_ai_internal(
                     talker,
-                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段，压缩成不超过 5 条要点：\n{chunk}",
-                    max_chars=3000)
+                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段，压缩成不超过 4 条要点：\n{chunk}",
+                    max_chars=1600)
+                cost = time.time() - t0
                 if piece:
                     parts.append(piece)
+                    done += 1
+                    logger.info(f"{self.plugin_name} 分段 {i}/{len(chunks)} 完成 "
+                                f"{len(str(piece))} 字 / {cost:.1f}s")
+                else:
+                    logger.info(f"{self.plugin_name} 分段 {i}/{len(chunks)} 空回复 / {cost:.1f}s")
             if parts:
                 ans = self.ask_ai_internal(
                     talker,
