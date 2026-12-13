@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.59"
+    plugin_version = "3.14.62"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3206,6 +3206,38 @@ class WxMovieBot(_PluginBase):
     _SUMMARY_WORDS = ("总结", "回顾", "汇总", "整理", "概览", "梳理")
 
     @classmethod
+    def days_from_text(cls, text: str) -> int:
+        """只要文本里出现「今天/这周/一个月…」就返回天数，不要求「总结」字样。"""
+        body = str(text or "")
+        for word, days in cls._PERIOD_WORDS:
+            if word in body:
+                return days
+        return 0
+
+    @classmethod
+    def extract_member_name(cls, text: str) -> str:
+        """从「查一下午夜的聊天记录」里抽出人名「午夜」。"""
+        body = str(text or "")
+        if not any(w in body for w in ("聊天记录", "发言", "消息记录", "消息")):
+            return ""
+        tail = re.search(r"(聊天记录|发言|消息记录|消息)", body)
+        head = body[:tail.start()] if tail else body
+        head = re.sub(r"^(帮我|给我|请|麻烦)?(查一下|差一下|查查|查|看看|看|统计|总结|汇总|整理|"
+                      r"说一下|说下|讲讲|列出|拉一下|拉)[\s，,。:：]*", "", head)
+        head = re.sub(r"[\s，,。:：!！?？]+$", "", head)
+        head = re.sub(r"(的|之|那些|这些)$", "", head)
+        for word, _ in cls._PERIOD_WORDS:
+            head = head.replace(word, "")
+        for word in ("所有", "全部", "完整", "历史", "我的", "我们", "这个", "那个",
+                     "群里", "大家", "有人", "某人"):
+            head = head.replace(word, "")
+        head = head.strip(" \t，,。:：的")
+        if 2 <= len(head) <= 12 and "@" not in head and " " not in head \
+                and head not in ("群里", "大家", "所有人", "最近"):
+            return head
+        return ""
+
+    @classmethod
     def period_summary_days(cls, text: str) -> int:
         """识别「总结一个月/这周…」这类区间总结请求，返回天数；不是就返回 0。"""
         body = str(text or "").strip()
@@ -3787,18 +3819,15 @@ class WxMovieBot(_PluginBase):
                     return (f"我认不出「{target_name}」对应哪个账号。\n"
                             f"可以让他本人在群里说一句话（任一句都行），或者直接 @ 他的群昵称再问一次。")
         # 「午夜所有的聊天记录总结一下」→ 按人总结（名字不需要 @）
-        wants_all = any(w in (content or "") for w in ("所有", "全部", "完整", "历史"))
-        m_name = re.search(
-            r"([\u4e00-\u9fa5A-Za-z0-9_]{2,12})\s*(?:所有|全部|完整|历史)?\s*的?\s*"
-            r"(聊天记录|发言|消息)", content or "") if wants_all else None
-        if m_name and not self.wants_member_records(content):
-            cand = m_name.group(1).strip()
-            if cand and cand not in ("这个", "那个", "群里", "我们", "你们", "他们", "所有", "全部"):
+        _cand = self.extract_member_name(content)
+        if _cand and not self.wants_member_records(content):
+            cand = _cand
+            if cand:
                 names = self.fetch_roomnames_sync(talker)
                 names_by_who = {v: k for k, v in (names or {}).items()}
                 wxid = names_by_who.get(cand) or self.resolve_member_sync(talker, cand)
                 if wxid:
-                    mdays = self.period_summary_days(content)
+                    mdays = self.period_summary_days(content) or self.days_from_text(content)
                     if not mdays and any(w in content for w in ("所有", "全部", "完整", "历史")):
                         mdays = 3650
                     ans = self.summarize_member(talker, wxid, cand,
@@ -3815,7 +3844,10 @@ class WxMovieBot(_PluginBase):
             ans = self.stats_answer(talker, stat_days)
             if ans:
                 return ans
-        days = self.period_summary_days(content)
+        days = self.period_summary_days(content) or self.days_from_text(content)
+        if days and any(w in content for w in ("聊天记录", "聊天内容", "消息记录")) \
+                and not any(w in content for w in ("总结", "回顾", "汇总", "整理", "梳理")):
+            content = content + " 总结"          # 「今天的聊天记录」就是总结今天
         if not days and any(w in content for w in ("总结", "回顾", "汇总", "整理", "梳理")) \
                 and any(w in content for w in ("所有", "全部", "历史", "整个", "一直以来", "开群以来")):
             days = 3650
