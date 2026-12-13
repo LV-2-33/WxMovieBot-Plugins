@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.43"
+    plugin_version = "3.14.44"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3274,7 +3274,13 @@ class WxMovieBot(_PluginBase):
     @classmethod
     def wants_speak_stats(cls, text: str) -> bool:
         body = str(text or "")
-        return any(w in body for w in cls._STATS_HINTS)
+        if any(w in body for w in cls._STATS_HINTS):
+            return True
+        # 「谁发言超过 1000 条」「发言多少条」这类也算
+        if ("发言" in body or "说话" in body) and any(
+                w in body for w in ("谁", "多少", "几条", "条", "排行", "统计", "最多", "超过", "排名")):
+            return True
+        return False
 
     def fetch_stats_sync(self, talker: str, days: int = 30, top: int = 10,
                          wait: int = 10) -> Dict[str, Any]:
