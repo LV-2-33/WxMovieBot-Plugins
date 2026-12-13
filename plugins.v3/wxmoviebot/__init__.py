@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.62"
+    plugin_version = "3.14.63"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3844,10 +3844,12 @@ class WxMovieBot(_PluginBase):
             ans = self.stats_answer(talker, stat_days)
             if ans:
                 return ans
-        days = self.period_summary_days(content) or self.days_from_text(content)
-        if days and any(w in content for w in ("聊天记录", "聊天内容", "消息记录")) \
-                and not any(w in content for w in ("总结", "回顾", "汇总", "整理", "梳理")):
-            content = content + " 总结"          # 「今天的聊天记录」就是总结今天
+        days = self.period_summary_days(content)
+        if not days and any(w in content for w in ("聊天记录", "聊天内容", "消息记录", "记录整理")):
+            # 只有「聊天记录 + 时间词」才算总结请求，「这周更新了什么」不算
+            days = self.days_from_text(content)
+            if days:
+                content = content + " 总结"
         if not days and any(w in content for w in ("总结", "回顾", "汇总", "整理", "梳理")) \
                 and any(w in content for w in ("所有", "全部", "历史", "整个", "一直以来", "开群以来")):
             days = 3650
