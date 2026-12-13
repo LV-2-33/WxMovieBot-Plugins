@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.25"
+    plugin_version = "3.14.26"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3367,14 +3367,15 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def member_limit(days: int) -> int:
-        """按时间跨度决定取多少条：跨度越大取越多，封顶 500。"""
+        """按时间跨度决定取多少条；长区间视为不限（安全天花板 20000）。"""
         if days <= 7:
             return 80
         if days <= 31:
             return 150
         if days <= 180:
             return 300
-        return 1000
+        # 不设上限（只留一个安全天花板，防止异常数据把内存打满）
+        return 20000
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0) -> Optional[str]:
