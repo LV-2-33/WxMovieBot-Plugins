@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.18"
+    plugin_version = "3.14.19"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3365,9 +3365,22 @@ class WxMovieBot(_PluginBase):
         body = str(text or "")
         return any(w in body for w in cls._MEMBER_HINTS)
 
+    @staticmethod
+    def member_limit(days: int) -> int:
+        """按时间跨度决定取多少条：跨度越大取越多，封顶 500。"""
+        if days <= 7:
+            return 80
+        if days <= 31:
+            return 150
+        if days <= 180:
+            return 300
+        return 500
+
     def summarize_member(self, talker: str, wxid: str, name: str = "",
-                         days: int = 30, limit: int = 80) -> Optional[str]:
+                         days: int = 30, limit: int = 0) -> Optional[str]:
         """只把某个人的发言交给 AI 总结（SQL 先按发送者过滤）。"""
+        if limit <= 0:
+            limit = self.member_limit(days)
         since_ms = int((time.time() - days * 86400) * 1000)
         msgs = self.fetch_history_sync(talker, limit, wait=12,
                                        since_ms=since_ms, sender=wxid)
@@ -3516,11 +3529,15 @@ class WxMovieBot(_PluginBase):
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_member_records(content):
+            mdays = self.period_summary_days(content)
+            if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来")):
+                mdays = 3650
+            mdays = mdays or 30
             mine = any(w in content for w in ("我的发言", "我最近说", "我说过", "我的记录"))
             if mine:
                 sender, sname = (getattr(self, "_last_sender", {}) or {}).get(talker, ("", ""))
                 if sender:
-                    ans = self.summarize_member(talker, sender, sname or "我")
+                    ans = self.summarize_member(talker, sender, sname or "我", days=mdays)
                     if ans:
                         return ans
             mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
@@ -3536,7 +3553,7 @@ class WxMovieBot(_PluginBase):
                     # 名单里没有（缓存旧/群昵称不同）→ 让模块按群昵称+昵称精确匹配
                     wxid = self.resolve_member_sync(talker, target_name)
                 if wxid:
-                    ans = self.summarize_member(talker, wxid, target_name)
+                    ans = self.summarize_member(talker, wxid, target_name, days=mdays)
                     if ans:
                         return ans
         if self.wants_speak_stats(content):
