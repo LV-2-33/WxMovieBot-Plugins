@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.35"
+    plugin_version = "3.14.36"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3395,7 +3395,7 @@ class WxMovieBot(_PluginBase):
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
                     + "\n".join(f"· {t}" for t in tail if t))
-        per_msg = 40 if full_batch else 120
+        per_msg = 30 if full_batch else 120
         lines = [str(m.get("content") or "")[:per_msg] for m in msgs]
         text = "\n".join(lines)
         # 太长就分段压缩再汇总，避免「整理稿被截断」
@@ -3409,8 +3409,8 @@ class WxMovieBot(_PluginBase):
             chunks: List[str] = []
             buf: List[str] = []
             size = 0
-            batch_limit = 2000 if full_batch else 40
-            batch_chars = 60000 if full_batch else 2400
+            batch_limit = 1000 if full_batch else 40
+            batch_chars = 25000 if full_batch else 2400
             for one in lines:
                 buf.append(one)
                 size += len(one) + 1
@@ -3429,13 +3429,30 @@ class WxMovieBot(_PluginBase):
                     logger.info(f"{self.plugin_name} 分段超预算，已处理 {done}/{len(chunks)} 段，先汇总")
                     break
                 t0 = time.time()
-                bullet = 10 if full_batch else 4
+                bullet = 8 if full_batch else 4
                 piece = self.ask_ai_internal(
                     talker,
                     f"这是 {who} 的发言第 {i}/{len(chunks)} 段"
                     f"（本段 {len(chunks[i-1].splitlines())} 条），压缩成不超过 {bullet} 条要点：\n{chunk}",
-                    max_chars=(60000 if full_batch else 2400))
+                    max_chars=(25000 if full_batch else 2400))
                 cost = time.time() - t0
+                if not piece and full_batch and len(chunk) > 400:
+                    # 批太大模型直接空回复：对半拆开各压一次
+                    mid = chunk.rfind("\n", 0, len(chunk) // 2)
+                    if mid <= 0:
+                        mid = len(chunk) // 2
+                    halves = [chunk[:mid], chunk[mid:]]
+                    sub = []
+                    for part in halves:
+                        piece2 = self.ask_ai_internal(
+                            talker,
+                            f"这是 {who} 的发言（续），压缩成不超过 4 条要点：\n{part}",
+                            max_chars=12000)
+                        if piece2:
+                            sub.append(piece2)
+                    if sub:
+                        piece = "\n".join(sub)
+                        logger.info(f"{self.plugin_name} 分段 {i}/{len(chunks)} 对半重试成功")
                 if piece:
                     parts.append(piece)
                     done += 1
