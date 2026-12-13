@@ -779,6 +779,11 @@ class WxBridgeModule(_ModuleBase):
                 return None
             # 进度提示交给模块（Java 线程）调度：3s/8s/每5s，发新提示前撤回上一条；
             # 模块收到正文命令时会先停止调度并撤回最后一条提示。
+            try:
+                plugin._last_mention = getattr(plugin, "_last_mention", {}) or {}
+                plugin._last_mention[talker] = str(payload.get("atText") or "")
+            except Exception:  # noqa: BLE001
+                pass
             plugin.note_recent_chat(
                 talker,
                 str(payload.get("senderGroupName") or payload.get("senderName") or ""),
@@ -2193,7 +2198,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.13"
+    plugin_version = "3.14.14"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3322,6 +3327,56 @@ class WxMovieBot(_PluginBase):
             lines.append(f"{i}. {name}：{item.get('count') or 0} 条")
         return "\n".join(lines)
 
+    def fetch_roomnames_sync(self, room: str, wait: int = 10) -> Dict[str, str]:
+        """同步取群成员（wxid → 群昵称），用于把 @昵称 换成 wxid。"""
+        target = str(room or "").strip()
+        if not target:
+            return {}
+        cache = getattr(self, "_roomnames", None) or {}
+        hit = cache.get(target)
+        if hit and int(time.time()) - int(hit.get("ts") or 0) < 300:
+            return dict(hit.get("names") or {})
+        before = int(hit.get("ts") or 0) if hit else 0
+        try:
+            self._bridge_enqueue(target, f"{target}#{int(time.time())}", kind="roomnames")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 取群成员失败：{error!r}")
+            return {}
+        deadline = time.monotonic() + max(1, min(int(wait or 10), 20))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            cur = (getattr(self, "_roomnames", None) or {}).get(target)
+            if cur and int(cur.get("ts") or 0) > before:
+                return dict(cur.get("names") or {})
+            if cur and before == 0:
+                return dict(cur.get("names") or {})
+        return {}
+
+    _MEMBER_HINTS = ("发言记录", "他说过", "她说过", "这人的发言", "此人的发言",
+                     "他的发言", "她的发言", "发言总结", "这人都说了")
+
+    @classmethod
+    def wants_member_records(cls, text: str) -> bool:
+        body = str(text or "")
+        return any(w in body for w in cls._MEMBER_HINTS)
+
+    def summarize_member(self, talker: str, wxid: str, name: str = "",
+                         days: int = 30, limit: int = 200) -> Optional[str]:
+        """只把某个人的发言交给 AI 总结（SQL 先按发送者过滤）。"""
+        since_ms = int((time.time() - days * 86400) * 1000)
+        msgs = self.fetch_history_sync(talker, limit, wait=12,
+                                       since_ms=since_ms, sender=wxid)
+        if not msgs:
+            return f"最近 {days} 天没读到 {name or wxid} 的发言。"
+        msgs.reverse()
+        text = "\n".join(str(m.get("content") or "")[:200] for m in msgs)
+        who = name or wxid
+        return self.ask_ai_internal(
+            talker,
+            f"下面是 {who} 最近 {days} 天的发言（共 {len(msgs)} 条），"
+            f"请总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
+            max_chars=6000)
+
     def send_quick_ack(self, talker: str, text: str) -> None:
         """区间很长时先回一句，别让群里干等。"""
         try:
@@ -3447,6 +3502,16 @@ class WxMovieBot(_PluginBase):
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        if self.wants_member_records(content):
+            mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
+            name = mention.replace("@", "").replace("\u2005", " ").strip()
+            if name:
+                names = self.fetch_roomnames_sync(talker)
+                wxid = next((k for k, v in (names or {}).items() if v == name), "")
+                if wxid:
+                    ans = self.summarize_member(talker, wxid, name)
+                    if ans:
+                        return ans
         if self.wants_speak_stats(content):
             # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
             stat_days = self.period_summary_days(content)
@@ -3495,13 +3560,14 @@ class WxMovieBot(_PluginBase):
 
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
                            offset: int = 0, since_ms: int = 0,
-                           until_ms: int = 0) -> List[Dict[str, Any]]:
+                           until_ms: int = 0, sender: str = "") -> List[Dict[str, Any]]:
         """同步取聊天记录：下发 kind=history 命令，等模块回报（最多 wait 秒）。"""
         target = str(talker or "").strip()
         if not target:
             return []
         before = int((getattr(self, "_history", None) or {}).get(target, {}).get("ts") or 0)
-        payload = f"{target}#{limit}#{max(0, int(offset))}#{int(since_ms)}#{int(until_ms)}#{int(time.time())}"
+        payload = (f"{target}#{limit}#{max(0, int(offset))}#{int(since_ms)}#{int(until_ms)}"
+                   f"#{sender or '0'}#{int(time.time())}")
         try:
             self._bridge_enqueue(target, payload, kind="history")
         except Exception as error:  # noqa: BLE001
