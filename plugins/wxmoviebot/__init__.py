@@ -58,6 +58,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
+_RE_SQL = re.compile(r"\[\[SQL:(.+?)\]\]", re.S)
 
 from fastapi import Body, Request
 
@@ -787,7 +788,8 @@ class WxBridgeModule(_ModuleBase):
             # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
             identity_extra = identity_extra + (
                 "\n需要看聊天记录时，只输出一行 [[HISTORY:N]]（N≤50），系统会把记录给你；"
-                "不需要就别输出这行。")
+                "需要查库时只输出一行 [[SQL:SELECT ...]]（只读、单条、≤200 行），"
+                "系统会执行并把结果给你；都不需要就别输出这些标记。")
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
 
@@ -2184,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.41"
+    plugin_version = "3.14.42"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3741,6 +3743,22 @@ class WxMovieBot(_PluginBase):
             finally:
                 self._summary_unlock(talker)
         answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
+        # 模型可以自己要一条只读 SQL
+        sql_rounds = 0
+        while answer and sql_rounds < 1:
+            hit = _RE_SQL.search(answer)
+            if not hit:
+                break
+            sql_rounds += 1
+            sql = hit.group(1).strip()
+            res = self.run_sql_sync(sql, 12)
+            rows = (res or {}).get("result") or {}
+            preview = json.dumps(rows, ensure_ascii=False)[:4000]
+            logger.info(f"{self.plugin_name} AI 请求 SQL：{sql[:80]} 结果 {len(preview)} 字")
+            answer = self.ask_ai(
+                talker, content,
+                extra_system=(extra_system + "\n[SQL 结果]\n" + preview).strip(),
+                **kwargs)
         rounds = 0
         while answer and rounds < max_rounds:
             hit = _RE_HISTORY.search(answer)
@@ -5494,6 +5512,11 @@ class WxMovieBot(_PluginBase):
              "summary": "发言统计：GET ?room=xxx@chatroom&days=30&top=10"},
             {"path": "/wxbridge/stats_report", "endpoint": self.api_wxbridge_stats_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报发言统计"},
+            {"path": "/wxbridge/sql", "endpoint": self.api_wxbridge_sql,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "只读 SQL 查询：GET ?q=SELECT+...（只允许单条 select/with）"},
+            {"path": "/wxbridge/sql_report", "endpoint": self.api_wxbridge_sql_report,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回报 SQL 结果"},
             {"path": "/wxbridge/history", "endpoint": self.api_wxbridge_history,
              "methods": ["GET"], "auth": "apikey",
              "summary": "读聊天记录：GET ?room=xxx@chatroom&limit=20&wait=10"},
@@ -5638,6 +5661,52 @@ class WxMovieBot(_PluginBase):
         }
         logger.info(f"{self.plugin_name} 发言统计回报 room={target} 人数={len(senders)}")
         return {"success": True}
+
+    def api_wxbridge_sql_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报 SQL 执行结果。"""
+        data = payload or {}
+        sql = str(data.get("sql") or "")
+        if not sql:
+            return {"success": False, "message": "缺少 sql"}
+        cache = getattr(self, "_sql_cache", None)
+        if cache is None:
+            cache = {}
+            self._sql_cache = cache
+        cache[sql] = {"sql": sql, "result": data.get("result") or {}, "ts": int(time.time())}
+        logger.info(f"{self.plugin_name} SQL 回报：{sql[:60]}")
+        return {"success": True}
+
+    async def api_wxbridge_sql(self, q: str = "", wait: int = 10) -> Dict[str, Any]:
+        """只读 SQL：SELECT/WITH 单条语句，最多 200 行。"""
+        sql = str(q or "").strip()
+        if not sql:
+            return {"success": False, "message": "缺少 q（SELECT ...）"}
+        res = self.run_sql_sync(sql, wait)
+        if not res:
+            return {"success": True, "data": {"sql": sql, "status": "pending"}}
+        return {"success": True, "data": res}
+
+    def run_sql_sync(self, sql: str, wait: int = 10) -> Dict[str, Any]:
+        """同步执行只读 SQL（走模块）。"""
+        import base64 as _b64
+
+        text = str(sql or "").strip()
+        if not text:
+            return {}
+        before = int((getattr(self, "_sql_cache", None) or {}).get(text, {}).get("ts") or 0)
+        try:
+            payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
+            self._bridge_enqueue("sql", payload, kind="sql")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} SQL 下发失败：{error!r}")
+            return {}
+        deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            hit = (getattr(self, "_sql_cache", None) or {}).get(text)
+            if hit and int(hit.get("ts") or 0) > before:
+                return hit
+        return {}
 
     async def api_wxbridge_history(self, room: str = "", limit: int = 20,
                                    wait: int = 10) -> Dict[str, Any]:
