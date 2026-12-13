@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.32"
+    plugin_version = "3.14.33"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3324,8 +3324,8 @@ class WxMovieBot(_PluginBase):
             return 150
         if days <= 180:
             return 300
-        # 不设上限（只留一个安全天花板，防止异常数据把内存打满）
-        return 20000
+        # 长区间取 4000 条（再多样本化，避免一次拉上万条拖几分钟）
+        return 4000
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0) -> Optional[str]:
@@ -3353,6 +3353,19 @@ class WxMovieBot(_PluginBase):
         if not msgs:
             return f"最近 {days} 天没读到 {who} 的发言。"
         msgs.reverse()
+        total_fetched = len(msgs)
+        sample_note = ""
+        # 量太大：均匀抽样，否则段数爆炸（18619 条 → 536 段，跑不完）
+        if total_fetched > 600:
+            step = total_fetched / 600.0
+            sampled = []
+            for i in range(600):
+                idx = int(i * step)
+                if idx < total_fetched:
+                    sampled.append(msgs[idx])
+            msgs = sampled
+            sample_note = f"（共取到 {total_fetched} 条，均匀抽样 {len(msgs)} 条）"
+            logger.info(f"{self.plugin_name} 按人总结抽样：{who} {total_fetched} → {len(msgs)}")
         # 先给一版"事实摘要"：条数 + 最近几条原话，AI 失败时直接发这个
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
@@ -3373,7 +3386,7 @@ class WxMovieBot(_PluginBase):
             for one in lines:
                 buf.append(one)
                 size += len(one) + 1
-                if size >= 1200 or len(buf) >= 40:
+                if size >= 2400 or len(buf) >= 40:
                     chunks.append("\n".join(buf))
                     buf, size = [], 0
             if buf:
@@ -3391,7 +3404,7 @@ class WxMovieBot(_PluginBase):
                 piece = self.ask_ai_internal(
                     talker,
                     f"这是 {who} 的发言第 {i}/{len(chunks)} 段，压缩成不超过 4 条要点：\n{chunk}",
-                    max_chars=1600)
+                    max_chars=2400)
                 cost = time.time() - t0
                 if piece:
                     parts.append(piece)
@@ -3405,7 +3418,7 @@ class WxMovieBot(_PluginBase):
             if parts:
                 ans = self.ask_ai_internal(
                     talker,
-                    f"把下面 {who} 的分段要点汇总成不超过 10 条总结"
+                    f"把下面 {who} 的分段要点汇总成不超过 10 条总结{sample_note}"
                     f"（关注点、观点、诉求）：\n" + "\n".join(parts)[:6000],
                     max_chars=6000)
             else:
@@ -3532,7 +3545,7 @@ class WxMovieBot(_PluginBase):
             joined = joined[:6000]
         final = self.ask_ai_internal(
             talker,
-            f"这是最近 {days} 天群聊的分段要点，请汇总成不超过 10 条要点"
+            f"这是最近 {days} 天群聊的分段要点{sample_note}，请汇总成不超过 10 条要点"
             f"（时间范围、主要话题、关键结论）：\n{joined}",
             max_chars=6000)
         return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
