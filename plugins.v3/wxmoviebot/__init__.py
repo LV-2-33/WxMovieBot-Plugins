@@ -2202,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.68"
+    plugin_version = "3.14.69"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3767,9 +3767,17 @@ class WxMovieBot(_PluginBase):
             max_chars=6000)
         return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
 
+    @staticmethod
+    def wants_explicit_sql(text: str) -> bool:
+        body = str(text or "")
+        return any(w in body.lower() for w in ("用sql", "用 sql", "sql查", "sql 查",
+                                               "查一下表", "查库", "select ", "数据库查"))
+
     def is_summary_task(self, content: str) -> bool:
         """这句话是不是需要拉大量记录的总结类请求（要做很久）。"""
         text = str(content or "")
+        if self.wants_explicit_sql(text):
+            return False
         if self.wants_member_records(text) or self.wants_speak_stats(text):
             return True
         if self.extract_member_name(text):
@@ -3810,6 +3818,26 @@ class WxMovieBot(_PluginBase):
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        if self.wants_explicit_sql(content):
+            logger.info(f"{self.plugin_name} 明确要求 SQL：交给 AI 自己写查询")
+            answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
+            hit = _RE_SQL.search(answer or "")
+            if hit:
+                sql = hit.group(1).strip()
+                res = self.run_sql_sync(sql, 20)
+                rows = (res or {}).get("result") or {}
+                if res and not rows.get("error"):
+                    preview = json.dumps(rows, ensure_ascii=False)[:6000]
+                else:
+                    preview = f"（SQL 没返回或报错：{rows.get('error') or '超时'}）"
+                logger.info(f"{self.plugin_name} AI 请求 SQL：{sql[:80]}")
+                answer = self.ask_ai(
+                    talker, content,
+                    extra_system=(extra_system + "\n[SQL 结果]\n" + preview).strip(),
+                    **kwargs)
+            if answer:
+                answer = _RE_SQL.sub("", _RE_HISTORY.sub("", answer)).strip()
+            return answer
         if self.wants_member_records(content):
             mdays = self.period_summary_days(content)
             if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来",
