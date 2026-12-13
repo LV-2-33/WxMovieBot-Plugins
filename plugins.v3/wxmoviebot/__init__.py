@@ -2198,7 +2198,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.14"
+    plugin_version = "3.14.15"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3504,12 +3504,16 @@ class WxMovieBot(_PluginBase):
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_member_records(content):
             mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
-            name = mention.replace("@", "").replace("\u2005", " ").strip()
-            if name:
+            tokens = [t[1:].strip() for t in re.split(r"[\s\u2005]+", mention)
+                      if t.startswith("@") and len(t) > 1]
+            bot_names = set(getattr(self, "_group_at_names", None) or [])
+            # 去掉 @机器人 自己，剩下第一个才是要查的人
+            target_name = next((t for t in tokens if t and t not in bot_names), "")
+            if target_name:
                 names = self.fetch_roomnames_sync(talker)
-                wxid = next((k for k, v in (names or {}).items() if v == name), "")
+                wxid = next((k for k, v in (names or {}).items() if v == target_name), "")
                 if wxid:
-                    ans = self.summarize_member(talker, wxid, name)
+                    ans = self.summarize_member(talker, wxid, target_name)
                     if ans:
                         return ans
         if self.wants_speak_stats(content):
