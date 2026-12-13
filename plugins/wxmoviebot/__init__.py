@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.5"
+    plugin_version = "3.14.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3232,6 +3232,54 @@ class WxMovieBot(_PluginBase):
             return 15, 500
         return 20, 600            # 一年及以上：最多 4000 条，每段 600
 
+    _FULL_WORDS = ("完整", "严格", "全量", "全部", "所有", "逐条", "覆盖")
+
+    @classmethod
+    def full_summary_requested(cls, text: str) -> bool:
+        """是否要求「完整覆盖整个区间」（按周分片，调用次数多但覆盖全）。"""
+        body = str(text or "")
+        return any(w in body for w in cls._FULL_WORDS)
+
+    def summarize_full(self, talker: str, days: int = 30,
+                       per_week: int = 300, max_weeks: int = 60) -> Optional[str]:
+        """严格覆盖：按周切片，逐周压缩，最后汇总。"""
+        weeks = min(max(1, int(days / 7 + 0.999)), max_weeks)
+        now_ms = int(time.time() * 1000)
+        week_ms = 7 * 86400 * 1000
+        parts: List[str] = []
+        covered = 0
+        for i in range(weeks):
+            w_end = now_ms - i * week_ms
+            w_start = w_end - week_ms
+            msgs = self.fetch_history_sync(talker, per_week, wait=12,
+                                           since_ms=w_start, until_ms=w_end)
+            if not msgs:
+                continue
+            covered += len(msgs)
+            text = "\n".join(
+                f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
+                for m in msgs)
+            piece = self.ask_ai(
+                talker,
+                f"把下面这一周的群聊压缩成要点（保留人名、结论）：\n{text}",
+                extra_system="只输出要点，不要寒暄。")
+            if piece:
+                parts.append(f"[第{weeks - i}周] {piece}")
+        if not parts:
+            return f"最近 {days} 天没读到聊天记录。"
+        logger.info(f"{self.plugin_name} 完整总结：{talker} {days}天 分{len(parts)}段 共{covered}条")
+        joined = "\n".join(parts)
+        if len(joined) > 8000:
+            joined = joined[:8000]
+        head = f"这是最近 {days} 天、按周分段的要点（共 {len(parts)} 段"
+        if weeks > max_weeks:
+            head += f"，已截断到 {max_weeks} 周"
+        head += "）："
+        return self.ask_ai(
+            talker,
+            f"{head}\n{joined}\n请汇总成一份总结（时间范围、主要话题、关键结论）。",
+            extra_system="用简体中文，列点，不要逐条复述。")
+
     def summarize_period(self, talker: str, days: int = 30,
                          page_size: int = 200, max_pages: int = 0,
                          chunk: int = 0) -> Optional[str]:
@@ -3284,6 +3332,8 @@ class WxMovieBot(_PluginBase):
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         days = self.period_summary_days(content)
         if days:
+            if self.full_summary_requested(content):
+                return self.summarize_full(talker, days)
             return self.summarize_period(talker, days)
         answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
         rounds = 0
