@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.45"
+    plugin_version = "3.14.46"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3730,7 +3730,10 @@ class WxMovieBot(_PluginBase):
                     return (f"我认不出「{target_name}」对应哪个账号。\n"
                             f"可以让他本人在群里说一句话（任一句都行），或者直接 @ 他的群昵称再问一次。")
         # 「午夜所有的聊天记录总结一下」→ 按人总结（名字不需要 @）
-        m_name = re.search(r"([^\s@，,。]{1,12})\s*(所有|全部|完整)?的?\s*(聊天记录|发言|消息)", content or "")
+        wants_all = any(w in (content or "") for w in ("所有", "全部", "完整", "历史"))
+        m_name = re.search(
+            r"([\u4e00-\u9fa5A-Za-z0-9_]{2,12})\s*(?:所有|全部|完整|历史)?\s*的?\s*"
+            r"(聊天记录|发言|消息)", content or "") if wants_all else None
         if m_name and not self.wants_member_records(content):
             cand = m_name.group(1).strip()
             if cand and cand not in ("这个", "那个", "群里", "我们", "你们", "他们", "所有", "全部"):
