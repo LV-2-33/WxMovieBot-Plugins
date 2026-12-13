@@ -410,6 +410,7 @@ _REFUSAL_RE = re.compile(
     r"|无法(回答|回应|提供|协助)|不能(回答|回应|提供)|抱歉[，,].{0,20}(无法|不能))",
     re.IGNORECASE,
 )
+_GROUP_AT_PROMPT = "在叫你（@或引用），必须回答，不要 <SKIP>，不要只回表情。"
 #: 门控已经判定「要回」之后，主对话就别再让它自己判一遍（否则又会冒 <SKIP>，还白费推理）
 _GROUP_GATED_PROMPT = "群聊，已确认需要你回答：直接回答，不要输出 <SKIP>。"
 _SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
@@ -680,6 +681,7 @@ class WxBridgeModule(_ModuleBase):
                 plugin._admin_blocked += 1
                 self._reply(talker, plugin._admin_block_reply)
                 return None
+            _is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
             logger.info(f"WxBridge 入站命令 {content!r} -> MoviePilot")
             return CommingMessage(
                 channel=self.CHANNEL,
@@ -2182,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.30"
+    plugin_version = "3.14.31"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4355,6 +4357,14 @@ class WxMovieBot(_PluginBase):
                 [cmd for cmd in cmds if isinstance(cmd, dict)][-_MAX_BRIDGE_CMDS:]
                 if isinstance(cmds, list) else []
             )
+            hints = saved.get("hints")
+            now_ms = int(time.time() * 1000)
+            state["hints"] = (
+                [h for h in hints
+                 if isinstance(h, dict)
+                 and now_ms - int(h.get("ts") or 0) <= 600000][-5:]
+                if isinstance(hints, list) else []
+            )
             stats = saved.get("stats")
             state["stats"] = dict(stats) if isinstance(stats, dict) else {}
             # 群聊不再要求 @：老状态里残留的 groupAtOnly=True / atNames 在这里清掉
@@ -4440,8 +4450,15 @@ class WxMovieBot(_PluginBase):
         # 兜底：模块没带 selfWxid，或老消息，用「最近说过的话」比对（阈值放宽到 4 字）
         return self.is_mirror(str(payload.get("talker") or ""), quoted, min_len=4)
 
+
+
     def progress_on_tool(self) -> bool:
         return self._progress_on_tool
+
+
+
+
+
 
     def progress_recall_enabled(self) -> bool:
         return self._progress_recall
@@ -4757,6 +4774,8 @@ class WxMovieBot(_PluginBase):
         logger.info(f"进度撤回：cmdId={cmd_id} msgId={mid} talker={talker}")
         return True
 
+
+
     def progress(self, talker: str, text: str, min_gap: float = 8.0,
                  max_per_turn: int = 4) -> None:
         """按「实际进展」发一条进度消息（服务端发，模块只负责投递）。"""
@@ -4783,6 +4802,9 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 进度 → {talker}：{body[:40]}")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 进度发送失败：{error!r}")
+
+
+
 
     def save_fixed_replies(self, raw: str) -> int:
         """运行时写入固定回复规则（持久化到插件 data，并立即生效）。"""
@@ -5058,6 +5080,11 @@ class WxMovieBot(_PluginBase):
             payload["configVersion"] = int(state.get("configVersion") or 0)
             if not include_config:
                 # 配置没变：只回版本 + 命令，避免每轮都全量带配置
+                payload["hints"] = [dict(h) for h in state.get("hints") or []
+                                    if isinstance(h, dict)][-5:]
+                payload["commands"] = [
+                    dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
+                ]
                 return payload
             for key in _BRIDGE_KEYS:
                 payload[key] = state.get(key, _BRIDGE_DEFAULTS.get(key))
@@ -5074,6 +5101,8 @@ class WxMovieBot(_PluginBase):
             payload["verbose"] = self._as_bool(cfg.get("bridge_verbose"), False)
             if self._channel_secret:
                 payload["channelToken"] = self._channel_secret
+            payload["hints"] = [dict(h) for h in state.get("hints") or []
+                                if isinstance(h, dict)][-5:]
             payload["commands"] = [
                 dict(cmd) for cmd in state.get("cmds") or [] if isinstance(cmd, dict)
             ]
@@ -6036,12 +6065,7 @@ class WxMovieBot(_PluginBase):
                                         "· # 开头是注释\n"
                                         "· 群里只在被 @ / 引用时生效"}}]},
                     ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "首条提示（秒，0=关）",
-                                "placeholder": "3"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
+                    {"component": "VRow", "content": [                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "progress_on_tool",
                                 "label": "工具一调用就提示"}}]},
@@ -6068,12 +6092,7 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_fail_silent",
-                                "label": "答不上来时完全不回（默认回一句提示）"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "进度文案（{elapsed}=已等秒数）",
-                                "placeholder": "正在查询…（已 {elapsed} 秒）"}}]},
-                    ]},
+                                "label": "答不上来时完全不回（默认回一句提示）"}}]},                    ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSelect", "props": {
@@ -6096,39 +6115,7 @@ class WxMovieBot(_PluginBase):
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
-                                "model": "bridge_forward_all", "label": "原样转发（全交服务端）"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "bridge_drop_self", "label": "本地丢弃自己的回读"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "bridge_verbose", "label": "手机 verbose 日志"}}]},
-                    ]},
-                    {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "notify_strip_link",
-                                "label": "通知里去掉链接（详情页 URL）"}},
-                            {"component": "VSwitch", "props": {
-                                "model": "notify_images",
-                                "label": "通知带图（海报）"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "第二条提示（秒，0=关）",
-                                "placeholder": "8"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "之后每条间隔（秒）",
-                                "placeholder": "5"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "最多几条（0=不限）",
-                                "placeholder": "60"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VTextField", "props": {
-                                "label": "随机文案（|| 分隔，{elapsed}=秒）",
-                                "placeholder": "留空用内置 10 条"}}]},
-                    ]},
+                                "model": "bridge_forward_all", "label": "原样转发（全交服务端）"}}]},                    ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {

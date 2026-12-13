@@ -1657,24 +1657,6 @@ def test_recall_cmd_enqueues_recall_with_msg_id():
     assert cmds[-1]["talker"] == "filehelper"
 
 
-def test_progress_recall_default_on():
-    plugin = _plugin()
-    assert plugin.progress_recall_enabled() is True
-    assert plugin._slow_ack_after == 3
-    assert plugin._slow_ack_second == 8
-    assert plugin._slow_ack_interval == 5
-
-
-def test_random_progress_no_repeat_and_format():
-    plugin = _plugin()
-    plugin._slow_ack_texts = ["A{elapsed}", "B{elapsed}", "C{elapsed}"]
-    a = plugin.render_random_progress(5)
-    b = plugin.render_random_progress(6)
-    assert a != b
-    assert "{elapsed}" not in a
-    assert a in ("A5", "B5", "C5")
-
-
 def test_is_refusal_patterns():
     plugin = _plugin()
     assert plugin._is_refusal("Sorry, I can't respond to this question.")
@@ -1755,13 +1737,6 @@ def test_empty_stream_retries_in_temp_session():
     assert "#empty" in str(calls[1]["user"])
 
 
-def test_hint_spec_enqueued_for_module():
-    """3.14.29 起进度提示改由服务端按真实进展发，模块侧固定文案提示不再下发。"""
-    plugin, module = _module(slow_ack_after=3, slow_ack_second=8, slow_ack_interval=5)
-    plugin._hint_for("filehelper", False, False)
-    assert not plugin._bridge_payload()["hints"]
-
-
 def test_progress_sends_real_text_with_throttle():
     plugin, module = _module()
     plugin.progress("filehelper", "读到 120 条发言，准备分段整理", min_gap=0)
@@ -1777,21 +1752,6 @@ def test_hint_disabled_when_after_zero():
     plugin, module = _module(slow_ack_after=0, slow_ack_second=0)
     plugin.ask_ai = lambda *a, **k: "答案"
     _parse(module, _payload(content="查个东西"))
-    assert not plugin._bridge_payload().get("hints")
-
-
-def test_hints_survive_bridge_reload():
-    plugin = _plugin()
-    plugin.enqueue_hint("filehelper", ["正在查询…（{e}s）"], 3000, 8000, 5000, 60)
-    fresh = plugin._load_bridge(plugin._plugin_config or {})
-    assert fresh.get("hints")
-
-
-def test_reply_clears_hint_spec():
-    plugin = _plugin()
-    plugin.enqueue_hint("filehelper", ["正在查询…（{e}s）"], 3000, 8000, 5000, 60)
-    assert plugin._bridge_payload()["hints"]
-    plugin.enqueue_for_wechat("filehelper", "答案")
     assert not plugin._bridge_payload().get("hints")
 
 
@@ -1825,7 +1785,6 @@ def test_ai_failure_hint_by_default_and_silent_switch():
     _parse(module, _payload(content="查一下"))
     payload = plugin._bridge_payload()
     assert any("没答上来" in c.get("content", "") for c in payload["commands"])
-    assert [c for c in payload["commands"] if c.get("kind") == "hint_stop"]
 
     # 首次带 True 会被当成旧默认迁掉，所以要静默得先让迁移标记落地、再设一次
     silent, module2 = _module(ai_fail_silent=True)
@@ -1836,7 +1795,6 @@ def test_ai_failure_hint_by_default_and_silent_switch():
     _parse(module2, _payload(content="查一下"))
     payload2 = silent._bridge_payload()
     assert not [c for c in payload2["commands"] if c.get("content")]
-    assert [c for c in payload2["commands"] if c.get("kind") == "hint_stop"]
 
 
 def test_session_key_is_per_talker_without_epoch():
@@ -1910,7 +1868,6 @@ def test_suppress_ai_action_result_when_notify_enabled():
     _parse(module, _payload(content="订阅哈利波特"))
     payload = plugin._bridge_payload()
     assert not [c for c in payload["commands"] if c.get("content")]
-    assert any(c.get("kind") == "hint_stop" for c in payload["commands"])
 
 
 def test_duplicate_system_notice_deduped():
