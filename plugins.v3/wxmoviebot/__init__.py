@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.34"
+    plugin_version = "3.14.35"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3345,11 +3345,12 @@ class WxMovieBot(_PluginBase):
             return 150
         if days <= 180:
             return 300
-        # 长区间取 4000 条（再多样本化，避免一次拉上万条拖几分钟）
-        return 4000
+        # 长区间：全量模式不限（安全线 20000），普通模式取 4000 再抽样
+        return 20000
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
-                         days: int = 30, limit: int = 0) -> Optional[str]:
+                         days: int = 30, limit: int = 0,
+                         full_batch: bool = False) -> Optional[str]:
         """只把某个人的发言交给 AI 总结（SQL 先按发送者过滤）。"""
         if limit <= 0:
             limit = self.member_limit(days)
@@ -3377,7 +3378,10 @@ class WxMovieBot(_PluginBase):
         total_fetched = len(msgs)
         sample_note = ""
         # 量太大：均匀抽样，否则段数爆炸（18619 条 → 536 段，跑不完）
-        if total_fetched > 600:
+        if full_batch:
+            # 不抽样：每 2000 条一批，单条压到 40 字，整批上限 60000 字
+            logger.info(f"{self.plugin_name} 按人总结全量分批：{who} 共 {total_fetched} 条")
+        elif total_fetched > 600:
             step = total_fetched / 600.0
             sampled = []
             for i in range(600):
@@ -3391,7 +3395,8 @@ class WxMovieBot(_PluginBase):
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
                     + "\n".join(f"· {t}" for t in tail if t))
-        lines = [str(m.get("content") or "")[:120] for m in msgs]
+        per_msg = 40 if full_batch else 120
+        lines = [str(m.get("content") or "")[:per_msg] for m in msgs]
         text = "\n".join(lines)
         # 太长就分段压缩再汇总，避免「整理稿被截断」
         if len(text) <= 3000 and len(msgs) <= 60:
@@ -3404,10 +3409,12 @@ class WxMovieBot(_PluginBase):
             chunks: List[str] = []
             buf: List[str] = []
             size = 0
+            batch_limit = 2000 if full_batch else 40
+            batch_chars = 60000 if full_batch else 2400
             for one in lines:
                 buf.append(one)
                 size += len(one) + 1
-                if size >= 2400 or len(buf) >= 40:
+                if size >= batch_chars or len(buf) >= batch_limit:
                     chunks.append("\n".join(buf))
                     buf, size = [], 0
             if buf:
@@ -3422,10 +3429,12 @@ class WxMovieBot(_PluginBase):
                     logger.info(f"{self.plugin_name} 分段超预算，已处理 {done}/{len(chunks)} 段，先汇总")
                     break
                 t0 = time.time()
+                bullet = 10 if full_batch else 4
                 piece = self.ask_ai_internal(
                     talker,
-                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段，压缩成不超过 4 条要点：\n{chunk}",
-                    max_chars=2400)
+                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段"
+                    f"（本段 {len(chunks[i-1].splitlines())} 条），压缩成不超过 {bullet} 条要点：\n{chunk}",
+                    max_chars=(60000 if full_batch else 2400))
                 cost = time.time() - t0
                 if piece:
                     parts.append(piece)
@@ -3581,13 +3590,15 @@ class WxMovieBot(_PluginBase):
                 mdays = 3650
             mdays = mdays or 30
             # 「我的…发言/记录」中间可能夹着别的词（我的完整发言记录）
+            full_batch = any(w in content for w in ("不抽样", "全量", "一条不漏", "每条都"))
             mine = (any(w in content for w in ("我的发言", "我的记录", "我最近说", "我说过"))
                     or ("我的" in content
                         and any(w in content for w in ("发言", "记录", "说过"))))
             if mine:
                 sender, sname = (getattr(self, "_last_sender", {}) or {}).get(talker, ("", ""))
                 if sender:
-                    ans = self.summarize_member(talker, sender, sname or "我", days=mdays)
+                    ans = self.summarize_member(talker, sender, sname or "我",
+                                                 days=mdays, full_batch=full_batch)
                     if ans:
                         return ans
             # 正文里明明写了 @ 就以正文为准（_last_mention 可能是上一条的残留）
@@ -3605,7 +3616,8 @@ class WxMovieBot(_PluginBase):
             if direct:
                 wxid_direct = direct.group(0)
                 logger.info(f"{self.plugin_name} MEMBER 直接用 wxid={wxid_direct}")
-                ans = self.summarize_member(talker, wxid_direct, "", days=mdays)
+                ans = self.summarize_member(talker, wxid_direct, "", days=mdays,
+                                             full_batch=full_batch)
                 if ans:
                     return ans
             if target_name:
@@ -3615,7 +3627,8 @@ class WxMovieBot(_PluginBase):
                     # 名单里没有（缓存旧/群昵称不同）→ 让模块按群昵称+昵称精确匹配
                     wxid = self.resolve_member_sync(talker, target_name)
                 if wxid:
-                    ans = self.summarize_member(talker, wxid, target_name, days=mdays)
+                    ans = self.summarize_member(talker, wxid, target_name,
+                                                 days=mdays, full_batch=full_batch)
                     if ans:
                         return ans
                 else:
