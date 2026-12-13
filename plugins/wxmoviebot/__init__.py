@@ -58,7 +58,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
-_RE_SQL = re.compile(r"\[\[SQL:(.+?)\]\]", re.S)
+_RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 from fastapi import Body, Request
 
@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.42"
+    plugin_version = "3.14.43"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3058,6 +3058,7 @@ class WxMovieBot(_PluginBase):
         # 模型偶尔把工具标记当正文写出来（[[HISTORY:30]]），一律剥掉
         raw = _RE_HISTORY.sub("", raw)
         raw = re.sub(r"[\[［]{2}\s*HISTORY\s*[:：].*?[\]］]{2}", "", raw, flags=re.I)
+        raw = _RE_SQL.sub("", raw)
         # 连续空行压成一行
         raw = re.sub(r"\n{3,}", "\n\n", raw)
         return raw.strip()
@@ -3751,9 +3752,14 @@ class WxMovieBot(_PluginBase):
                 break
             sql_rounds += 1
             sql = hit.group(1).strip()
-            res = self.run_sql_sync(sql, 12)
+            res = self.run_sql_sync(sql, 15)
             rows = (res or {}).get("result") or {}
-            preview = json.dumps(rows, ensure_ascii=False)[:4000]
+            if not res:
+                preview = "（查库没有返回结果，可能超时；请基于已有信息回答，不要再输出 SQL 标记）"
+            elif rows.get("error"):
+                preview = f"（SQL 报错：{rows.get('error')}；请换一种问法或直接回答）"
+            else:
+                preview = json.dumps(rows, ensure_ascii=False)[:4000]
             logger.info(f"{self.plugin_name} AI 请求 SQL：{sql[:80]} 结果 {len(preview)} 字")
             answer = self.ask_ai(
                 talker, content,
@@ -3781,7 +3787,8 @@ class WxMovieBot(_PluginBase):
                 extra_system=(extra_system + "\n" + "\n".join(lines)).strip(),
                 **kwargs)
         if answer:
-            answer = _RE_HISTORY.sub("", answer).strip()
+            answer = _RE_HISTORY.sub("", answer)
+            answer = _RE_SQL.sub("", answer).strip()
         return answer
 
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
