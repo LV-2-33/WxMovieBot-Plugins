@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.9"
+    plugin_version = "3.14.10"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3093,6 +3093,9 @@ class WxMovieBot(_PluginBase):
         raw = str(text or "")
         raw = _RE_AGENT_STATUS_LINE.sub("", raw)
         raw = _RE_AGENT_STATUS_TAIL.sub("", raw)
+        # 模型偶尔把工具标记当正文写出来（[[HISTORY:30]]），一律剥掉
+        raw = _RE_HISTORY.sub("", raw)
+        raw = re.sub(r"[\[［]{2}\s*HISTORY\s*[:：].*?[\]］]{2}", "", raw, flags=re.I)
         # 连续空行压成一行
         raw = re.sub(r"\n{3,}", "\n\n", raw)
         return raw.strip()
