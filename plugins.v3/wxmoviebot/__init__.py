@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.38"
+    plugin_version = "3.14.39"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3352,6 +3352,32 @@ class WxMovieBot(_PluginBase):
         # 长区间：全量模式不限（安全线 20000），普通模式取 4000 再抽样
         return 20000
 
+    @staticmethod
+    def format_history_lines(msgs: List[Dict[str, Any]], per_msg: int = 120) -> List[str]:
+        """把记录整理成给模型看的行：`[MM-DD HH:MM] 内容`，去掉表情/单字/连续重复。"""
+        out: List[str] = []
+        last = ""
+        for m in msgs:
+            text = str(m.get("content") or "").strip()
+            if not text:
+                continue
+            bare = text.strip("。，,.!！?？~ 　\t")
+            if len(bare) < 2:
+                continue          # 单字/表情
+            if text == last:
+                continue          # 连续重复
+            last = text
+            ts = int(m.get("createTime") or 0)
+            stamp = ""
+            if ts > 0:
+                try:
+                    stamp = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000.0))
+                except (OSError, ValueError):
+                    stamp = ""
+            body = text[:per_msg]
+            out.append(f"[{stamp}] {body}" if stamp else body)
+        return out
+
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0,
                          full_batch: bool = False) -> Optional[str]:
@@ -3400,7 +3426,7 @@ class WxMovieBot(_PluginBase):
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
                     + "\n".join(f"· {t}" for t in tail if t))
         per_msg = 30 if full_batch else 120
-        lines = [str(m.get("content") or "")[:per_msg] for m in msgs]
+        lines = self.format_history_lines(msgs, per_msg)
         text = "\n".join(lines)
         # 太长就分段压缩再汇总，避免「整理稿被截断」
         if len(text) <= 3000 and len(msgs) <= 60:
@@ -3525,9 +3551,7 @@ class WxMovieBot(_PluginBase):
             if not msgs:
                 continue
             covered += len(msgs)
-            text = "\n".join(
-                f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
-                for m in msgs)
+            text = "\n".join(self.format_history_lines(msgs, 200))
             piece = self.ask_ai_internal(
                 talker,
                 f"把下面这一周的群聊压缩成不超过 5 条要点（保留人名、结论）：\n{text}",
@@ -3580,9 +3604,7 @@ class WxMovieBot(_PluginBase):
         parts: List[str] = []
         for i in range(0, len(msgs), chunk):
             block = msgs[i:i + chunk]
-            text = "\n".join(
-                f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
-                for m in block)
+            text = "\n".join(self.format_history_lines(block, 200))
             piece = self.ask_ai_internal(
                 talker,
                 f"把下面这段群聊压缩成不超过 6 条要点（保留人名、时间、结论）：\n{text}",
