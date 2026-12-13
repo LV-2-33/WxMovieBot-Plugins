@@ -782,6 +782,11 @@ class WxBridgeModule(_ModuleBase):
             try:
                 plugin._last_mention = getattr(plugin, "_last_mention", {}) or {}
                 plugin._last_mention[talker] = str(payload.get("atText") or "")
+                plugin._last_sender = getattr(plugin, "_last_sender", {}) or {}
+                plugin._last_sender[talker] = (
+                    str(payload.get("sender") or ""),
+                    str(payload.get("senderGroupName") or payload.get("senderName") or ""),
+                )
             except Exception:  # noqa: BLE001
                 pass
             plugin.note_recent_chat(
@@ -2198,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.17"
+    plugin_version = "3.14.18"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3511,6 +3516,13 @@ class WxMovieBot(_PluginBase):
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_member_records(content):
+            mine = any(w in content for w in ("我的发言", "我最近说", "我说过", "我的记录"))
+            if mine:
+                sender, sname = (getattr(self, "_last_sender", {}) or {}).get(talker, ("", ""))
+                if sender:
+                    ans = self.summarize_member(talker, sender, sname or "我")
+                    if ans:
+                        return ans
             mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
             tokens = [t[1:].strip() for t in re.split(r"[\s\u2005]+", mention)
                       if t.startswith("@") and len(t) > 1]
