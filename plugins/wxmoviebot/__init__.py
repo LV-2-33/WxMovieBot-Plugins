@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.54"
+    plugin_version = "3.14.56"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3373,7 +3373,7 @@ class WxMovieBot(_PluginBase):
         return 20000
 
     _URL_RE = re.compile(r"^https?://\S+$", re.I)
-    _JUNK_RE = re.compile(r"^\[?(名片|文件|链接|小程序|红包|转账|位置|语音|视频|图片)\]?$")
+    _JUNK_RE = re.compile(r"^\[?(名片|红包|转账|位置|小程序卡片)\]?$")
 
     @staticmethod
     def format_history_lines(msgs: List[Dict[str, Any]], per_msg: int = 120) -> List[str]:
@@ -3411,7 +3411,31 @@ class WxMovieBot(_PluginBase):
                 if 0 < len(head) <= 16 and not head.startswith(("http", "[")):
                     name, body = head, rest.strip()
             ts = int(m.get("createTime") or 0)
-            rows.append({"ts": ts, "name": name, "body": body[:per_msg]})
+            placeholder = bool(re.match(r"^\[[^\]]{1,6}\]$", body))
+            rows.append({"ts": ts, "name": name, "body": body[:per_msg],
+                         "ph": placeholder})
+
+        # 连续占位（[图片]/[表情]…）合并成一段文字，别当刷屏
+        packed: List[Dict[str, Any]] = []
+        k = 0
+        while k < len(rows):
+            cur = rows[k]
+            if cur["ph"]:
+                cnt: Dict[str, int] = {}
+                last_ts = cur["ts"]
+                j = k
+                while j < len(rows) and rows[j]["ph"]:
+                    cnt[rows[j]["body"]] = cnt.get(rows[j]["body"], 0) + 1
+                    last_ts = rows[j]["ts"]
+                    j += 1
+                parts_txt = " ".join(
+                    f"{b}×{c}" if c > 1 else b for b, c in cnt.items())
+                packed.append({"ts": last_ts, "name": "", "body": parts_txt, "ph": False})
+                k = j
+                continue
+            packed.append(cur)
+            k += 1
+        rows = packed
 
         lines: List[str] = []
         i = 0
@@ -3423,7 +3447,7 @@ class WxMovieBot(_PluginBase):
             while j + 1 < n and rows[j + 1]["name"] == cur["name"]:
                 j += 1
             run = rows[i:j + 1]
-            short = all(len(r["body"]) < 10 for r in run)
+            short = all(len(r["body"]) < 10 and not r["body"].startswith("[") for r in run)
             stamp = ""
             if cur["ts"] > 0:
                 try:
