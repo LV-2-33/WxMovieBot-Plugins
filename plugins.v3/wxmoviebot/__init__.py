@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.39"
+    plugin_version = "3.14.40"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3352,31 +3352,73 @@ class WxMovieBot(_PluginBase):
         # 长区间：全量模式不限（安全线 20000），普通模式取 4000 再抽样
         return 20000
 
+    _URL_RE = re.compile(r"^https?://\S+$", re.I)
+    _JUNK_RE = re.compile(r"^\[?(名片|文件|链接|小程序|红包|转账|位置|语音|视频|图片)\]?$")
+
     @staticmethod
     def format_history_lines(msgs: List[Dict[str, Any]], per_msg: int = 120) -> List[str]:
-        """把记录整理成给模型看的行：`[MM-DD HH:MM] 内容`，去掉表情/单字/连续重复。"""
-        out: List[str] = []
-        last = ""
+        """把记录整理成给模型看的行。
+
+        · `[MM-DD HH:MM] 名字：内容`（同一天只写一次日期）
+        · 连续多条同一个人合并成 `名字（N条）：a / b / c`
+        · 连续 5 条以上的短句（<10 字）合并成「刷屏略过（N条）」
+        · 过滤纯链接、纯数字、卡片占位
+        """
+        rows: List[Dict[str, Any]] = []
         for m in msgs:
             text = str(m.get("content") or "").strip()
             if not text:
                 continue
             bare = text.strip("。，,.!！?？~ 　\t")
             if len(bare) < 2:
-                continue          # 单字/表情
-            if text == last:
-                continue          # 连续重复
-            last = text
+                continue
+            if WxMovieBot._URL_RE.match(text) or WxMovieBot._JUNK_RE.match(text):
+                continue
+            if text.isdigit():
+                continue
+            name = ""
+            body = text
+            if "：" in text:
+                head, rest = text.split("：", 1)
+                if 0 < len(head) <= 16 and not head.startswith(("http", "[")):
+                    name, body = head, rest.strip()
             ts = int(m.get("createTime") or 0)
+            rows.append({"ts": ts, "name": name, "body": body[:per_msg]})
+
+        lines: List[str] = []
+        i = 0
+        last_date = ""
+        n = len(rows)
+        while i < n:
+            cur = rows[i]
+            j = i
+            while j + 1 < n and rows[j + 1]["name"] == cur["name"]:
+                j += 1
+            run = rows[i:j + 1]
+            short = all(len(r["body"]) < 10 for r in run)
             stamp = ""
-            if ts > 0:
+            if cur["ts"] > 0:
                 try:
-                    stamp = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000.0))
+                    dt = time.localtime(cur["ts"] / 1000.0)
+                    day = time.strftime("%m-%d", dt)
+                    hm = time.strftime("%H:%M", dt)
+                    stamp = hm if day == last_date else f"{day} {hm}"
+                    last_date = day
                 except (OSError, ValueError):
                     stamp = ""
-            body = text[:per_msg]
-            out.append(f"[{stamp}] {body}" if stamp else body)
-        return out
+            prefix = (f"[{stamp}] " if stamp else "")
+            if short and len(run) >= 5:
+                lines.append(f"{prefix}{cur['name'] or '群友'}：刷屏略过（{len(run)}条）")
+            elif len(run) > 1 and not short:
+                joined = " / ".join(r["body"] for r in run[:6])
+                more = f" / …（共{len(run)}条）" if len(run) > 6 else ""
+                who = f"{cur['name']}（{len(run)}条）" if cur["name"] else "群友"
+                lines.append(f"{prefix}{who}：{joined}{more}")
+            else:
+                who = f"{cur['name']}：" if cur["name"] else ""
+                lines.append(f"{prefix}{who}{cur['body']}")
+            i = j + 1
+        return lines
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0,
