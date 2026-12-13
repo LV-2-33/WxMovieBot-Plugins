@@ -58,6 +58,10 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
+
+# 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
+_RE_NOISE = re.compile(
+    r"^(你?撤回了一条消息|.*拍了拍.*|.*加入了群聊|.*邀请.*加入了?群聊|.*修改群名为.*)$")
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 from fastapi import Body, Request
@@ -768,6 +772,13 @@ class WxBridgeModule(_ModuleBase):
             try:
                 plugin._last_mention = getattr(plugin, "_last_mention", {}) or {}
                 plugin._last_mention[talker] = str(payload.get("atText") or "")
+                if payload.get("isSelf"):
+                    _auto = getattr(plugin, "_bot_names_auto", None) or set()
+                    for _n in (payload.get("senderGroupName"), payload.get("senderName")):
+                        _n = str(_n or "").strip()
+                        if _n:
+                            _auto.add(_n)
+                    plugin._bot_names_auto = _auto
                 plugin._last_sender = getattr(plugin, "_last_sender", {}) or {}
                 plugin._last_sender[talker] = (
                     str(payload.get("sender") or ""),
@@ -2186,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.53"
+    plugin_version = "3.14.54"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3375,9 +3386,13 @@ class WxMovieBot(_PluginBase):
         """
         rows: List[Dict[str, Any]] = []
         for m in msgs:
+            if m.get("isSend"):
+                continue                      # 机器人自己发的，不喂给模型
             text = str(m.get("content") or "").strip()
             if not text:
                 continue
+            if _RE_NOISE.match(text):
+                continue                      # 撤回/拍一拍/入群等系统提示
             bare = text.strip("。，,.!！?？~ 　\t")
             if len(bare) < 2:
                 continue
@@ -3431,7 +3446,23 @@ class WxMovieBot(_PluginBase):
                 who = f"{cur['name']}：" if cur["name"] else ""
                 lines.append(f"{prefix}{who}{cur['body']}")
             i = j + 1
-        return lines
+        # 连续同类占位合并：[图片] [图片] [表情] → [图片]×2 [表情]
+        merged: List[str] = []
+        for line in lines:
+            mm = re.match(r"^(\[[^\]]{1,6}\])\s*(?:（.*\）)?$", line)
+            if merged and mm and merged[-1].startswith(mm.group(1)):
+                base = mm.group(1)
+                cnt = merged.pop()
+                n = 2
+                m2 = re.search(r"×(\d+)$", cnt)
+                if m2:
+                    n = int(m2.group(1)) + 1
+                    merged.append(f"{base}×{n}")
+                else:
+                    merged.append(f"{base}×2")
+                continue
+            merged.append(line)
+        return merged
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0,
@@ -4877,7 +4908,8 @@ class WxMovieBot(_PluginBase):
         hay = at_text or raw
         if "@" not in hay:
             return False
-        names = self._group_at_names
+        names = list(self._group_at_names) + [n for n in (getattr(self, "_bot_names_auto", None) or set())
+                                             if n not in self._group_at_names]
         if not names:
             # 没配名字：有任何 @（含 @所有人）就算叫我们
             return True
