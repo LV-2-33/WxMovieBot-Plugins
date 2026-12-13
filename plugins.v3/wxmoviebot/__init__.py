@@ -2181,7 +2181,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.5"
+    plugin_version = "3.13.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4880,6 +4880,11 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/fixed", "endpoint": self.api_wxbridge_fixed,
              "methods": ["GET", "POST"], "auth": "apikey",
              "summary": "固定回复规则：GET 查看 / POST {rules} 写入（|| 分隔多条）"},
+            {"path": "/wxbridge/roomnames", "endpoint": self.api_wxbridge_roomnames,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "查某个群的成员群昵称：GET ?room=xxx@chatroom&wait=6"},
+            {"path": "/wxbridge/roomnames_report", "endpoint": self.api_wxbridge_roomnames_report,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回报群昵称查询结果"},
             {"path": "/wxbridge/status", "endpoint": self.api_wxbridge_status,
              "methods": ["GET"], "auth": "apikey", "summary": "微信桥状态"},
             {"path": "/wxbridge/sessions", "endpoint": self.api_wxbridge_sessions,
@@ -4911,6 +4916,57 @@ class WxMovieBot(_PluginBase):
             fallback = dict(_BRIDGE_DEFAULTS)
             fallback.update({"version": 0, "commands": []})
             return {"success": True, "data": fallback}
+
+    async def api_wxbridge_roomnames(self, room: str = "", wait: int = 6) -> Dict[str, Any]:
+        """查一个群的成员群昵称。
+
+        模块在微信进程里读 chatroom.memberlist，再用 w41.a2.f 逐个解析显示名，
+        结果 POST 回 /wxbridge/roomnames_report。这里先看缓存（5 分钟内有效），
+        没有就下发一条 kind=roomnames 的命令并等 ``wait`` 秒。
+        """
+        target = str(room or "").strip()
+        if not target:
+            return {"success": False, "message": "缺少 room 参数（如 123@chatroom）"}
+        cache = getattr(self, "_roomnames", None) or {}
+        hit = cache.get(target)
+        if hit and int(time.time()) - int(hit.get("ts") or 0) < 300:
+            return {"success": True, "data": hit}
+        try:
+            self._bridge_enqueue(target, target, kind="roomnames")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发查询失败：{error!r}"}
+        try:
+            timeout = max(1, min(int(wait or 6), 20))
+        except (TypeError, ValueError):
+            timeout = 6
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            hit = (getattr(self, "_roomnames", None) or {}).get(target)
+            if hit and int(time.time()) - int(hit.get("ts") or 0) <= 60:
+                return {"success": True, "data": hit}
+        return {"success": True,
+                "data": {"room": target, "status": "pending", "names": {}}}
+
+    def api_wxbridge_roomnames_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报某个群的成员群昵称。"""
+        data = payload or {}
+        target = str(data.get("room") or "").strip()
+        names = data.get("names")
+        if not target or not isinstance(names, dict):
+            return {"success": False, "message": "room/names 无效"}
+        cache = getattr(self, "_roomnames", None)
+        if cache is None:
+            cache = {}
+            self._roomnames = cache
+        cache[target] = {
+            "room": target,
+            "names": {str(k): str(v) for k, v in names.items()},
+            "count": len(names),
+            "ts": int(time.time()),
+        }
+        logger.info(f"{self.plugin_name} 群昵称回报 room={target} 人数={len(names)}")
+        return {"success": True}
 
     async def api_wxbridge_poll(self, request: Request, since: int = 0,
                                 wait: int = _POLL_WAIT_DEFAULT,
