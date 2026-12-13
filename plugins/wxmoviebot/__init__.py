@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.4"
+    plugin_version = "3.14.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3201,6 +3201,8 @@ class WxMovieBot(_PluginBase):
         return tail[-1] in "（(:：，,、…-"
 
     _PERIOD_WORDS = (
+        ("三年", 1095), ("3年", 1095), ("两年", 730), ("2年", 730),
+        ("一年", 365), ("1年", 365), ("半年", 180), ("六个月", 180),
         ("一个月", 30), ("30天", 30), ("三十天", 30), ("一个月来", 30),
         ("一周", 7), ("7天", 7), ("七天", 7), ("本周", 7), ("这周", 7),
         ("三天", 3), ("3天", 3), ("今天", 1), ("昨天", 2),
@@ -3218,10 +3220,27 @@ class WxMovieBot(_PluginBase):
                 return days
         return 0
 
+    def summary_budget(self, days: int) -> Tuple[int, int]:
+        """按时间跨度给「最多拉几页 / 每段多少条」。越长的区间覆盖条数越多，但都封顶。"""
+        if days <= 2:
+            return 4, 300
+        if days <= 7:
+            return 8, 400
+        if days <= 31:
+            return 10, 400
+        if days <= 180:
+            return 15, 500
+        return 20, 600            # 一年及以上：最多 4000 条，每段 600
+
     def summarize_period(self, talker: str, days: int = 30,
-                         page_size: int = 200, max_pages: int = 10,
-                         chunk: int = 400) -> Optional[str]:
+                         page_size: int = 200, max_pages: int = 0,
+                         chunk: int = 0) -> Optional[str]:
         """按时间区间拉群聊并分段压缩，最后汇总（用于「总结一个月」）。"""
+        cap_pages, cap_chunk = self.summary_budget(days)
+        if max_pages <= 0:
+            max_pages = cap_pages
+        if chunk <= 0:
+            chunk = cap_chunk
         since_ms = int((time.time() - days * 86400) * 1000)
         msgs: List[Dict[str, Any]] = []
         offset = 0
