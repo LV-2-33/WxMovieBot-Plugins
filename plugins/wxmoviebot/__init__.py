@@ -777,12 +777,20 @@ class WxBridgeModule(_ModuleBase):
                 return None
             # 进度提示交给模块（Java 线程）调度：3s/8s/每5s，发新提示前撤回上一条；
             # 模块收到正文命令时会先停止调度并撤回最后一条提示。
+            plugin.note_recent_chat(
+                talker,
+                str(payload.get("senderGroupName") or payload.get("senderName") or ""),
+                content,
+                bool(payload.get("isSelf")))
             plugin._hint_for(talker, is_group, at_hit)
             identity_extra = plugin.identity_extra(
                 talker, str(payload.get("sender") or ""), is_group,
                 str(payload.get("senderName") or ""),
                 str(payload.get("senderGroupName") or ""),
                 str(payload.get("roomName") or ""))
+            recent_extra = plugin.recent_chat_extra(talker)
+            if recent_extra:
+                identity_extra = identity_extra + "\n" + recent_extra
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
 
@@ -2182,7 +2190,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.0"
+    plugin_version = "3.14.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2213,6 +2221,8 @@ class WxMovieBot(_PluginBase):
     _notice_dedupe: float = _NOTICE_DEDUPE_SECONDS
     _inbox_sem: Any = None
     _recent_replies: Dict[str, List[Any]] = {}
+    #: 每个会话最近的聊天片段（给 AI 提供「刚才谁说了什么」）
+    _recent_chat: Dict[str, List[Dict[str, Any]]] = {}
     _mirror_guard: bool = True
     # 每会话轮次：seq 用于判断「回答是否已经过期」，lock 保证同一会话按顺序处理
     _turn_seq: Dict[str, int] = {}
@@ -2349,6 +2359,7 @@ class WxMovieBot(_PluginBase):
             cfg.get("notice_dedupe_seconds"), _NOTICE_DEDUPE_SECONDS)
         self._inbox_sem = threading.Semaphore(_INBOX_CONCURRENCY)
         self._recent_replies = {}
+        self._recent_chat = {}
         self._mirror_guard = self._as_bool(cfg.get("mirror_guard"), True)
         self._turn_seq = {}
         self._turn_locks = {}
@@ -4024,6 +4035,40 @@ class WxMovieBot(_PluginBase):
         """AI 回复明显是「订阅/下载成功」这类动作结果，且通知已开启 → 只保留通知。"""
         return bool(self._suppress_ai_action and self._enabled and self._notify_enabled
                     and text and _ACTION_RESULT_RE.search(text))
+
+    def note_recent_chat(self, talker: str, name: str, text: str, is_self: bool = False) -> None:
+        """记一条最近的聊天（供 AI 回答“刚才谁说了什么”）。"""
+        body = str(text or "").strip()
+        if not talker or not body or body.startswith("/"):
+            return
+        try:
+            with self._lock():
+                items = list(self._recent_chat.get(talker) or [])
+                items.append({"name": str(name or "").strip() or "某人",
+                              "text": body[:120],
+                              "send": bool(is_self),
+                              "ts": int(time.time())})
+                self._recent_chat[talker] = items[-20:]
+                if len(self._recent_chat) > 200:
+                    for old_talker in list(self._recent_chat)[:-200]:
+                        self._recent_chat.pop(old_talker, None)
+        except Exception:  # noqa: BLE001
+            return
+
+    def recent_chat_extra(self, talker: str, limit: int = 6) -> str:
+        """把最近几条聊天拼成提示词片段；没有就返回空串。"""
+        try:
+            items = list((self._recent_chat.get(talker) or []))[-limit:]
+        except Exception:  # noqa: BLE001
+            return ""
+        if not items:
+            return ""
+        lines = ["[最近的聊天]"]
+        for it in items:
+            who = "机器人" if it.get("send") else (it.get("name") or "某人")
+            lines.append(f"{who}：{it.get('text')}")
+        lines.append("上面是最近几条原话，可以据此回答“刚才谁说了什么”，不要逐条复述。")
+        return "\n".join(lines)
 
     def identity_extra(self, talker: str, sender: str, is_group: bool,
                        sender_name: str = "", group_name: str = "",
