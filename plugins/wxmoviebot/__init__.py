@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.37"
+    plugin_version = "3.14.38"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3225,8 +3225,11 @@ class WxMovieBot(_PluginBase):
         return any(w in body for w in cls._FULL_WORDS)
 
     _INTERNAL_PROMPT = (
-        "这是内部整理步骤，不是聊天。只输出要点；"
-        "禁止复述对话原文，禁止出现「某人：」这种对话行，禁止寒暄和表情。")
+        "这是内部整理步骤，不是聊天，也不是搜索请求。\n"
+        "只输出要点，格式固定：每行一条，以「· 」开头，不编号、不分段标题、不加粗。\n"
+        "按主题归类，不要按时间流水账；忽略纯表情、单字、刷屏、重复口号。\n"
+        "禁止复述对话原文，禁止出现「某人：」这种对话行，禁止寒暄、感叹和表情，"
+        "禁止输出「总结如下」「以下是」这类开场白。")
 
     def ask_ai_internal(self, talker: str, prompt: str, max_chars: int = 4000) -> Optional[str]:
         """整理用的模型调用：长文本截断、强约束输出，避免胡言乱语/复述。"""
@@ -3234,7 +3237,8 @@ class WxMovieBot(_PluginBase):
         if len(body) > max_chars:
             body = body[:max_chars] + "\n…（后续省略）"
         try:
-            return self.ask_ai(talker, body, extra_system=self._INTERNAL_PROMPT)
+            return self.ask_ai(talker, body, extra_system=self._INTERNAL_PROMPT,
+                               channel="openai")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 内部整理调用失败：{error!r}")
             return None
@@ -3723,13 +3727,18 @@ class WxMovieBot(_PluginBase):
 
     def ask_ai(self, talker: str, content: str, extra_system: str = "",
                progress_cb: Any = None, _retry: bool = False,
-               _session_suffix: str = "", on_tick: Any = None) -> Optional[str]:
+               _session_suffix: str = "", on_tick: Any = None,
+               channel: str = "") -> Optional[str]:
         """问一次智能助手；失败一律返回 None（调用方回退到 MoviePilot 的搜索）。"""
         ready = self.ai_first_enabled()
         if not ready:
             return None
 
-        if self._ai_channel == "web":
+        mode = str(channel or self._ai_channel or "openai").strip().lower()
+        if mode == "web":
+            return self._ask_ai_web(talker, content, extra_system)
+        if not self._ai_credential():
+            # 强制 openai 时需要系统级 token，没有就退回 web
             return self._ask_ai_web(talker, content, extra_system)
 
         history = self._ai_messages(talker)
