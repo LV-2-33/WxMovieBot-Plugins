@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.7"
+    plugin_version = "3.14.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3240,6 +3240,32 @@ class WxMovieBot(_PluginBase):
         body = str(text or "")
         return any(w in body for w in cls._FULL_WORDS)
 
+    _INTERNAL_PROMPT = (
+        "这是内部整理步骤，不是聊天。只输出要点；"
+        "禁止复述对话原文，禁止出现「某人：」这种对话行，禁止寒暄和表情。")
+
+    def ask_ai_internal(self, talker: str, prompt: str, max_chars: int = 4000) -> Optional[str]:
+        """整理用的模型调用：长文本截断、强约束输出，避免胡言乱语/复述。"""
+        body = str(prompt or "")
+        if len(body) > max_chars:
+            body = body[:max_chars] + "\n…（后续省略）"
+        try:
+            return self.ask_ai(talker, body, extra_system=self._INTERNAL_PROMPT)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 内部整理调用失败：{error!r}")
+            return None
+
+    @staticmethod
+    def strip_chat_lines(text: str) -> str:
+        """去掉形如「某某：xxx」的行——模型偶尔会把原文抄回来。"""
+        out = []
+        for line in str(text or "").splitlines():
+            head = line.split("：", 1)[0] if "：" in line else ""
+            if head and len(head) <= 12 and not head.startswith(("·", "-", "*")):
+                continue
+            out.append(line)
+        return "\n".join(out).strip()
+
     def send_quick_ack(self, talker: str, text: str) -> None:
         """区间很长时先回一句，别让群里干等。"""
         try:
@@ -3247,6 +3273,23 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 已发长任务提示：{text[:40]}")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 长任务提示发送失败：{error!r}")
+
+    def _summary_lock(self, talker: str) -> bool:
+        busy = getattr(self, "_summary_running", None)
+        if busy is None:
+            busy = set()
+            self._summary_running = busy
+        with self._lock():
+            if talker in busy:
+                return False
+            busy.add(talker)
+            return True
+
+    def _summary_unlock(self, talker: str) -> None:
+        busy = getattr(self, "_summary_running", None)
+        if busy is not None:
+            with self._lock():
+                busy.discard(talker)
 
     def summarize_full(self, talker: str, days: int = 30,
                        per_week: int = 300, max_weeks: int = 60) -> Optional[str]:
@@ -3272,10 +3315,10 @@ class WxMovieBot(_PluginBase):
             text = "\n".join(
                 f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
                 for m in msgs)
-            piece = self.ask_ai(
+            piece = self.ask_ai_internal(
                 talker,
-                f"把下面这一周的群聊压缩成要点（保留人名、结论）：\n{text}",
-                extra_system="只输出要点，不要寒暄。")
+                f"把下面这一周的群聊压缩成不超过 5 条要点（保留人名、结论）：\n{text}",
+                max_chars=4000)
             if piece:
                 parts.append(f"[第{weeks - i}周] {piece}")
         if not parts:
@@ -3288,10 +3331,11 @@ class WxMovieBot(_PluginBase):
         if weeks > max_weeks:
             head += f"，已截断到 {max_weeks} 周"
         head += "）："
-        return self.ask_ai(
+        final = self.ask_ai_internal(
             talker,
-            f"{head}\n{joined}\n请汇总成一份总结（时间范围、主要话题、关键结论）。",
-            extra_system="用简体中文，列点，不要逐条复述。")
+            f"{head}\n{joined}\n请汇总成不超过 10 条要点（时间范围、主要话题、关键结论）。",
+            max_chars=6000)
+        return self.strip_chat_lines(final or "") or final
 
     def summarize_period(self, talker: str, days: int = 30,
                          page_size: int = 200, max_pages: int = 0,
@@ -3326,10 +3370,10 @@ class WxMovieBot(_PluginBase):
             text = "\n".join(
                 f"{'我' if m.get('isSend') else '群友'}：{str(m.get('content') or '')[:200]}"
                 for m in block)
-            piece = self.ask_ai(
+            piece = self.ask_ai_internal(
                 talker,
-                f"把下面这段群聊压缩成要点，保留人名、时间、结论：\n{text}",
-                extra_system="只输出要点，不要寒暄。")
+                f"把下面这段群聊压缩成不超过 6 条要点（保留人名、时间、结论）：\n{text}",
+                max_chars=4000)
             if piece:
                 parts.append(piece)
         if not parts:
@@ -3337,19 +3381,27 @@ class WxMovieBot(_PluginBase):
         joined = "\n".join(parts)
         if len(joined) > 6000:
             joined = joined[:6000]
-        return self.ask_ai(
+        final = self.ask_ai_internal(
             talker,
-            f"这是最近 {days} 天群聊的分段要点，请汇总成一份总结（时间范围、主要话题、关键结论）：\n{joined}",
-            extra_system="用简体中文，列点，不要逐条复述。")
+            f"这是最近 {days} 天群聊的分段要点，请汇总成不超过 10 条要点"
+            f"（时间范围、主要话题、关键结论）：\n{joined}",
+            max_chars=6000)
+        return self.strip_chat_lines(final or "") or final
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         days = self.period_summary_days(content)
         if days:
-            if self.full_summary_requested(content):
-                return self.summarize_full(talker, days)
-            return self.summarize_period(talker, days)
+            if not self._summary_lock(talker):
+                self.send_quick_ack(talker, "上一条总结还在跑，等它出来再说，别急。")
+                return None
+            try:
+                if self.full_summary_requested(content):
+                    return self.summarize_full(talker, days)
+                return self.summarize_period(talker, days)
+            finally:
+                self._summary_unlock(talker)
         answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
         rounds = 0
         while answer and rounds < max_rounds:
