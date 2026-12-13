@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.23"
+    plugin_version = "3.14.24"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3575,10 +3575,9 @@ class WxMovieBot(_PluginBase):
                     ans = self.summarize_member(talker, sender, sname or "我", days=mdays)
                     if ans:
                         return ans
-            mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
-            # @ 也可能写在正文中间（"查一下 @王企鹅 的发言记录"），所以再从正文抓一遍
-            if not mention:
-                mention = " ".join(re.findall(r"@[^\s\u2005]{1,20}", content or ""))
+            # 正文里明明写了 @ 就以正文为准（_last_mention 可能是上一条的残留）
+            in_content = " ".join(re.findall(r"@[^\s\u2005]{1,20}", content or ""))
+            mention = in_content or str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
             tokens = [t[1:].strip() for t in re.split(r"[\s\u2005]+", mention)
                       if t.startswith("@") and len(t) > 1]
             bot_names = set(getattr(self, "_group_at_names", None) or [])
@@ -3586,6 +3585,14 @@ class WxMovieBot(_PluginBase):
             target_name = next((t for t in tokens if t and t not in bot_names), "")
             logger.info(f"{self.plugin_name} MEMBER 分支：mine={mine} mention={mention!r} "
                         f"tokens={tokens} target={target_name!r}")
+            # 直接给 wxid 也行（"统计 wxid_kh74… 的发言"），省掉认领这一步
+            direct = re.search(r"wxid_[A-Za-z0-9]{6,}", content or "")
+            if direct:
+                wxid_direct = direct.group(0)
+                logger.info(f"{self.plugin_name} MEMBER 直接用 wxid={wxid_direct}")
+                ans = self.summarize_member(talker, wxid_direct, "", days=mdays)
+                if ans:
+                    return ans
             if target_name:
                 names = self.fetch_roomnames_sync(talker)
                 wxid = next((k for k, v in (names or {}).items() if v == target_name), "")
