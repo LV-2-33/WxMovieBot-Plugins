@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.57"
+    plugin_version = "3.14.58"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4935,8 +4935,12 @@ class WxMovieBot(_PluginBase):
         hay = at_text or raw
         if "@" not in hay:
             return False
-        names = list(self._group_at_names) + [n for n in (getattr(self, "_bot_names_auto", None) or set())
-                                             if n not in self._group_at_names]
+        self_name = str(payload.get("selfName") or "").strip()
+        names = list(self._group_at_names)
+        for extra in (self_name, *(getattr(self, "_bot_names_auto", None) or set())):
+            extra = str(extra or "").strip()
+            if extra and extra not in names:
+                names.append(extra)
         if not names:
             # 没配名字：有任何 @（含 @所有人）就算叫我们
             return True
