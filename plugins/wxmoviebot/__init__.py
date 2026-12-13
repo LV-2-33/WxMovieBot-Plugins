@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.10"
+    plugin_version = "3.14.12"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3280,6 +3280,48 @@ class WxMovieBot(_PluginBase):
             out.append(line)
         return "\n".join(out).strip()
 
+    _STATS_HINTS = ("发言最多", "谁最活跃", "说话最多", "话最多", "发言排行",
+                    "发言统计", "谁说话", "活跃度")
+
+    @classmethod
+    def wants_speak_stats(cls, text: str) -> bool:
+        body = str(text or "")
+        return any(w in body for w in cls._STATS_HINTS)
+
+    def fetch_stats_sync(self, talker: str, days: int = 30, top: int = 10,
+                         wait: int = 10) -> Dict[str, Any]:
+        """同步取发言统计（模块 SQL 计算）。"""
+        target = str(talker or "").strip()
+        if not target:
+            return {}
+        before = int((getattr(self, "_stats", None) or {}).get(target, {}).get("ts") or 0)
+        since_ms = int((time.time() - days * 86400) * 1000)
+        try:
+            self._bridge_enqueue(target, f"{target}#{since_ms}#0#{top}#{int(time.time())}",
+                                 kind="stats")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 取发言统计失败：{error!r}")
+            return {}
+        deadline = time.monotonic() + max(1, min(int(wait or 10), 20))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            hit = (getattr(self, "_stats", None) or {}).get(target)
+            if hit and int(hit.get("ts") or 0) > before:
+                return hit
+        return {}
+
+    def stats_answer(self, talker: str, days: int = 30) -> Optional[str]:
+        """直接给出精确的发言排行（不让模型自己数）。"""
+        hit = self.fetch_stats_sync(talker, days)
+        senders = list(hit.get("senders") or [])
+        if not senders:
+            return None
+        lines = [f"近 {days} 天发言排行（共 {hit.get('total') or 0} 条）："]
+        for i, item in enumerate(senders[:10], 1):
+            name = item.get("name") or item.get("wxid") or "未知"
+            lines.append(f"{i}. {name}：{item.get('count') or 0} 条")
+        return "\n".join(lines)
+
     def send_quick_ack(self, talker: str, text: str) -> None:
         """区间很长时先回一句，别让群里干等。"""
         try:
@@ -3405,6 +3447,11 @@ class WxMovieBot(_PluginBase):
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        if self.wants_speak_stats(content):
+            stat_days = self.period_summary_days(content) or 30
+            ans = self.stats_answer(talker, stat_days)
+            if ans:
+                return ans
         days = self.period_summary_days(content)
         if days:
             if not self._summary_lock(talker):
@@ -5210,6 +5257,11 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/fixed", "endpoint": self.api_wxbridge_fixed,
              "methods": ["GET", "POST"], "auth": "apikey",
              "summary": "固定回复规则：GET 查看 / POST {rules} 写入（|| 分隔多条）"},
+            {"path": "/wxbridge/stats", "endpoint": self.api_wxbridge_stats,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "发言统计：GET ?room=xxx@chatroom&days=30&top=10"},
+            {"path": "/wxbridge/stats_report", "endpoint": self.api_wxbridge_stats_report,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回报发言统计"},
             {"path": "/wxbridge/history", "endpoint": self.api_wxbridge_history,
              "methods": ["GET"], "auth": "apikey",
              "summary": "读聊天记录：GET ?room=xxx@chatroom&limit=20&wait=10"},
@@ -5251,6 +5303,59 @@ class WxMovieBot(_PluginBase):
             fallback = dict(_BRIDGE_DEFAULTS)
             fallback.update({"version": 0, "commands": []})
             return {"success": True, "data": fallback}
+
+    async def api_wxbridge_stats(self, room: str = "", days: int = 30, top: int = 10,
+                                 wait: int = 10) -> Dict[str, Any]:
+        """发言统计（谁发言最多）：模块用 SQL 按 content 前缀分组计数，比模型数准。"""
+        target = str(room or "").strip()
+        if not target:
+            return {"success": False, "message": "缺少 room 参数"}
+        try:
+            d = max(1, min(int(days or 30), 3650))
+        except (TypeError, ValueError):
+            d = 30
+        try:
+            n = max(1, min(int(top or 10), 50))
+        except (TypeError, ValueError):
+            n = 10
+        since_ms = int((time.time() - d * 86400) * 1000)
+        payload = f"{target}#{since_ms}#0#{n}#{int(time.time())}"
+        try:
+            self._bridge_enqueue(target, payload, kind="stats")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发统计命令失败：{error!r}"}
+        try:
+            timeout = max(1, min(int(wait or 10), 25))
+        except (TypeError, ValueError):
+            timeout = 10
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            hit = (getattr(self, "_stats", None) or {}).get(target)
+            if hit and int(time.time()) - int(hit.get("ts") or 0) <= 60:
+                return {"success": True, "data": hit}
+        return {"success": True, "data": {"room": target, "status": "pending", "senders": []}}
+
+    def api_wxbridge_stats_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报发言统计。"""
+        data = payload or {}
+        target = str(data.get("room") or "").strip()
+        senders = data.get("senders")
+        if not target or not isinstance(senders, list):
+            return {"success": False, "message": "room/senders 无效"}
+        cache = getattr(self, "_stats", None)
+        if cache is None:
+            cache = {}
+            self._stats = cache
+        cache[target] = {
+            "room": target,
+            "total": int(data.get("total") or 0),
+            "senders": senders,
+            "count": len(senders),
+            "ts": int(time.time()),
+        }
+        logger.info(f"{self.plugin_name} 发言统计回报 room={target} 人数={len(senders)}")
+        return {"success": True}
 
     async def api_wxbridge_history(self, room: str = "", limit: int = 20,
                                    wait: int = 10) -> Dict[str, Any]:
