@@ -2198,7 +2198,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.15"
+    plugin_version = "3.14.16"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3361,21 +3361,29 @@ class WxMovieBot(_PluginBase):
         return any(w in body for w in cls._MEMBER_HINTS)
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
-                         days: int = 30, limit: int = 200) -> Optional[str]:
+                         days: int = 30, limit: int = 80) -> Optional[str]:
         """只把某个人的发言交给 AI 总结（SQL 先按发送者过滤）。"""
         since_ms = int((time.time() - days * 86400) * 1000)
         msgs = self.fetch_history_sync(talker, limit, wait=12,
                                        since_ms=since_ms, sender=wxid)
-        if not msgs:
-            return f"最近 {days} 天没读到 {name or wxid} 的发言。"
-        msgs.reverse()
-        text = "\n".join(str(m.get("content") or "")[:200] for m in msgs)
         who = name or wxid
-        return self.ask_ai_internal(
+        if not msgs:
+            return f"最近 {days} 天没读到 {who} 的发言。"
+        msgs.reverse()
+        # 先给一版"事实摘要"：条数 + 最近几条原话，AI 失败时直接发这个
+        tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
+        fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
+                    + "\n".join(f"· {t}" for t in tail if t))
+        text = "\n".join(str(m.get("content") or "")[:120] for m in msgs)
+        ans = self.ask_ai_internal(
             talker,
             f"下面是 {who} 最近 {days} 天的发言（共 {len(msgs)} 条），"
-            f"请总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
-            max_chars=6000)
+            f"不要调用任何工具，直接总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
+            max_chars=3000)
+        if not ans or not str(ans).strip():
+            logger.info(f"{self.plugin_name} 按人总结 AI 空回复，改发事实摘要：{who}")
+            return fallback
+        return ans
 
     def send_quick_ack(self, talker: str, text: str) -> None:
         """区间很长时先回一句，别让群里干等。"""
