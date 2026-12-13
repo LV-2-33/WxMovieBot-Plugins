@@ -2202,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.66"
+    plugin_version = "3.14.67"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3311,13 +3311,37 @@ class WxMovieBot(_PluginBase):
                     "发言统计", "谁说话", "活跃度")
 
     @classmethod
+    def silent_members(self, talker: str, days: int, limit: int = 20) -> Optional[str]:
+        """谁在这个时间范围内一条都没发过：群成员名单 − 发言者。"""
+        names = self.fetch_roomnames_sync(talker) or {}
+        stats = self.fetch_stats_sync(talker, days=days, top=200)
+        senders = {str(item.get("wxid") or "") for item in (stats.get("senders") or [])}
+        try:
+            total = int(((getattr(self, "_roomnames", {}) or {}).get(talker) or {})
+                        .get("memberCount") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        who = [(wxid, name) for wxid, name in names.items() if wxid not in senders]
+        if not names:
+            return "没拿到群成员名单，查不了谁没发过。"
+        if not who:
+            return f"近 {days} 天里，群成员（{len(names)} 人）都发过言。"
+        lines = [f"近 {days} 天里一条消息都没发过的（共 {len(who)} 人"
+                 + (f"，群 {total} 人" if total else "") + "）："]
+        for i, (_, name) in enumerate(who[:limit], 1):
+            lines.append(f"{i}. {name}")
+        if len(who) > limit:
+            lines.append(f"…还有 {len(who) - limit} 人")
+        return "\n".join(lines)
+
     def wants_speak_stats(cls, text: str) -> bool:
         body = str(text or "")
         if any(w in body for w in cls._STATS_HINTS):
             return True
         # 「谁发言超过 1000 条」「发言多少条」这类也算
-        if ("发言" in body or "说话" in body) and any(
-                w in body for w in ("谁", "多少", "几条", "条", "排行", "统计", "最多", "超过", "排名")):
+        if any(w in body for w in ("发言", "说话", "消息", "发过", "潜水")) and any(
+                w in body for w in ("谁", "多少", "几条", "条", "排行", "统计", "最多", "超过",
+                                    "排名", "没发", "没说过", "从没", "零", "0条", "一条都")):
             return True
         return False
 
@@ -3855,6 +3879,12 @@ class WxMovieBot(_PluginBase):
                                                 full_batch=True)
                     if ans:
                         return ans
+        if any(w in content for w in ("没发过", "没说过", "一条都没有", "一条都没",
+                                      "从来没发", "零条", "0 条", "潜水")):
+            _days = self.period_summary_days(content) or self.days_from_text(content) or 30
+            _ans = self.silent_members(talker, _days)
+            if _ans:
+                return _ans
         if self.wants_speak_stats(content):
             # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
             stat_days = self.period_summary_days(content)
