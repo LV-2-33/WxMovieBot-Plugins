@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.6"
+    plugin_version = "3.14.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3240,10 +3240,23 @@ class WxMovieBot(_PluginBase):
         body = str(text or "")
         return any(w in body for w in cls._FULL_WORDS)
 
+    def send_quick_ack(self, talker: str, text: str) -> None:
+        """区间很长时先回一句，别让群里干等。"""
+        try:
+            self.enqueue_for_wechat(talker, text)
+            logger.info(f"{self.plugin_name} 已发长任务提示：{text[:40]}")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 长任务提示发送失败：{error!r}")
+
     def summarize_full(self, talker: str, days: int = 30,
                        per_week: int = 300, max_weeks: int = 60) -> Optional[str]:
         """严格覆盖：按周切片，逐周压缩，最后汇总。"""
         weeks = min(max(1, int(days / 7 + 0.999)), max_weeks)
+        if weeks >= 8:
+            unit = "周" if weeks < 60 else "周（会截断）"
+            self.send_quick_ack(
+                talker,
+                f"收到，这次范围有点大（约 {weeks} {unit}），我一周一周地看，稍等。")
         now_ms = int(time.time() * 1000)
         week_ms = 7 * 86400 * 1000
         parts: List[str] = []
@@ -3284,6 +3297,8 @@ class WxMovieBot(_PluginBase):
                          page_size: int = 200, max_pages: int = 0,
                          chunk: int = 0) -> Optional[str]:
         """按时间区间拉群聊并分段压缩，最后汇总（用于「总结一个月」）。"""
+        if days >= 180:
+            self.send_quick_ack(talker, f"收到，{days} 天记录比较多，我分段整理，稍等。")
         cap_pages, cap_chunk = self.summary_budget(days)
         if max_pages <= 0:
             max_pages = cap_pages
