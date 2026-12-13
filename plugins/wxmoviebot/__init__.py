@@ -614,9 +614,14 @@ class WxBridgeModule(_ModuleBase):
             logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
             return None
 
+        _nick = str(payload.get("senderName") or "").strip()
+        _gname = str(payload.get("senderGroupName") or "").strip()
+        _who = ""
+        if _nick or _gname:
+            _who = f"（昵称={_nick or '-'}；群昵称={_gname or '-'}）"
         logger.info(
             f"入站消息 talker={talker} type={payload.get('type')} "
-            f"isSelf={payload.get('isSelf')} sender={payload.get('sender')!r} "
+            f"isSelf={payload.get('isSelf')} sender={payload.get('sender')!r}{_who} "
             f"quote_from={quote.get('sender')!r} content={content[:200]!r}"
         )
 
@@ -2176,7 +2181,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.4"
+    plugin_version = "3.13.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
