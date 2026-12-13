@@ -2202,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.65"
+    plugin_version = "3.14.66"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3762,6 +3762,11 @@ class WxMovieBot(_PluginBase):
         try:
             logger.info(f"{self.plugin_name} 后台总结开始：talker={talker} {content[:40]!r}")
             ans = self.ask_ai_with_history(talker, content)
+            # 结果要发之前，先撤掉还挂着的那条进度（后台线程不经过 finish_ai_progress）
+            try:
+                self.recall_text_progress(talker)
+            except Exception:  # noqa: BLE001
+                pass
             if ans:
                 self.enqueue_for_wechat(talker, str(ans))
                 logger.info(f"{self.plugin_name} 后台总结已发出：{len(str(ans))} 字")
@@ -3769,6 +3774,10 @@ class WxMovieBot(_PluginBase):
                 self.enqueue_for_wechat(talker, "这次没整理出来（记录没取到或模型空回复）。")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 后台总结失败：{error!r}")
+            try:
+                self.recall_text_progress(talker)
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 self.enqueue_for_wechat(talker, f"总结失败了：{error}")
             except Exception:  # noqa: BLE001
