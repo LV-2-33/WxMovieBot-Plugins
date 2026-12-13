@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.8"
+    plugin_version = "3.14.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3256,6 +3256,17 @@ class WxMovieBot(_PluginBase):
             return None
 
     @staticmethod
+    def sanitize_summary(text: str, max_chars: int = 900) -> str:
+        """总结输出兜底：去掉菜单/命令类串台词，压到 max_chars 以内。"""
+        body = str(text or "")
+        drop = ("请发 /菜单", "注册和改密码", "/菜单", "/注册", "/解绑")
+        lines = [ln for ln in body.splitlines() if not any(d in ln for d in drop)]
+        out = "\n".join(lines).strip()
+        if len(out) > max_chars:
+            out = out[:max_chars].rstrip() + "…"
+        return out
+
+    @staticmethod
     def strip_chat_lines(text: str) -> str:
         """去掉形如「某某：xxx」的行——模型偶尔会把原文抄回来。"""
         out = []
@@ -3335,7 +3346,7 @@ class WxMovieBot(_PluginBase):
             talker,
             f"{head}\n{joined}\n请汇总成不超过 10 条要点（时间范围、主要话题、关键结论）。",
             max_chars=6000)
-        return self.strip_chat_lines(final or "") or final
+        return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
 
     def summarize_period(self, talker: str, days: int = 30,
                          page_size: int = 200, max_pages: int = 0,
@@ -3386,7 +3397,7 @@ class WxMovieBot(_PluginBase):
             f"这是最近 {days} 天群聊的分段要点，请汇总成不超过 10 条要点"
             f"（时间范围、主要话题、关键结论）：\n{joined}",
             max_chars=6000)
-        return self.strip_chat_lines(final or "") or final
+        return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
