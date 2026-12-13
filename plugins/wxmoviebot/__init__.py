@@ -62,6 +62,8 @@ _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
 # 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
 _RE_NOISE = re.compile(
     r"^(你?撤回了一条消息|.*拍了拍.*|.*加入了群聊|.*邀请.*加入了?群聊|.*修改群名为.*)$")
+_RE_MEMBER_TOOL = re.compile(r"\[\[\s*MEMBER\s*[:：]\s*([^\]#\s]{1,24})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
+_RE_GROUP_TOOL = re.compile(r"\[\[\s*GROUP\s*(?:[:：]\s*)?(\d{1,4})?\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 from fastapi import Body, Request
@@ -2202,7 +2204,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.70"
+    plugin_version = "3.14.71"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3569,7 +3571,7 @@ class WxMovieBot(_PluginBase):
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
                     + "\n".join(f"· {t}" for t in tail if t))
-        per_msg = 30 if full_batch else 120
+        per_msg = 20 if full_batch else 120
         lines = self.format_history_lines(msgs, per_msg)
         text = "\n".join(lines)
         # 太长就分段压缩再汇总，避免「整理稿被截断」
@@ -3583,8 +3585,8 @@ class WxMovieBot(_PluginBase):
             chunks: List[str] = []
             buf: List[str] = []
             size = 0
-            batch_limit = 1000 if full_batch else 40
-            batch_chars = 25000 if full_batch else 2400
+            batch_limit = 2000 if full_batch else 40
+            batch_chars = 30000 if full_batch else 2400
             for one in lines:
                 buf.append(one)
                 size += len(one) + 1
@@ -3608,7 +3610,7 @@ class WxMovieBot(_PluginBase):
                     talker,
                     f"这是 {who} 的发言第 {i}/{len(chunks)} 段"
                     f"（本段 {len(chunks[i-1].splitlines())} 条），压缩成不超过 {bullet} 条要点：\n{chunk}",
-                    max_chars=(25000 if full_batch else 2400))
+                    max_chars=(30000 if full_batch else 2400))
                 cost = time.time() - t0
                 if not piece and full_batch and len(chunk) > 400:
                     # 批太大模型直接空回复：对半拆开各压一次
@@ -3827,8 +3829,11 @@ class WxMovieBot(_PluginBase):
         "· rcontact(username, nickname, conRemark, alias) —— wxid 与昵称\n"
         "· chatroom(chatroomname, memberlist, displayname, membercount)"
         " —— memberlist 是分号分隔的 wxid（可能不全，membercount 是真实人数）\n"
+        "\n全量原文你拿不到（SQL 只有 200 行）。要看某个人/整群的完整发言，改用这两个工具：\n"
+        "· [[MEMBER:名字或wxid#天数]] —— 插件会按 2000 条一批读完再压缩，把要点给你\n"
+        "· [[GROUP:#天数]] —— 整群同理（天数 0/省略=全部）\n"
         "规则：只查不写；一次只查一个目的；查不到就直说查不到，不要编造；"
-        "最终回答用 1. 2. 3. 列点，不要出现 SQL 语句本身。")
+        "最终回答用 1. 2. 3. 列点，不要出现任何工具标记。")
 
     def run_sql_agent(self, talker: str, content: str, rounds: int = 4,
                       extra_system: str = "", **kwargs: Any) -> Optional[str]:
@@ -3841,6 +3846,36 @@ class WxMovieBot(_PluginBase):
         for _ in range(max(1, rounds) + 1):
             answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
             text = str(answer or "")
+            # 全量工具：交给插件分批取 + openai 压缩，再把要点回填给 AI
+            m_tool = _RE_MEMBER_TOOL.search(text)
+            if m_tool and history_rounds < 2:
+                history_rounds += 1
+                who = m_tool.group(1).strip()
+                days = int(m_tool.group(2) or 0) or 3650
+                if who.lower().startswith("wxid_"):
+                    wxid, label = who, who
+                else:
+                    names = self.fetch_roomnames_sync(talker) or {}
+                    wxid = {v: k for k, v in names.items()}.get(who) or ""
+                    if not wxid:
+                        wxid = self.resolve_member_sync(talker, who)
+                    label = who
+                if not wxid:
+                    preview = f"（找不到「{who}」这个成员，可换群昵称或直接给 wxid）"
+                    logger.info(f"{self.plugin_name} MEMBER 工具未命中：{who}")
+                else:
+                    logger.info(f"{self.plugin_name} MEMBER 工具：{label} -> {wxid} 近 {days} 天")
+                    preview = self.summarize_member(talker, wxid, label, days=days) or "（没取到）"
+                system = (self._SQL_AGENT_PROMPT + "\n[成员发言要点]\n" + str(preview)[:8000])
+                continue
+            g_tool = _RE_GROUP_TOOL.search(text)
+            if g_tool and history_rounds < 2:
+                history_rounds += 1
+                days = int(g_tool.group(1) or 0) or 3650
+                logger.info(f"{self.plugin_name} GROUP 工具：近 {days} 天全群")
+                preview = self.summarize_period(days) or "（没取到）"
+                system = (self._SQL_AGENT_PROMPT + "\n[全群要点]\n" + str(preview)[:8000])
+                continue
             hit = _RE_SQL.search(text)
             if hit and sql_rounds < rounds:
                 sql_rounds += 1
@@ -3870,7 +3905,9 @@ class WxMovieBot(_PluginBase):
                 continue
             break
         if answer:
-            answer = _RE_SQL.sub("", _RE_HISTORY.sub("", str(answer))).strip()
+            answer = _RE_SQL.sub("", _RE_HISTORY.sub("", str(answer)))
+            answer = _RE_MEMBER_TOOL.sub("", answer)
+            answer = _RE_GROUP_TOOL.sub("", answer).strip()
         return answer or None
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
