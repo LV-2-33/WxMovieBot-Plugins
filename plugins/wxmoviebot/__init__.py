@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.28"
+    plugin_version = "3.14.29"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3383,6 +3383,7 @@ class WxMovieBot(_PluginBase):
         if limit <= 0:
             limit = self.member_limit(days)
         since_ms = int((time.time() - days * 86400) * 1000)
+        self.progress(talker, f"开始读 {name or wxid} 最近 {days} 天的发言…", min_gap=0)
         msgs: List[Dict[str, Any]] = []
         offset = 0
         page = 1000                     # 模块单次上限 1000（6.78 起），超出才翻页
@@ -3395,6 +3396,7 @@ class WxMovieBot(_PluginBase):
             offset += len(chunk)
             if len(chunk) < page:
                 break
+        self.progress(talker, f"读到 {len(msgs)} 条发言，准备分段整理", min_gap=0)
         logger.info(f"{self.plugin_name} 按人取记录：{name or wxid} 条数={len(msgs)} "
                     f"(上限 {limit}, 天数 {days})")
         who = name or wxid
@@ -3448,6 +3450,8 @@ class WxMovieBot(_PluginBase):
                                 f"{len(str(piece))} 字 / {cost:.1f}s")
                 else:
                     logger.info(f"{self.plugin_name} 分段 {i}/{len(chunks)} 空回复 / {cost:.1f}s")
+                if i % 5 == 0 or i == len(chunks):
+                    self.progress(talker, f"整理中：第 {i}/{len(chunks)} 段（共 {len(msgs)} 条发言）")
             if parts:
                 ans = self.ask_ai_internal(
                     talker,
@@ -4861,8 +4865,8 @@ class WxMovieBot(_PluginBase):
                 self._save_bridge()
 
     def _hint_for(self, talker: str, is_group: bool, at_hit: bool) -> None:
-        if is_group and not at_hit:
-            return
+        # 进度提示改由服务端按「AI 实际在干什么」发，模块不再用固定文案定时刷屏
+        return
         if self._slow_ack_after <= 0 and self._slow_ack_second <= 0:
             return
         # 上一轮正文刚发出去 1 秒内不启动新提示，避免“正文后残留提示”的交叉
@@ -4882,6 +4886,33 @@ class WxMovieBot(_PluginBase):
             )
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 下发进度提示失败：{error!r}")
+
+    def progress(self, talker: str, text: str, min_gap: float = 8.0,
+                 max_per_turn: int = 4) -> None:
+        """按「实际进展」发一条进度消息（服务端发，模块只负责投递）。"""
+        body = str(text or "").strip()
+        if not body or not talker:
+            return
+        state = getattr(self, "_progress_state", None)
+        if state is None:
+            state = {}
+            self._progress_state = state
+        now = time.monotonic()
+        cur = state.get(talker) or {"at": 0.0, "count": 0, "seq": 0}
+        if cur.get("seq") != getattr(self, "_turn_seq", 0):
+            cur = {"at": 0.0, "count": 0, "seq": getattr(self, "_turn_seq", 0)}
+        if cur.get("count", 0) >= max_per_turn:
+            return
+        if now - float(cur.get("at") or 0.0) < min_gap:
+            return
+        cur["at"] = now
+        cur["count"] = int(cur.get("count") or 0) + 1
+        state[talker] = cur
+        try:
+            self.enqueue_for_wechat(talker, body)
+            logger.info(f"{self.plugin_name} 进度 → {talker}：{body[:40]}")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 进度发送失败：{error!r}")
 
     def progress_text_templates(self) -> List[str]:
         """第一条用 slow_ack_text，其余用随机文案；{elapsed} 统一换成模块的 {e}。"""
