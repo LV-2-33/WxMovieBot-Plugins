@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.24"
+    plugin_version = "3.14.25"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3374,7 +3374,7 @@ class WxMovieBot(_PluginBase):
             return 150
         if days <= 180:
             return 300
-        return 500
+        return 1000
 
     def summarize_member(self, talker: str, wxid: str, name: str = "",
                          days: int = 30, limit: int = 0) -> Optional[str]:
@@ -3382,8 +3382,20 @@ class WxMovieBot(_PluginBase):
         if limit <= 0:
             limit = self.member_limit(days)
         since_ms = int((time.time() - days * 86400) * 1000)
-        msgs = self.fetch_history_sync(talker, limit, wait=12,
-                                       since_ms=since_ms, sender=wxid)
+        msgs: List[Dict[str, Any]] = []
+        offset = 0
+        page = 200                      # 模块单次上限 200，超过要翻页
+        while len(msgs) < limit:
+            chunk = self.fetch_history_sync(talker, min(page, limit - len(msgs)), wait=12,
+                                            offset=offset, since_ms=since_ms, sender=wxid)
+            if not chunk:
+                break
+            msgs.extend(chunk)
+            offset += len(chunk)
+            if len(chunk) < page:
+                break
+        logger.info(f"{self.plugin_name} 按人取记录：{name or wxid} 条数={len(msgs)} "
+                    f"(上限 {limit}, 天数 {days})")
         who = name or wxid
         if not msgs:
             return f"最近 {days} 天没读到 {who} 的发言。"
@@ -3562,7 +3574,8 @@ class WxMovieBot(_PluginBase):
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_member_records(content):
             mdays = self.period_summary_days(content)
-            if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来")):
+            if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来",
+                                                       "完整", "全量", "严格", "整个")):
                 mdays = 3650
             mdays = mdays or 30
             # 「我的…发言/记录」中间可能夹着别的词（我的完整发言记录）
