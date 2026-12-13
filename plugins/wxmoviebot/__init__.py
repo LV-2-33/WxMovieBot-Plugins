@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.27"
+    plugin_version = "3.14.28"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3385,7 +3385,7 @@ class WxMovieBot(_PluginBase):
         since_ms = int((time.time() - days * 86400) * 1000)
         msgs: List[Dict[str, Any]] = []
         offset = 0
-        page = 200                      # 模块单次上限 200，超过要翻页
+        page = 1000                     # 模块单次上限 1000（6.78 起），超出才翻页
         while len(msgs) < limit:
             chunk = self.fetch_history_sync(talker, min(page, limit - len(msgs)), wait=12,
                                             offset=offset, since_ms=since_ms, sender=wxid)
@@ -5611,7 +5611,7 @@ class WxMovieBot(_PluginBase):
         if not target:
             return {"success": False, "message": "缺少 room 参数（如 123@chatroom 或 wxid_xxx）"}
         try:
-            lim = max(1, min(int(limit or 20), 200))
+            lim = max(1, min(int(limit or 20), 1000))
         except (TypeError, ValueError):
             lim = 20
         try:
