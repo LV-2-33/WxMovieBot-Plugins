@@ -2220,7 +2220,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.78"
+    plugin_version = "3.14.79"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5970,6 +5970,8 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/sql", "endpoint": self.api_wxbridge_sql,
              "methods": ["GET"], "auth": "apikey",
              "summary": "只读 SQL 查询：GET ?q=SELECT+...（只允许单条 select/with）"},
+            {"path": "/wxbridge/media_report", "endpoint": self.api_wxbridge_media_report,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回报视频/语音发送结果"},
             {"path": "/wxbridge/sql_report", "endpoint": self.api_wxbridge_sql_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报 SQL 结果"},
             {"path": "/wxbridge/history", "endpoint": self.api_wxbridge_history,
@@ -6144,6 +6146,22 @@ class WxMovieBot(_PluginBase):
             return dict((self._bridge_state().get(bucket) or {}).get(key) or {})
         except Exception:  # noqa: BLE001
             return {}
+
+    def api_wxbridge_media_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报媒体发送结果；失败且给的是链接就补一条文本，别让用户空等。"""
+        data = payload or {}
+        talker = str(data.get("talker") or "").strip()
+        kind = str(data.get("kind") or "").strip().lower()
+        ok = bool(data.get("ok"))
+        path = str(data.get("path") or "").strip()
+        logger.info(f"{self.plugin_name} 媒体回报 kind={kind} ok={ok} talker={talker} "
+                    f"path={path[:80]!r}")
+        if talker and not ok and (path.startswith("http://") or path.startswith("https://")):
+            try:
+                self.enqueue_for_wechat(talker, f"{kind} 没发出去，直链给你：{path}")
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 媒体失败提示发送失败：{error!r}")
+        return {"success": True}
 
     def api_wxbridge_sql_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """模块回报 SQL 执行结果。"""
