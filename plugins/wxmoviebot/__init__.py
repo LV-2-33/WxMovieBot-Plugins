@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.19"
+    plugin_version = "3.14.20"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3533,7 +3533,10 @@ class WxMovieBot(_PluginBase):
             if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来")):
                 mdays = 3650
             mdays = mdays or 30
-            mine = any(w in content for w in ("我的发言", "我最近说", "我说过", "我的记录"))
+            # 「我的…发言/记录」中间可能夹着别的词（我的完整发言记录）
+            mine = (any(w in content for w in ("我的发言", "我的记录", "我最近说", "我说过"))
+                    or ("我的" in content
+                        and any(w in content for w in ("发言", "记录", "说过"))))
             if mine:
                 sender, sname = (getattr(self, "_last_sender", {}) or {}).get(talker, ("", ""))
                 if sender:
