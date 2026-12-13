@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.21"
+    plugin_version = "3.14.22"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3576,6 +3576,9 @@ class WxMovieBot(_PluginBase):
                     if ans:
                         return ans
             mention = str((getattr(self, "_last_mention", {}) or {}).get(talker) or "")
+            # @ 也可能写在正文中间（"查一下 @王企鹅 的发言记录"），所以再从正文抓一遍
+            if not mention:
+                mention = " ".join(re.findall(r"@[^\s\u2005]{1,20}", content or ""))
             tokens = [t[1:].strip() for t in re.split(r"[\s\u2005]+", mention)
                       if t.startswith("@") and len(t) > 1]
             bot_names = set(getattr(self, "_group_at_names", None) or [])
@@ -3591,6 +3594,10 @@ class WxMovieBot(_PluginBase):
                     ans = self.summarize_member(talker, wxid, target_name, days=mdays)
                     if ans:
                         return ans
+                else:
+                    # 认不出这个人：别静默，直接说清楚怎么才能查
+                    return (f"我认不出「{target_name}」对应哪个账号。\n"
+                            f"可以让他本人在群里说一句话（任一句都行），或者直接 @ 他的群昵称再问一次。")
         if self.wants_speak_stats(content):
             # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
             stat_days = self.period_summary_days(content)
