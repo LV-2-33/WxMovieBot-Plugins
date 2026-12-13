@@ -2181,7 +2181,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.7"
+    plugin_version = "3.13.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4932,7 +4932,8 @@ class WxMovieBot(_PluginBase):
         if hit and int(time.time()) - int(hit.get("ts") or 0) < 300:
             return {"success": True, "data": hit}
         try:
-            self._bridge_enqueue(target, target, kind="roomnames")
+            # 带时间戳：出站去重按 (talker, content) 判定，同一群连续查询会被吞掉
+            self._bridge_enqueue(target, f"{target}#{int(time.time())}", kind="roomnames")
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": f"下发查询失败：{error!r}"}
         try:
