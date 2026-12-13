@@ -760,6 +760,11 @@ class WxBridgeModule(_ModuleBase):
             if is_group and not at_hit and plugin.gate_enabled() \
                     and not plugin.ask_gate(talker, content):
                 return None
+            if plugin.is_summary_task(content):
+                # 拉记录的活放到后台线程，同群聊天照常走（web 通道不受影响）
+                threading.Thread(target=plugin.run_summary_bg,
+                                 args=(talker, content), daemon=True).start()
+                return None
             seq = plugin.begin_turn(talker)
             turn_lock = plugin.talker_lock(talker)
             if not turn_lock.acquire(timeout=1.0):
@@ -2197,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.64"
+    plugin_version = "3.14.65"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3737,6 +3742,37 @@ class WxMovieBot(_PluginBase):
             f"（时间范围、主要话题、关键结论）：\n{joined}",
             max_chars=6000)
         return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
+
+    def is_summary_task(self, content: str) -> bool:
+        """这句话是不是需要拉大量记录的总结类请求（要做很久）。"""
+        text = str(content or "")
+        if self.wants_member_records(text) or self.wants_speak_stats(text):
+            return True
+        if self.extract_member_name(text):
+            return True
+        if self.period_summary_days(text):
+            return True
+        if self.days_from_text(text) and any(
+                w in text for w in ("聊天记录", "聊天内容", "消息记录", "记录整理")):
+            return True
+        return False
+
+    def run_summary_bg(self, talker: str, content: str) -> None:
+        """后台跑总结：不占同会话的对话锁，跑完自己发出去。"""
+        try:
+            logger.info(f"{self.plugin_name} 后台总结开始：talker={talker} {content[:40]!r}")
+            ans = self.ask_ai_with_history(talker, content)
+            if ans:
+                self.enqueue_for_wechat(talker, str(ans))
+                logger.info(f"{self.plugin_name} 后台总结已发出：{len(str(ans))} 字")
+            else:
+                self.enqueue_for_wechat(talker, "这次没整理出来（记录没取到或模型空回复）。")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 后台总结失败：{error!r}")
+            try:
+                self.enqueue_for_wechat(talker, f"总结失败了：{error}")
+            except Exception:  # noqa: BLE001
+                pass
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
