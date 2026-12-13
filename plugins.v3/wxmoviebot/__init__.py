@@ -2202,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.69"
+    plugin_version = "3.14.70"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3815,29 +3815,70 @@ class WxMovieBot(_PluginBase):
             except Exception:  # noqa: BLE001
                 pass
 
+    _SQL_AGENT_PROMPT = (
+        "你是微信群数据的查询助手。你有一个只读 SQL 工具：需要数据时，"
+        "在回答里单独输出一行 [[SQL:SELECT ...]]（单条语句，只允许 select/with，最多 200 行），"
+        "系统会执行并把结果给你，然后你可以继续查或直接回答。最多查询 4 轮。\n"
+        "库是微信本地库（SQLite），可用的表：\n"
+        "· message(msgId, type, isSend, createTime, talker, content)"
+        " —— talker 是会话 id（群为 xxx@chatroom）；createTime 是毫秒；"
+        "群消息 content 形如 'wxid_发送者:\\n正文'，发送者可用"
+        " substr(content,1,instr(content,':')-1) 提取\n"
+        "· rcontact(username, nickname, conRemark, alias) —— wxid 与昵称\n"
+        "· chatroom(chatroomname, memberlist, displayname, membercount)"
+        " —— memberlist 是分号分隔的 wxid（可能不全，membercount 是真实人数）\n"
+        "规则：只查不写；一次只查一个目的；查不到就直说查不到，不要编造；"
+        "最终回答用 1. 2. 3. 列点，不要出现 SQL 语句本身。")
+
+    def run_sql_agent(self, talker: str, content: str, rounds: int = 4,
+                      extra_system: str = "", **kwargs: Any) -> Optional[str]:
+        """让 AI 自己写 SQL 查库：多轮 [[SQL:…]] → 结果回填 → 最终回答。"""
+        system = (self._SQL_AGENT_PROMPT + ("\n" + extra_system if extra_system else ""))
+        results: List[str] = []
+        sql_rounds = 0
+        history_rounds = 0
+        answer: Optional[str] = None
+        for _ in range(max(1, rounds) + 1):
+            answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
+            text = str(answer or "")
+            hit = _RE_SQL.search(text)
+            if hit and sql_rounds < rounds:
+                sql_rounds += 1
+                sql = hit.group(1).strip()
+                res = self.run_sql_sync(sql, 20)
+                rows = (res or {}).get("result") or {}
+                if not res:
+                    preview = "（没返回，可能超时；可换更简单的查询）"
+                elif rows.get("error"):
+                    preview = f"（SQL 报错：{rows.get('error')}；请修正后重试）"
+                else:
+                    preview = json.dumps(rows, ensure_ascii=False)[:6000]
+                logger.info(f"{self.plugin_name} SQL Agent 第 {sql_rounds} 轮：{sql[:80]} "
+                            f"结果 {len(preview)} 字")
+                results.append(f"[第{sql_rounds}次查询] {sql}\n{preview}")
+                system = (self._SQL_AGENT_PROMPT + "\n[已查到的结果]\n"
+                          + "\n".join(results)[-8000:])
+                continue
+            hist = _RE_HISTORY.search(text)
+            if hist and history_rounds < 1:
+                history_rounds += 1
+                n = int(hist.group(1))
+                rows = self.fetch_history_sync(talker, max(1, min(n, 50)), wait=12)
+                lines = self.format_history_lines(rows, 120)
+                preview = "\n".join(lines)[:6000] or "（没读到记录）"
+                system = (self._SQL_AGENT_PROMPT + "\n[最近聊天记录]\n" + preview)
+                continue
+            break
+        if answer:
+            answer = _RE_SQL.sub("", _RE_HISTORY.sub("", str(answer))).strip()
+        return answer or None
+
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_explicit_sql(content):
             logger.info(f"{self.plugin_name} 明确要求 SQL：交给 AI 自己写查询")
-            answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
-            hit = _RE_SQL.search(answer or "")
-            if hit:
-                sql = hit.group(1).strip()
-                res = self.run_sql_sync(sql, 20)
-                rows = (res or {}).get("result") or {}
-                if res and not rows.get("error"):
-                    preview = json.dumps(rows, ensure_ascii=False)[:6000]
-                else:
-                    preview = f"（SQL 没返回或报错：{rows.get('error') or '超时'}）"
-                logger.info(f"{self.plugin_name} AI 请求 SQL：{sql[:80]}")
-                answer = self.ask_ai(
-                    talker, content,
-                    extra_system=(extra_system + "\n[SQL 结果]\n" + preview).strip(),
-                    **kwargs)
-            if answer:
-                answer = _RE_SQL.sub("", _RE_HISTORY.sub("", answer)).strip()
-            return answer
+            return self.run_sql_agent(talker, content, extra_system=extra_system, **kwargs)
         if self.wants_member_records(content):
             mdays = self.period_summary_days(content)
             if not mdays and any(w in content for w in ("全部", "所有", "历史", "一直以来",
@@ -3911,7 +3952,11 @@ class WxMovieBot(_PluginBase):
                                       "一条都没", "从来没发", "零条", "0 条", "潜水",
                                       "说过话", "不发言", "一声不吭")):
             _days = self.period_summary_days(content) or self.days_from_text(content) or 30
-            _ans = self.silent_members(talker, _days)
+            _ans = self.run_sql_agent(
+                talker,
+                content + f"\n（时间范围：最近 {_days} 天；群 {talker}）")
+            if not _ans:
+                _ans = self.silent_members(talker, _days)
             if _ans:
                 return _ans
         if self.wants_speak_stats(content):
