@@ -2202,7 +2202,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.67"
+    plugin_version = "3.14.68"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3339,7 +3339,7 @@ class WxMovieBot(_PluginBase):
         if any(w in body for w in cls._STATS_HINTS):
             return True
         # 「谁发言超过 1000 条」「发言多少条」这类也算
-        if any(w in body for w in ("发言", "说话", "消息", "发过", "潜水")) and any(
+        if any(w in body for w in ("发言", "说话", "说过话", "消息", "发过", "潜水")) and any(
                 w in body for w in ("谁", "多少", "几条", "条", "排行", "统计", "最多", "超过",
                                     "排名", "没发", "没说过", "从没", "零", "0条", "一条都")):
             return True
@@ -3385,7 +3385,7 @@ class WxMovieBot(_PluginBase):
         if not target:
             return {}
         cache = getattr(self, "_roomnames", None) or {}
-        hit = cache.get(target)
+        hit = cache.get(target) or self._shared_get("namesCache", target)
         if hit and int(time.time()) - int(hit.get("ts") or 0) < 300:
             return dict(hit.get("names") or {})
         before = int(hit.get("ts") or 0) if hit else 0
@@ -3879,8 +3879,9 @@ class WxMovieBot(_PluginBase):
                                                 full_batch=True)
                     if ans:
                         return ans
-        if any(w in content for w in ("没发过", "没说过", "一条都没有", "一条都没",
-                                      "从来没发", "零条", "0 条", "潜水")):
+        if any(w in content for w in ("没发过", "没说过", "没说话", "没开口", "一条都没有",
+                                      "一条都没", "从来没发", "零条", "0 条", "潜水",
+                                      "说过话", "不发言", "一声不吭")):
             _days = self.period_summary_days(content) or self.days_from_text(content) or 30
             _ans = self.silent_members(talker, _days)
             if _ans:
@@ -3981,7 +3982,8 @@ class WxMovieBot(_PluginBase):
         deadline = time.monotonic() + max(1, min(int(wait or 8), 20))
         while time.monotonic() < deadline:
             time.sleep(0.4)
-            hit = (getattr(self, "_history", None) or {}).get(target)
+            hit = (getattr(self, "_history", None) or {}).get(target) \
+                or self._shared_get("historyCache", target)
             if hit and int(hit.get("ts") or 0) > before:
                 return list(hit.get("messages") or [])
         return []
@@ -5824,6 +5826,13 @@ class WxMovieBot(_PluginBase):
         if cache is None:
             cache = {}
             self._stats = cache
+        self._shared_put("statsCache", target, {
+            "room": target,
+            "total": int(data.get("total") or 0),
+            "senders": senders,
+            "count": len(senders),
+            "ts": int(time.time()),
+        })
         cache[target] = {
             "room": target,
             "total": int(data.get("total") or 0),
@@ -5833,6 +5842,27 @@ class WxMovieBot(_PluginBase):
         }
         logger.info(f"{self.plugin_name} 发言统计回报 room={target} 人数={len(senders)}")
         return {"success": True}
+
+    def _shared_put(self, bucket: str, key: str, value: Dict[str, Any]) -> None:
+        """多 worker 共享：把回报结果落到桥状态文件里（内存缓存会落到别的进程）。"""
+        try:
+            with self._lock():
+                state = self._bridge_state()
+                table = state.get(bucket) or {}
+                table[key] = value
+                if len(table) > 20:
+                    for old in list(table)[:-20]:
+                        table.pop(old, None)
+                state[bucket] = table
+                self._save_bridge()
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 共享缓存写入失败：{error!r}")
+
+    def _shared_get(self, bucket: str, key: str) -> Dict[str, Any]:
+        try:
+            return dict((self._bridge_state().get(bucket) or {}).get(key) or {})
+        except Exception:  # noqa: BLE001
+            return {}
 
     def api_wxbridge_sql_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """模块回报 SQL 执行结果。"""
@@ -5923,6 +5953,12 @@ class WxMovieBot(_PluginBase):
         if cache is None:
             cache = {}
             self._history = cache
+        self._shared_put("historyCache", target, {
+            "room": target,
+            "messages": messages,
+            "count": len(messages),
+            "ts": int(time.time()),
+        })
         cache[target] = {
             "room": target,
             "messages": messages,
@@ -5975,6 +6011,14 @@ class WxMovieBot(_PluginBase):
         if cache is None:
             cache = {}
             self._roomnames = cache
+        self._shared_put("namesCache", target, {
+            "room": target,
+            "roomName": str(data.get("roomName") or ""),
+            "memberCount": int(data.get("memberCount") or 0),
+            "names": {str(k): str(v) for k, v in names.items()},
+            "count": len(names),
+            "ts": int(time.time()),
+        })
         cache[target] = {
             "room": target,
             "roomName": str(data.get("roomName") or ""),
