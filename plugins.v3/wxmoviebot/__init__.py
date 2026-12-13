@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.36"
+    plugin_version = "3.14.37"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4840,8 +4840,8 @@ class WxMovieBot(_PluginBase):
 
 
 
-    def progress(self, talker: str, text: str, min_gap: float = 8.0,
-                 max_per_turn: int = 4) -> None:
+    def progress(self, talker: str, text: str, min_gap: float = 5.0,
+                 max_per_turn: int = 6) -> None:
         """按「实际进展」发一条进度消息（服务端发，模块只负责投递）。"""
         body = str(text or "").strip()
         if not body or not talker:
@@ -4851,9 +4851,13 @@ class WxMovieBot(_PluginBase):
             state = {}
             self._progress_state = state
         now = time.monotonic()
-        cur = state.get(talker) or {"at": 0.0, "count": 0, "seq": 0}
-        if cur.get("seq") != getattr(self, "_turn_seq", 0):
-            cur = {"at": 0.0, "count": 0, "seq": getattr(self, "_turn_seq", 0)}
+        try:
+            seq = int((getattr(self, "_turn_seq", None) or {}).get(talker, 0))
+        except Exception:  # noqa: BLE001
+            seq = 0
+        cur = state.get(talker) or {"at": 0.0, "count": 0, "seq": seq}
+        if int(cur.get("seq") or 0) != seq:
+            cur = {"at": 0.0, "count": 0, "seq": seq}
         if cur.get("count", 0) >= max_per_turn:
             return
         if now - float(cur.get("at") or 0.0) < min_gap:
