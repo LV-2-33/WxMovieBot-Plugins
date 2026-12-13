@@ -2218,7 +2218,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.75"
+    plugin_version = "3.14.76"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5953,6 +5953,9 @@ class WxMovieBot(_PluginBase):
              "summary": "发言统计：GET ?room=xxx@chatroom&days=30&top=10"},
             {"path": "/wxbridge/stats_report", "endpoint": self.api_wxbridge_stats_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报发言统计"},
+            {"path": "/wxbridge/send", "endpoint": self.api_wxbridge_send,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "直接往会话发一条（kind=text/image/video/recall）"},
             {"path": "/wxbridge/sql", "endpoint": self.api_wxbridge_sql,
              "methods": ["GET"], "auth": "apikey",
              "summary": "只读 SQL 查询：GET ?q=SELECT+...（只允许单条 select/with）"},
@@ -6130,6 +6133,31 @@ class WxMovieBot(_PluginBase):
             return dict((self._bridge_state().get(bucket) or {}).get(key) or {})
         except Exception:  # noqa: BLE001
             return {}
+
+    async def api_wxbridge_send(self, talker: str = "", content: str = "",
+                                kind: str = "text", msg_id: int = 0) -> Dict[str, Any]:
+        """直接发一条：text / image / video / recall（调试与手动补发用）。"""
+        target = str(talker or "").strip()
+        k = str(kind or "text").strip().lower()
+        if not target:
+            return {"success": False, "message": "缺少 talker"}
+        body = str(content or "").strip()
+        if k != "recall" and not body:
+            return {"success": False, "message": "缺少 content"}
+        try:
+            if k == "recall":
+                self._bridge_enqueue(target, "", kind="recall", msg_id=int(msg_id or 0))
+            elif k == "image":
+                self._bridge_enqueue(target, body, kind="image", image=body)
+            elif k == "video":
+                self._bridge_enqueue(target, body, kind="video")
+            else:
+                self.enqueue_for_wechat(target, body)
+            logger.info(f"{self.plugin_name} 手动发送 kind={k} talker={target} "
+                        f"content={body[:80]!r}")
+            return {"success": True, "data": {"talker": target, "kind": k}}
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"{error!r}"}
 
     def api_wxbridge_sql_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """模块回报 SQL 执行结果。"""
