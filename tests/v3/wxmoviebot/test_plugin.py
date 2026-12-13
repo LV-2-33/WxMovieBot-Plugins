@@ -1756,16 +1756,21 @@ def test_empty_stream_retries_in_temp_session():
 
 
 def test_hint_spec_enqueued_for_module():
+    """3.14.29 起进度提示改由服务端按真实进展发，模块侧固定文案提示不再下发。"""
     plugin, module = _module(slow_ack_after=3, slow_ack_second=8, slow_ack_interval=5)
     plugin._hint_for("filehelper", False, False)
-    hints = plugin._bridge_payload()["hints"]
-    assert hints
-    last = hints[-1]
-    assert last["kind"] == "hint"
-    assert last["after"] == 3000
-    assert last["second"] == 8000
-    assert last["interval"] == 5000
-    assert last["texts"]
+    assert not plugin._bridge_payload()["hints"]
+
+
+def test_progress_sends_real_text_with_throttle():
+    plugin, module = _module()
+    plugin.progress("filehelper", "读到 120 条发言，准备分段整理", min_gap=0)
+    texts = [c.get("content") for c in plugin._bridge_payload()["commands"]]
+    assert any("读到 120 条发言" in (t or "") for t in texts)
+    # 限流：紧接着再发一条不应出现
+    plugin.progress("filehelper", "整理中：第 5/12 段", min_gap=30)
+    texts2 = [c.get("content") for c in plugin._bridge_payload()["commands"]]
+    assert not any("第 5/12 段" in (t or "") for t in texts2)
 
 
 def test_hint_disabled_when_after_zero():
