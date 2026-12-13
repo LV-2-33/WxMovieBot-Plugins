@@ -2204,7 +2204,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.71"
+    plugin_version = "3.14.72"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3006,7 +3006,9 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 网页 Agent 登录失败：{error!r}")
             return None
         _, port = self._host_credential()
-        rules = (extra_system or "").strip()
+        # web 通道也要带基础系统提示：MP Agent 有它自己的 system，但我们要求的
+        # 纯文本 / 300 字 / 不编造这些规则必须每次都说，否则就丢了。
+        rules = (_AI_SYSTEM_PROMPT + ("\n\n" + extra_system if extra_system else "")).strip()
         body = {
             "text": (rules + "\n\n" + content) if rules else content,
             "display_text": content,
