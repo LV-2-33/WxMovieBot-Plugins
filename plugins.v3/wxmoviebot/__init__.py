@@ -57,8 +57,6 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-_RE_PLACEHOLDER_RE = re.compile(
-    r"^[（(\[【]?\s*(不予回复|不予答复|不予响应|沉默)\s*[）)\]】]?$", re.I)
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
 
 # 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
@@ -298,8 +296,6 @@ _AI_SYSTEM_PROMPT = (
     "每条「站点｜大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
     "用户消息和你上一条回复几乎一样时按回声忽略，不追问。"
-    "绝不要输出「(不予回复)」「不予回复」「（沉默）」「<SKIP>」这类占位；"
-    "该不该回由系统判断，你只负责在需要回的时候正常作答。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
@@ -686,6 +682,31 @@ class WxBridgeModule(_ModuleBase):
         # ---- Emby 账号命令（/注册 /重置密码 /绑定 /解绑 /我的账号 /用户列表 /菜单）
         # 拦截点放在这里：上面那几道护栏（echo/self/去重/回读/过旧）已经跑完，
         # 但还没进「宿主斜杠命令」和「AI」——命中就直接回，宿主不认识 /注册，AI 会抢答成说明。
+        # ---- 管理员：清空所有记忆（MP 侧会话 + 插件缓存）
+        _wipe = str(content or "").strip()
+        if _wipe in ("清空所有记忆", "/清空所有记忆", "清除所有记忆", "/清除所有记忆",
+                     "清空记忆", "/清空记忆"):
+            if plugin.is_admin_talker(talker, str(payload.get("sender") or "")):
+                try:
+                    info = plugin.reset_session("", True)
+                except Exception as error:  # noqa: BLE001
+                    info = {"error": repr(error)}
+                try:
+                    plugin._roomnames = {}
+                    plugin._history = {}
+                    plugin._stats = {}
+                    plugin._last_mention = {}
+                    plugin._self_names = {}
+                    plugin._progress_cids = {}
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.info(f"{plugin.plugin_name} 管理员清空所有记忆：{info}")
+                plugin.enqueue_for_wechat(
+                    talker, "已清空所有会话记忆（MP 会话 + 插件缓存），下一条开始是全新对话。")
+                return None
+            logger.info(f"{plugin.plugin_name} 非管理员请求清空记忆，忽略：{talker}")
+            return None
+
         if plugin.emby_commands_enabled() and plugin.handle_emby_command(payload, content):
             return None
 
@@ -2224,7 +2245,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.81"
+    plugin_version = "3.14.82"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4238,9 +4259,6 @@ class WxMovieBot(_PluginBase):
         if answer:
             answer = _RE_HISTORY.sub("", answer)
             answer = _RE_SQL.sub("", answer).strip()
-            if _RE_PLACEHOLDER_RE.match(answer):
-                logger.info(f"{self.plugin_name} 模型回了占位「{answer[:20]}」，按未回复处理")
-                return None
         return answer
 
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
