@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.52"
+    plugin_version = "3.14.53"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5763,32 +5763,24 @@ class WxMovieBot(_PluginBase):
                 return hit
         return {}
 
-    async def api_wxbridge_history(self, room: str = "", limit: int = 20,
+    async def api_wxbridge_history(self, room: str = "", limit: int = 200,
+                                   offset: int = 0, since: int = 0,
                                    wait: int = 10) -> Dict[str, Any]:
-        """读某个会话最近的聊天记录（模块在微信进程里查 message 表）。"""
+        """读某个会话的聊天记录（模块在微信进程里查 message 表）。"""
         target = str(room or "").strip()
         if not target:
             return {"success": False, "message": "缺少 room 参数（如 123@chatroom 或 wxid_xxx）"}
         try:
-            lim = max(1, min(int(limit or 20), 2000))
+            lim = max(1, min(int(limit or 200), 2000))
+            off = max(0, int(offset or 0))
+            since_ms = max(0, int(since or 0))
         except (TypeError, ValueError):
-            lim = 20
-        try:
-            self._bridge_enqueue(target, f"{target}#{lim}#{int(time.time())}", kind="history")
-        except Exception as error:  # noqa: BLE001
-            return {"success": False, "message": f"下发读记录命令失败：{error!r}"}
-        try:
-            timeout = max(1, min(int(wait or 10), 25))
-        except (TypeError, ValueError):
-            timeout = 10
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.3)
-            hit = (getattr(self, "_history", None) or {}).get(target)
-            if hit and int(time.time()) - int(hit.get("ts") or 0) <= 30:
-                return {"success": True, "data": hit}
+            lim, off, since_ms = 200, 0, 0
+        msgs = self.fetch_history_sync(target, lim, wait=int(wait or 10),
+                                       offset=off, since_ms=since_ms)
         return {"success": True,
-                "data": {"room": target, "status": "pending", "messages": []}}
+                "data": {"room": target, "messages": msgs or [],
+                         "count": len(msgs or []), "ts": int(time.time())}}
 
     def api_wxbridge_history_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """模块回报聊天记录。"""
