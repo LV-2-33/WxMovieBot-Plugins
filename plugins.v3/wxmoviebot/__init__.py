@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.51"
+    plugin_version = "3.14.52"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5710,11 +5710,20 @@ class WxMovieBot(_PluginBase):
         sql = str(data.get("sql") or "")
         if not sql:
             return {"success": False, "message": "缺少 sql"}
-        cache = getattr(self, "_sql_cache", None)
-        if cache is None:
-            cache = {}
-            self._sql_cache = cache
-        cache[sql] = {"sql": sql, "result": data.get("result") or {}, "ts": int(time.time())}
+        # 多 worker：结果必须落到共享状态，内存缓存会落到另一个进程
+        import hashlib as _h
+
+        key = _h.sha1(sql.encode("utf-8")).hexdigest()
+        with self._lock():
+            state = self._bridge_state()
+            results = state.get("sqlResults") or {}
+            results[key] = {"sql": sql, "result": data.get("result") or {},
+                            "ts": int(time.time())}
+            if len(results) > 50:
+                for old_key in list(results)[:-50]:
+                    results.pop(old_key, None)
+            state["sqlResults"] = results
+            self._save_bridge()
         logger.info(f"{self.plugin_name} SQL 回报：{sql[:60]}")
         return {"success": True}
 
@@ -5735,7 +5744,11 @@ class WxMovieBot(_PluginBase):
         text = str(sql or "").strip()
         if not text:
             return {}
-        before = int((getattr(self, "_sql_cache", None) or {}).get(text, {}).get("ts") or 0)
+        import hashlib as _h
+
+        key = _h.sha1(text.encode("utf-8")).hexdigest()
+        before = int(((self._bridge_state().get("sqlResults") or {})
+                      .get(key, {}) or {}).get("ts") or 0)
         try:
             payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
             self._bridge_enqueue("sql", payload, kind="sql")
@@ -5744,8 +5757,8 @@ class WxMovieBot(_PluginBase):
             return {}
         deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
         while time.monotonic() < deadline:
-            time.sleep(0.4)
-            hit = (getattr(self, "_sql_cache", None) or {}).get(text)
+            time.sleep(0.3)
+            hit = (self._bridge_state().get("sqlResults") or {}).get(key)
             if hit and int(hit.get("ts") or 0) > before:
                 return hit
         return {}
