@@ -64,6 +64,9 @@ _RE_NOISE = re.compile(
     r"^(你?撤回了一条消息|.*拍了拍.*|.*加入了群聊|.*邀请.*加入了?群聊|.*修改群名为.*)$")
 _RE_MEMBER_TOOL = re.compile(r"\[\[\s*MEMBER\s*[:：]\s*([^\]#\s]{1,24})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
 _RE_GROUP_TOOL = re.compile(r"\[\[\s*GROUP\s*(?:[:：]\s*)?(\d{1,4})?\s*\]\]", re.I)
+_RE_STATS_TOOL = re.compile(r"\[\[\s*STATS\s*[:：]?\s*(\d{1,4})?\s*\]\]", re.I)
+_RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]", re.I)
+_RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 from fastapi import Body, Request
@@ -805,9 +808,16 @@ class WxBridgeModule(_ModuleBase):
                 str(payload.get("roomName") or ""))
             # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
             identity_extra = identity_extra + (
-                "\n需要看聊天记录时，只输出一行 [[HISTORY:N]]（N≤50），系统会把记录给你；"
-                "需要查库时只输出一行 [[SQL:SELECT ...]]（只读、单条、≤200 行），"
-                "系统会执行并把结果给你；都不需要就别输出这些标记。")
+                "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
+                "不需要就别输出任何标记）：\n"
+                "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
+                "· [[SQL:SELECT …]]  只读聚合查询（单条，≤200 行）\n"
+                "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
+                "· [[RESOLVE:名字]]   群昵称 → wxid\n"
+                "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
+                "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
+                "· [[GROUP:#天数]]    整群全量记录要点\n"
+                "最终回答里不要保留这些标记。")
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
 
@@ -2204,7 +2214,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.73"
+    plugin_version = "3.14.74"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3914,6 +3924,111 @@ class WxMovieBot(_PluginBase):
             answer = _RE_GROUP_TOOL.sub("", answer).strip()
         return answer or None
 
+
+    def answer_with_tools(self, talker: str, content: str, extra_system: str = "",
+                          rounds: int = 4, **kwargs: Any) -> Optional[str]:
+        """主对话：允许 AI 用 6 种数据工具（SQL/统计/名单/解析/成员全量/整群全量）。"""
+        system = extra_system
+        used = {"member": 0, "group": 0, "sql": 0, "history": 0, "stats": 0,
+                "resolve": 0, "names": 0}
+        answer: Optional[str] = None
+        preview = ""
+        for _ in range(max(1, rounds) + 1):
+            answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
+            text = str(answer or "")
+            handled = False
+
+            def _append(tag: str, body: str) -> None:
+                nonlocal system
+                system = (extra_system + f"\n[工具结果 {tag}]\n" + str(body)[:8000])
+
+            m = _RE_MEMBER_TOOL.search(text)
+            if m and used["member"] < 2:
+                used["member"] += 1
+                who = m.group(1).strip()
+                days = int(m.group(2) or 0) or 3650
+                wxid = who if who.lower().startswith("wxid_") else ""
+                if not wxid:
+                    names = self.fetch_roomnames_sync(talker) or {}
+                    wxid = {v: k for k, v in names.items()}.get(who) or \
+                        self.resolve_member_sync(talker, who)
+                body = self.summarize_member(talker, wxid, who, days=days) if wxid \
+                    else f"找不到成员「{who}」"
+                logger.info(f"{self.plugin_name} 工具 MEMBER：{who} → {wxid or '无'} 近 {days} 天")
+                _append("MEMBER", body)
+                handled = True
+            if not handled:
+                m = _RE_GROUP_TOOL.search(text)
+                if m and used["group"] < 1:
+                    used["group"] += 1
+                    days = int(m.group(1) or 0) or 3650
+                    _append("GROUP", self.summarize_period(days) or "（没取到）")
+                    logger.info(f"{self.plugin_name} 工具 GROUP：近 {days} 天")
+                    handled = True
+            if not handled:
+                m = _RE_SQL.search(text)
+                if m and used["sql"] < rounds:
+                    used["sql"] += 1
+                    res = self.run_sql_sync(m.group(1).strip(), 20)
+                    rows = (res or {}).get("result") or {}
+                    body = json.dumps(rows, ensure_ascii=False)[:6000] if res and not rows.get("error") \
+                        else f"（SQL 没返回或报错：{rows.get('error') or '超时'}）"
+                    logger.info(f"{self.plugin_name} 工具 SQL：{m.group(1)[:60]}")
+                    _append("SQL", body)
+                    handled = True
+            if not handled:
+                m = _RE_STATS_TOOL.search(text)
+                if m and used["stats"] < 2:
+                    used["stats"] += 1
+                    days = int(m.group(1) or 0) or 7
+                    st = self.fetch_stats_sync(talker, days=days, top=20)
+                    lines = [f"近 {days} 天发言排行（共 {st.get('total')} 条）："]
+                    for i, item in enumerate((st.get("senders") or [])[:20], 1):
+                        lines.append(f"{i}. {item.get('name')}：{item.get('count')} 条")
+                    logger.info(f"{self.plugin_name} 工具 STATS：近 {days} 天")
+                    _append("STATS", "\n".join(lines))
+                    handled = True
+            if not handled:
+                m = _RE_RESOLVE_TOOL.search(text)
+                if m and used["resolve"] < 2:
+                    used["resolve"] += 1
+                    who = m.group(1).strip()
+                    names = self.fetch_roomnames_sync(talker) or {}
+                    wxid = {v: k for k, v in names.items()}.get(who) or \
+                        self.resolve_member_sync(talker, who)
+                    logger.info(f"{self.plugin_name} 工具 RESOLVE：{who} → {wxid or '无'}")
+                    _append("RESOLVE", f"{who} = {wxid or '未找到'}")
+                    handled = True
+            if not handled:
+                m = _RE_NAMES_TOOL.search(text)
+                if m and used["names"] < 1:
+                    used["names"] += 1
+                    names = self.fetch_roomnames_sync(talker) or {}
+                    lines = [f"群成员 {len(names)} 人："]
+                    for wxid, name in names.items():
+                        lines.append(f"{name}（{wxid}）")
+                    _append("ROOMNAMES", "\n".join(lines))
+                    logger.info(f"{self.plugin_name} 工具 ROOMNAMES：{len(names)} 人")
+                    handled = True
+            if not handled:
+                m = _RE_HISTORY.search(text)
+                if m and used["history"] < 1:
+                    used["history"] += 1
+                    rows = self.fetch_history_sync(talker, max(1, min(int(m.group(1)), 50)), wait=12)
+                    body = "\n".join(self.format_history_lines(rows, 120))[:6000] or "（没读到记录）"
+                    logger.info(f"{self.plugin_name} 工具 HISTORY：{len(rows)} 条")
+                    _append("HISTORY", body)
+                    handled = True
+            if not handled:
+                break
+        if answer:
+            cleaned = str(answer)
+            for rx in (_RE_SQL, _RE_HISTORY, _RE_MEMBER_TOOL, _RE_GROUP_TOOL,
+                       _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL):
+                cleaned = rx.sub("", cleaned)
+            answer = cleaned.strip() or None
+        return answer
+
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
@@ -4030,7 +4145,7 @@ class WxMovieBot(_PluginBase):
                 return self.summarize_period(talker, days)
             finally:
                 self._summary_unlock(talker)
-        answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
+        answer = self.answer_with_tools(talker, content, extra_system=extra_system, **kwargs)
         # 模型可以自己要一条只读 SQL
         sql_rounds = 0
         while answer and sql_rounds < 1:
