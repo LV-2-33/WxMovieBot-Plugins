@@ -2203,7 +2203,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.20"
+    plugin_version = "3.14.21"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3392,16 +3392,48 @@ class WxMovieBot(_PluginBase):
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
                     + "\n".join(f"· {t}" for t in tail if t))
-        text = "\n".join(str(m.get("content") or "")[:120] for m in msgs)
-        ans = self.ask_ai_internal(
-            talker,
-            f"下面是 {who} 最近 {days} 天的发言（共 {len(msgs)} 条），"
-            f"不要调用任何工具，直接总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
-            max_chars=3000)
+        lines = [str(m.get("content") or "")[:120] for m in msgs]
+        text = "\n".join(lines)
+        # 太长就分段压缩再汇总，避免「整理稿被截断」
+        if len(text) <= 3000 and len(msgs) <= 60:
+            ans = self.ask_ai_internal(
+                talker,
+                f"下面是 {who} 最近 {days} 天的发言（共 {len(msgs)} 条），"
+                f"不要调用任何工具，直接总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
+                max_chars=4000)
+        else:
+            chunks: List[str] = []
+            buf: List[str] = []
+            size = 0
+            for one in lines:
+                buf.append(one)
+                size += len(one) + 1
+                if size >= 2500 or len(buf) >= 80:
+                    chunks.append("\n".join(buf))
+                    buf, size = [], 0
+            if buf:
+                chunks.append("\n".join(buf))
+            logger.info(f"{self.plugin_name} 按人总结分段：{who} 共 {len(msgs)} 条 / {len(chunks)} 段")
+            parts: List[str] = []
+            for i, chunk in enumerate(chunks, 1):
+                piece = self.ask_ai_internal(
+                    talker,
+                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段，压缩成不超过 5 条要点：\n{chunk}",
+                    max_chars=3000)
+                if piece:
+                    parts.append(piece)
+            if parts:
+                ans = self.ask_ai_internal(
+                    talker,
+                    f"把下面 {who} 的分段要点汇总成不超过 10 条总结"
+                    f"（关注点、观点、诉求）：\n" + "\n".join(parts)[:6000],
+                    max_chars=6000)
+            else:
+                ans = None
         if not ans or not str(ans).strip():
             logger.info(f"{self.plugin_name} 按人总结 AI 空回复，改发事实摘要：{who}")
             return fallback
-        return ans
+        return self.sanitize_summary(str(ans), max_chars=1200)
 
     def send_quick_ack(self, talker: str, text: str) -> None:
         """区间很长时先回一句，别让群里干等。"""
