@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.40"
+    plugin_version = "3.14.41"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3226,7 +3226,7 @@ class WxMovieBot(_PluginBase):
 
     _INTERNAL_PROMPT = (
         "这是内部整理步骤，不是聊天，也不是搜索请求。\n"
-        "只输出要点，格式固定：每行一条，以「· 」开头，不编号、不分段标题、不加粗。\n"
+        "只输出要点，格式固定：每行一条，用 1. 2. 3. 编号，不写小标题、不加粗、不用表情。\n"
         "按主题归类，不要按时间流水账；忽略纯表情、单字、刷屏、重复口号。\n"
         "禁止复述对话原文，禁止出现「某人：」这种对话行，禁止寒暄、感叹和表情，"
         "禁止输出「总结如下」「以下是」这类开场白。")
