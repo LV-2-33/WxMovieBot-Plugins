@@ -57,6 +57,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+_RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
+
 from fastapi import Body, Request
 
 from app import schemas
@@ -788,27 +790,28 @@ class WxBridgeModule(_ModuleBase):
                 str(payload.get("senderName") or ""),
                 str(payload.get("senderGroupName") or ""),
                 str(payload.get("roomName") or ""))
-            recent_extra = plugin.recent_chat_extra(talker)
-            if recent_extra:
-                identity_extra = identity_extra + "\n" + recent_extra
+            # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
+            identity_extra = identity_extra + (
+                "\n需要看聊天记录时，只输出一行 [[HISTORY:N]]（N≤50），系统会把记录给你；"
+                "不需要就别输出这行。")
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
 
             try:
                 try:
-                    answer = plugin.ask_ai(
+                    answer = plugin.ask_ai_with_history(
                         talker, content,
                         extra_system=(group_extra + "\n" + identity_extra).strip(),
                         progress_cb=None,
                     )
                 except TypeError:
                     try:
-                        answer = plugin.ask_ai(
+                        answer = plugin.ask_ai_with_history(
                             talker, content,
                             extra_system=(group_extra + "\n" + identity_extra).strip())
                     except TypeError:
                         try:
-                            answer = plugin.ask_ai(
+                            answer = plugin.ask_ai_with_history(
                                 talker, content, extra_system=group_extra,
                                 progress_cb=None)
                         except TypeError:
@@ -2190,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.1"
+    plugin_version = "3.14.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3197,6 +3200,54 @@ class WxMovieBot(_PluginBase):
             return True
         return tail[-1] in "（(:：，,、…-"
 
+    def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
+                            max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
+        """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        answer = self.ask_ai(talker, content, extra_system=extra_system, **kwargs)
+        rounds = 0
+        while answer and rounds < max_rounds:
+            hit = _RE_HISTORY.search(answer)
+            if not hit:
+                break
+            rounds += 1
+            try:
+                want = max(1, min(int(hit.group(1)), 50))
+            except (TypeError, ValueError):
+                want = 20
+            rows = self.fetch_history_sync(talker, want)
+            lines = [f"[聊天记录 最近{len(rows)}条]"]
+            for it in rows:
+                who = "我" if it.get("isSend") else "对方"
+                lines.append(f"{who}：{it.get('content')}")
+            if len(lines) == 1:
+                lines.append("（暂时读不到记录）")
+            answer = self.ask_ai(
+                talker, content,
+                extra_system=(extra_system + "\n" + "\n".join(lines)).strip(),
+                **kwargs)
+        if answer:
+            answer = _RE_HISTORY.sub("", answer).strip()
+        return answer
+
+    def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8) -> List[Dict[str, Any]]:
+        """同步取聊天记录：下发 kind=history 命令，等模块回报（最多 wait 秒）。"""
+        target = str(talker or "").strip()
+        if not target:
+            return []
+        before = int((getattr(self, "_history", None) or {}).get(target, {}).get("ts") or 0)
+        try:
+            self._bridge_enqueue(target, f"{target}#{limit}#{int(time.time())}", kind="history")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 取聊天记录失败：{error!r}")
+            return []
+        deadline = time.monotonic() + max(1, min(int(wait or 8), 20))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            hit = (getattr(self, "_history", None) or {}).get(target)
+            if hit and int(hit.get("ts") or 0) > before:
+                return list(hit.get("messages") or [])
+        return []
+
     def ask_ai(self, talker: str, content: str, extra_system: str = "",
                progress_cb: Any = None, _retry: bool = False,
                _session_suffix: str = "", on_tick: Any = None) -> Optional[str]:
@@ -4054,6 +4105,20 @@ class WxMovieBot(_PluginBase):
                         self._recent_chat.pop(old_talker, None)
         except Exception:  # noqa: BLE001
             return
+
+    _HISTORY_HINTS = (
+        "总结", "回顾", "整理", "刚才", "刚刚", "上面", "上一条", "前面",
+        "说了什么", "聊了什么", "聊的什么", "谁说的", "聊天记录", "群聊记录",
+        "记录一下", "补一下", "复述",
+    )
+
+    @classmethod
+    def wants_chat_history(cls, text: str) -> bool:
+        """判断用户是不是在问「刚才/总结/记录」，只有这种才注入最近聊天。"""
+        body = str(text or "").strip()
+        if not body:
+            return False
+        return any(word in body for word in cls._HISTORY_HINTS)
 
     def recent_chat_extra(self, talker: str, limit: int = 6) -> str:
         """把最近几条聊天拼成提示词片段；没有就返回空串。"""
