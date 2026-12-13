@@ -2220,7 +2220,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.79"
+    plugin_version = "3.14.80"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6487,6 +6487,11 @@ class WxMovieBot(_PluginBase):
                 return {"success": False, "message": f"talker 不合法：{talker[:40]!r}", "data": {}}
             queued = None
             kind = str(data.get("kind") or "").strip().lower()
+            if kind == "voice":
+                queued = self._bridge_enqueue(talker, image or content, kind="voice")
+                logger.info(f"{self.plugin_name} 主动发语音：{talker} <- "
+                            f"{(image or content)[:120]!r}")
+                return {"success": True, "data": queued or {}}
             if kind == "video":
                 queued = self._bridge_enqueue(talker, image or content, kind="video")
                 logger.info(f"{self.plugin_name} 主动发视频：{talker} <- "
