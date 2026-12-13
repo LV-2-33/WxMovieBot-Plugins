@@ -6131,6 +6131,316 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             return {}
 
+    def api_wxbridge_sql_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报 SQL 执行结果。"""
+        data = payload or {}
+        sql = str(data.get("sql") or "")
+        if not sql:
+            return {"success": False, "message": "缺少 sql"}
+        # 多 worker：结果必须落到共享状态，内存缓存会落到另一个进程
+        import hashlib as _h
+
+        key = _h.sha1(sql.encode("utf-8")).hexdigest()
+        with self._lock():
+            state = self._bridge_state()
+            results = state.get("sqlResults") or {}
+            results[key] = {"sql": sql, "result": data.get("result") or {},
+                            "ts": int(time.time())}
+            if len(results) > 50:
+                for old_key in list(results)[:-50]:
+                    results.pop(old_key, None)
+            state["sqlResults"] = results
+            self._save_bridge()
+        logger.info(f"{self.plugin_name} SQL 回报：{sql[:60]}")
+        return {"success": True}
+
+    async def api_wxbridge_sql(self, q: str = "", wait: int = 10) -> Dict[str, Any]:
+        """只读 SQL：SELECT/WITH 单条语句，最多 200 行。"""
+        sql = str(q or "").strip()
+        if not sql:
+            return {"success": False, "message": "缺少 q（SELECT ...）"}
+        res = self.run_sql_sync(sql, wait)
+        if not res:
+            return {"success": True, "data": {"sql": sql, "status": "pending"}}
+        return {"success": True, "data": res}
+
+    def run_sql_sync(self, sql: str, wait: int = 10) -> Dict[str, Any]:
+        """同步执行只读 SQL（走模块）。"""
+        import base64 as _b64
+
+        text = str(sql or "").strip()
+        if not text:
+            return {}
+        import hashlib as _h
+
+        key = _h.sha1(text.encode("utf-8")).hexdigest()
+        before = int(((self._bridge_state().get("sqlResults") or {})
+                      .get(key, {}) or {}).get("ts") or 0)
+        try:
+            payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
+            self._bridge_enqueue("sql", payload, kind="sql")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} SQL 下发失败：{error!r}")
+            return {}
+        deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            hit = (self._bridge_state().get("sqlResults") or {}).get(key)
+            if hit and int(hit.get("ts") or 0) > before:
+                return hit
+        return {}
+
+    async def api_wxbridge_history(self, room: str = "", limit: int = 200,
+                                   offset: int = 0, since: int = 0,
+                                   wait: int = 10) -> Dict[str, Any]:
+        """读某个会话的聊天记录（模块在微信进程里查 message 表）。"""
+        target = str(room or "").strip()
+        if not target:
+            return {"success": False, "message": "缺少 room 参数（如 123@chatroom 或 wxid_xxx）"}
+        try:
+            lim = max(1, min(int(limit or 200), 2000))
+            off = max(0, int(offset or 0))
+            since_ms = max(0, int(since or 0))
+        except (TypeError, ValueError):
+            lim, off, since_ms = 200, 0, 0
+        msgs = self.fetch_history_sync(target, lim, wait=int(wait or 10),
+                                       offset=off, since_ms=since_ms)
+        return {"success": True,
+                "data": {"room": target, "messages": msgs or [],
+                         "count": len(msgs or []), "ts": int(time.time())}}
+
+    def api_wxbridge_history_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报聊天记录。"""
+        data = payload or {}
+        target = str(data.get("room") or "").strip()
+        messages = data.get("messages")
+        if not target or not isinstance(messages, list):
+            return {"success": False, "message": "room/messages 无效"}
+        cache = getattr(self, "_history", None)
+        if cache is None:
+            cache = {}
+            self._history = cache
+        self._shared_put("historyCache", target, {
+            "room": target,
+            "messages": messages,
+            "count": len(messages),
+            "ts": int(time.time()),
+        })
+        cache[target] = {
+            "room": target,
+            "messages": messages,
+            "count": len(messages),
+            "ts": int(time.time()),
+        }
+        logger.info(f"{self.plugin_name} 聊天记录回报 room={target} 条数={len(messages)}")
+        return {"success": True}
+
+    async def api_wxbridge_roomnames(self, room: str = "", wait: int = 6) -> Dict[str, Any]:
+        """查一个群的成员群昵称。
+
+        模块在微信进程里读 chatroom.memberlist，再用 w41.a2.f 逐个解析显示名，
+        结果 POST 回 /wxbridge/roomnames_report。这里先看缓存（5 分钟内有效），
+        没有就下发一条 kind=roomnames 的命令并等 ``wait`` 秒。
+        """
+        target = str(room or "").strip()
+        if not target:
+            return {"success": False, "message": "缺少 room 参数（如 123@chatroom）"}
+        cache = getattr(self, "_roomnames", None) or {}
+        hit = cache.get(target)
+        if hit and int(time.time()) - int(hit.get("ts") or 0) < 300:
+            return {"success": True, "data": hit}
+        try:
+            # 带时间戳：出站去重按 (talker, content) 判定，同一群连续查询会被吞掉
+            self._bridge_enqueue(target, f"{target}#{int(time.time())}", kind="roomnames")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发查询失败：{error!r}"}
+        try:
+            timeout = max(1, min(int(wait or 6), 20))
+        except (TypeError, ValueError):
+            timeout = 6
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+            hit = (getattr(self, "_roomnames", None) or {}).get(target)
+            if hit and int(time.time()) - int(hit.get("ts") or 0) <= 60:
+                return {"success": True, "data": hit}
+        return {"success": True,
+                "data": {"room": target, "status": "pending", "names": {}}}
+
+    def api_wxbridge_roomnames_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报某个群的成员群昵称。"""
+        data = payload or {}
+        target = str(data.get("room") or "").strip()
+        names = data.get("names")
+        if not target or not isinstance(names, dict):
+            return {"success": False, "message": "room/names 无效"}
+        cache = getattr(self, "_roomnames", None)
+        if cache is None:
+            cache = {}
+            self._roomnames = cache
+        self._shared_put("namesCache", target, {
+            "room": target,
+            "roomName": str(data.get("roomName") or ""),
+            "memberCount": int(data.get("memberCount") or 0),
+            "names": {str(k): str(v) for k, v in names.items()},
+            "count": len(names),
+            "ts": int(time.time()),
+        })
+        cache[target] = {
+            "room": target,
+            "roomName": str(data.get("roomName") or ""),
+            "memberCount": int(data.get("memberCount") or 0),
+            "names": {str(k): str(v) for k, v in names.items()},
+            "count": len(names),
+            "ts": int(time.time()),
+        }
+        logger.info(f"{self.plugin_name} 群昵称回报 room={target} 拿到名字={len(names)} "
+                    f"群人数={data.get('memberCount') or '?'}")
+        return {"success": True}
+
+    async def api_wxbridge_poll(self, request: Request, since: int = 0,
+                                wait: int = _POLL_WAIT_DEFAULT,
+                                ack: str = "", cfg: int = -1) -> Dict[str, Any]:
+        """
+        长轮询：有变更立刻返回，没变更最多 hold ``wait`` 秒。
+
+        用它替代 SSE —— 普通 GET 语义，BaseHTTPMiddleware / 反代 / 多 worker 都不会把帧吃掉；
+        ``since`` 是上次拿到的 version（幂等游标），``ack`` 是上一轮发送成功的 command id
+        （逗号分隔，重复传无副作用）。返回体与 ``/wxbridge/config`` 完全一致。
+        """
+        try:
+            self._poll_count = int(getattr(self, "_poll_count", 0)) + 1
+            self._poll_last_at = int(time.time())
+            cursor = max(0, int(since or 0))
+            self._poll_last_since = cursor
+            if ack:
+                self._bridge_ack_ids(str(ack)[:_ACK_MAX_LEN])
+            try:
+                timeout = float(wait)
+            except (TypeError, ValueError):
+                timeout = float(_POLL_WAIT_DEFAULT)
+            deadline = time.monotonic() + max(1.0, min(timeout, float(_POLL_WAIT_MAX)))
+            next_disk = 0.0
+            while True:
+                # 手机切网/杀进程后别继续占着协程干等
+                if await request.is_disconnected():
+                    logger.debug(f"{self.plugin_name} 长轮询客户端已断开，提前返回")
+                    return {"success": True, "data": self._bridge_payload()}
+                now = time.monotonic()
+                if now >= next_disk:
+                    next_disk = now + _POLL_DISK_EVERY
+                    # 从存储重读：别的 worker / 别的进程入队也能被本 worker 看见
+                    fresh = self._poll_fresh_state()
+                    fresh_cfg = int(fresh.get("configVersion") or 0)
+                    cfg_missing = int(cfg or -1) != fresh_cfg
+                    if int(fresh.get("version") or 0) > cursor or cfg_missing:
+                        return {"success": True,
+                                "data": self._bridge_payload(fresh, include_config=cfg_missing)}
+                if now >= deadline:
+                    fresh = self._poll_fresh_state()
+                    return {"success": True,
+                            "data": self._bridge_payload(
+                                fresh,
+                                include_config=int(cfg or -1) != int(fresh.get("configVersion") or 0),
+                            )}
+                await asyncio.sleep(_POLL_TICK)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 长轮询失败：{error!r}")
+            # 带上 data：模块只认 data，缺了会把整个 root 当快照
+            return {"success": False, "message": str(error),
+                    "data": self._bridge_payload()}
+
+    def api_wxbridge_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """WxBridge 回报发送结果；对应 id 从队列里清掉。"""
+        try:
+            data = payload or {}
+            state = self._bridge_state()
+            done_ids = set()
+            sent_msgs = []
+            for key in ("sent", "failed"):
+                for item in data.get(key) or []:
+                    if isinstance(item, dict) and item.get("id"):
+                        done_ids.add(str(item["id"]))
+                        if item.get("msgId"):
+                            sent_msgs.append({
+                                "cmdId": item.get("id"),
+                                "msgId": item.get("msgId"),
+                                "talker": item.get("talker", ""),
+                                "content": str(item.get("content") or "")[:80],
+                                "ts": int(item.get("ts") or time.time()),
+                            })
+            self._bridge_ack_ids(done_ids)
+            if sent_msgs:
+                state["selfMsgs"] = (sent_msgs + list(state.get("selfMsgs") or []))[:30]
+            stats = data.get("stats")
+            if isinstance(stats, dict):
+                state["stats"] = {**state.get("stats", {}), **stats}
+                if "aiFirst" in stats:
+                    state["aiFirst"] = bool(stats["aiFirst"])
+                # groupAtOnly 是插件单方面压制的（恒 false），不回写设备上报的值
+                state["groupAtOnly"] = False
+            self._save_bridge()
+            return {"success": True, "data": {
+                "removed": len(done_ids),
+                "pending": len(state.get("cmds") or []),
+                "version": int(state.get("version") or 0),
+            }}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 回报处理失败：{error!r}")
+            return {"success": True, "data": {}}
+
+    def api_wxbridge_sessions(self) -> Dict[str, Any]:
+        return {"success": True, "data": {
+            "globalEpoch": 0,
+            "sessions": [
+                {"talker": k, "epoch": self._talker_epoch(k)}
+                for k in list(self._session_epochs)[-50:]
+            ],
+        }}
+
+    def api_wxbridge_session_new(self) -> Dict[str, Any]:
+        return {"success": True, "data": self.start_new_conversation()}
+
+    def api_wxbridge_session_reset(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        talker = str(data.get("talker") or "").strip()
+        all_talkers = bool(data.get("all"))
+        if not talker and not all_talkers:
+            return {"success": False, "message": "需要 talker 或 all=true", "data": {}}
+        return {"success": True, "data": self.reset_session(talker, all_talkers)}
+
+    def api_wxbridge_fixed(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        rules = data.get("rules") if data else None
+        if rules is None:
+            return {"success": True, "data": {
+                "rules": self._fixed_replies_raw,
+                "count": len(self._fixed_rules),
+            }}
+        count = self.save_fixed_replies(str(rules))
+        return {"success": True, "data": {"count": count, "rules": self._fixed_replies_raw}}
+
+    def api_wxbridge_status(self) -> Dict[str, Any]:
+        try:
+            return {"success": True, "data": self._bridge_status()}
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": str(error), "data": {}}
+
+    def api_wxbridge_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        data = dict(payload or {})
+        data = data.get("data") if isinstance(data.get("data"), dict) else data
+        talker = str(data.get("talker") or "").strip()
+        if not talker:
+            return {"success": False, "message": "talker 不能为空", "data": {}}
+        try:
+            msg_id = int(data.get("msgId") or data.get("msg_id") or 0)
+        except (TypeError, ValueError):
+            msg_id = 0
+        result = self._bridge_enqueue(talker, "", kind="recall", msg_id=msg_id)
+        return {"success": bool(result.get("id")), "data": result}
+
     def api_wxbridge_send(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         try:
             data = dict(payload or {})
@@ -6150,12 +6460,12 @@ class WxMovieBot(_PluginBase):
                 logger.info(f"{self.plugin_name} 主动发视频：{talker} <- "
                             f"{(image or content)[:120]!r}")
                 return {"success": True, "data": queued or {}}
-            if kind == "image" or image:
-                queued = self._bridge_enqueue(talker, "", kind="image",
-                                              image=image or content)
-                logger.info(f"{self.plugin_name} 主动发图：{talker} <- "
-                            f"{(image or content)[:80]!r}")
-                return {"success": True, "data": queued or {}}
+            if image or kind == "image":
+                _img = image or content
+                queued = self._bridge_enqueue(talker, "", kind="image", image=_img)
+                logger.info(f"{self.plugin_name} 主动发图：{talker} <- {_img[:80]!r}")
+                if not image:
+                    return {"success": True, "data": queued or {}}
             if content:
                 queued = self._bridge_enqueue(talker, content)
                 logger.info(f"{self.plugin_name} 主动发微信：{talker} -> {content[:40]!r}")
