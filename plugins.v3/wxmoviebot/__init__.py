@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.49"
+    plugin_version = "3.14.50"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3387,9 +3387,11 @@ class WxMovieBot(_PluginBase):
             text = re.sub(r"\bwxid_[A-Za-z0-9]{6,}\s*[:：]\s*", "", text).strip()
             if not text:
                 continue
-            # 兜底：模块没识别掉的 XML 一律不喂给模型
+            # 兜底：模块没识别掉的 XML / 转义 XML 一律不喂给模型
             if "<msg" in text or "<appmsg" in text or text.lstrip().startswith("<?xml"):
                 text = "[卡片消息]"
+            elif "&lt;" in text and ("&lt;msg" in text or "&lt;?xml" in text):
+                text = "[引用卡片]"
             if text.isdigit():
                 continue
             name = ""
