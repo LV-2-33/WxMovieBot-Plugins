@@ -775,7 +775,8 @@ class WxBridgeModule(_ModuleBase):
             plugin._hint_for(talker, is_group, at_hit)
             identity_extra = plugin.identity_extra(
                 talker, str(payload.get("sender") or ""), is_group,
-                str(payload.get("senderName") or ""))
+                str(payload.get("senderName") or ""),
+                str(payload.get("senderGroupName") or ""))
             # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
             plugin.begin_ai_progress(talker, is_group, at_hit)
 
@@ -1487,7 +1488,8 @@ class EmbySignup:
         """
         talker = str(payload.get("talker") or "").strip()
         sender = str(payload.get("sender") or "").strip()
-        nickname = str(payload.get("senderName") or "").strip()
+        nickname = (str(payload.get("senderGroupName") or "").strip()
+                    or str(payload.get("senderName") or "").strip())
         return (sender or talker), talker, nickname
 
     def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
@@ -2174,7 +2176,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.3"
+    plugin_version = "3.13.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4018,10 +4020,14 @@ class WxMovieBot(_PluginBase):
                     and text and _ACTION_RESULT_RE.search(text))
 
     def identity_extra(self, talker: str, sender: str, is_group: bool,
-                       sender_name: str = "") -> str:
-        """把「谁在哪个会话里说话、什么角色」告诉 AI，便于它区分人和权限。"""
+                       sender_name: str = "", group_name: str = "") -> str:
+        """把「谁在哪个会话里说话、什么角色」告诉 AI，便于它区分人和权限。
+
+        `sender_name` 是微信昵称，`group_name` 是这个人在本群的群昵称（群名片），两者可能不同。
+        """
         who = (sender or "").strip()
         name = (sender_name or "").strip()
+        gname = (group_name or "").strip()
         role = "管理员" if self.is_admin_talker(talker, who) else "普通成员"
         lines = [
             "[当前会话身份]",
@@ -4029,7 +4035,14 @@ class WxMovieBot(_PluginBase):
             f"会话 id：{talker}",
         ]
         if who:
-            lines.append(f"发送者 wxid：{who}" + (f"（{name}）" if name else ""))
+            label = ""
+            if name and gname and gname != name:
+                label = f"（微信昵称：{name}；群昵称：{gname}）"
+            elif gname:
+                label = f"（群昵称：{gname}）"
+            elif name:
+                label = f"（{name}）"
+            lines.append(f"发送者 wxid：{who}{label}")
         lines.append(f"发送者角色：{role}")
         if role == "普通成员":
             lines.append("权限：可搜索/查询/订阅/下载；不可重启、跑命令、管插件、删文件/配置。")

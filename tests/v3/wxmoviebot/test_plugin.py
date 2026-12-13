@@ -2799,3 +2799,11 @@ def test_plugin_version_matches_package_metadata():
     meta_path = pathlib.Path(__file__).parents[3] / "package.v3.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))["WxMovieBot"]
     assert WxMovieBotRef.plugin_version == meta["version"]
+
+
+def test_identity_shows_both_nicknames():
+    plugin = _plugin(admin_talkers="wxid_admin")
+    text = plugin.identity_extra("123@chatroom", "wxid_x", True, "老王", "老王（群）")
+    assert "微信昵称：老王" in text and "群昵称：老王（群）" in text
+    only_group = plugin.identity_extra("123@chatroom", "wxid_x", True, "", "群里叫小号")
+    assert "群昵称：群里叫小号" in only_group and "微信昵称" not in only_group
