@@ -2197,7 +2197,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.63"
+    plugin_version = "3.14.64"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3250,15 +3250,8 @@ class WxMovieBot(_PluginBase):
 
     def summary_budget(self, days: int) -> Tuple[int, int]:
         """按时间跨度给「最多拉几页 / 每段多少条」。越长的区间覆盖条数越多，但都封顶。"""
-        if days <= 2:
-            return 4, 300
-        if days <= 7:
-            return 8, 400
-        if days <= 31:
-            return 10, 400
-        if days <= 180:
-            return 15, 500
-        return 20, 600            # 一年及以上：最多 4000 条，每段 600
+        # 不设页数上限：时间范围内有多少拉多少（内存安全线 400 页 ≈ 8 万条）
+        return 400, 400
 
     _FULL_WORDS = ("完整", "严格", "全量", "全部", "所有", "逐条", "覆盖")
 
@@ -3392,15 +3385,8 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def member_limit(days: int) -> int:
-        """按时间跨度决定取多少条；长区间视为不限（安全天花板 20000）。"""
-        if days <= 7:
-            return 80
-        if days <= 31:
-            return 150
-        if days <= 180:
-            return 300
-        # 长区间：全量模式不限（安全线 20000），普通模式取 4000 再抽样
-        return 20000
+        """不设条数上限：只要在时间范围内就全取（只留 50 万条内存安全线）。"""
+        return 500000
 
     _URL_RE = re.compile(r"^https?://\S+$", re.I)
     _JUNK_RE = re.compile(r"^\[?(名片|红包|转账|位置|小程序卡片)\]?$")
@@ -3548,19 +3534,8 @@ class WxMovieBot(_PluginBase):
         total_fetched = len(msgs)
         sample_note = ""
         # 量太大：均匀抽样，否则段数爆炸（18619 条 → 536 段，跑不完）
-        if full_batch:
-            # 不抽样：每 2000 条一批，单条压到 40 字，整批上限 60000 字
-            logger.info(f"{self.plugin_name} 按人总结全量分批：{who} 共 {total_fetched} 条")
-        elif total_fetched > 600:
-            step = total_fetched / 600.0
-            sampled = []
-            for i in range(600):
-                idx = int(i * step)
-                if idx < total_fetched:
-                    sampled.append(msgs[idx])
-            msgs = sampled
-            sample_note = f"（共取到 {total_fetched} 条，均匀抽样 {len(msgs)} 条）"
-            logger.info(f"{self.plugin_name} 按人总结抽样：{who} {total_fetched} → {len(msgs)}")
+        full_batch = True
+        logger.info(f"{self.plugin_name} 按人总结全量：{who} 共 {total_fetched} 条（不抽样）")
         # 先给一版"事实摘要"：条数 + 最近几条原话，AI 失败时直接发这个
         tail = [str(m.get("content") or "")[:60] for m in msgs[-5:]]
         fallback = (f"{who} 最近 {days} 天发言 {len(msgs)} 条，最近几句：\n"
@@ -3592,7 +3567,7 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 按人总结分段：{who} 共 {len(msgs)} 条 / {len(chunks)} 段")
             parts: List[str] = []
             started = time.time()
-            budget = 600            # 整体最多跑 10 分钟，超了就用手上的段落汇总
+            budget = 7200           # 不设上限：只留 2 小时兜底，正常不会触发
             done = 0
             for i, chunk in enumerate(chunks, 1):
                 if time.time() - started > budget:
