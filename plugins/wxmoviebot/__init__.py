@@ -2193,7 +2193,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.12"
+    plugin_version = "3.14.13"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3448,7 +3448,11 @@ class WxMovieBot(_PluginBase):
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
         if self.wants_speak_stats(content):
-            stat_days = self.period_summary_days(content) or 30
+            # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
+            stat_days = self.period_summary_days(content)
+            if not stat_days and any(w in content for w in ("全部", "所有", "历史", "一直以来", "开群以来")):
+                stat_days = 3650
+            stat_days = stat_days or 30
             ans = self.stats_answer(talker, stat_days)
             if ans:
                 return ans
