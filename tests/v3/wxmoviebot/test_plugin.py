@@ -2544,7 +2544,7 @@ def test_clear_memory_command_rotates_and_replies():
 
 def test_clear_memory_aliases_and_normal_text_untouched():
     plugin, module = _module()
-    for cmd in ("/新对话", "/重置记忆", "/忘记上下文"):
+    for cmd in ("/新对话", "/重置记忆", "/忘记上下文", "/清除记忆", "/清空上下文"):
         plugin._bridge.setdefault("cmds", []).clear()
         assert _parse(module, _payload(content=cmd, msgId=hash(cmd) & 0xFFFF)) is None
         assert any("记忆已清空" in c.get("content", "")
@@ -2577,7 +2577,7 @@ def test_member_cannot_clear_all_memory():
 
 def test_clear_all_memory_aliases():
     plugin, module = _module(admin_talkers="wxid_admin")
-    for cmd in ("/清空全部记忆", "/清空所有对话"):
+    for cmd in ("/清空全部记忆", "/清空所有对话", "/清除所有记忆"):
         plugin._bridge.setdefault("cmds", []).clear()
         assert _parse(module, _payload(talker="wxid_admin", content=cmd,
                                        msgId=hash(cmd) & 0xFFFF)) is None

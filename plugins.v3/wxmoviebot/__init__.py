@@ -2174,7 +2174,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.2"
+    plugin_version = "3.13.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4052,8 +4052,14 @@ class WxMovieBot(_PluginBase):
 
     # ---- Emby 账号命令 ----
 
-    _AI_MEMORY_COMMANDS = ("/清空记忆", "/新对话", "/重置记忆", "/忘记上下文")
-    _AI_MEMORY_ALL_COMMANDS = ("/清空所有记忆", "/清空全部记忆", "/清空所有对话")
+    _AI_MEMORY_COMMANDS = (
+        "/清空记忆", "/清除记忆", "/重置记忆", "/忘记上下文",
+        "/清空上下文", "/清除上下文", "/重置上下文", "/新对话",
+    )
+    _AI_MEMORY_ALL_COMMANDS = (
+        "/清空所有记忆", "/清除所有记忆", "/清空全部记忆", "/清除全部记忆",
+        "/清空所有对话", "/清除所有对话",
+    )
 
     def handle_ai_command(self, talker: str, content: str, sender: str = "") -> bool:
         """命中 AI 记忆类命令就直接回，不进 AI。"""
