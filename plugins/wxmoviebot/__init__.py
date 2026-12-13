@@ -58,7 +58,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_PLACEHOLDER_RE = re.compile(
-    r"^[（(\[【]?\s*(不予回复|不予答复|沉默|略|skip|<skip>)\s*[）)\]】]?$", re.I)
+    r"^[（(\[【]?\s*(不予回复|不予答复|不予响应|沉默)\s*[）)\]】]?$", re.I)
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
 
 # 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
