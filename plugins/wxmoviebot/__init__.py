@@ -2181,7 +2181,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.13.6"
+    plugin_version = "3.13.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4961,6 +4961,7 @@ class WxMovieBot(_PluginBase):
             self._roomnames = cache
         cache[target] = {
             "room": target,
+            "roomName": str(data.get("roomName") or ""),
             "names": {str(k): str(v) for k, v in names.items()},
             "count": len(names),
             "ts": int(time.time()),
