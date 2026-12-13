@@ -2186,7 +2186,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.44"
+    plugin_version = "3.14.45"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3729,6 +3729,23 @@ class WxMovieBot(_PluginBase):
                     # 认不出这个人：别静默，直接说清楚怎么才能查
                     return (f"我认不出「{target_name}」对应哪个账号。\n"
                             f"可以让他本人在群里说一句话（任一句都行），或者直接 @ 他的群昵称再问一次。")
+        # 「午夜所有的聊天记录总结一下」→ 按人总结（名字不需要 @）
+        m_name = re.search(r"([^\s@，,。]{1,12})\s*(所有|全部|完整)?的?\s*(聊天记录|发言|消息)", content or "")
+        if m_name and not self.wants_member_records(content):
+            cand = m_name.group(1).strip()
+            if cand and cand not in ("这个", "那个", "群里", "我们", "你们", "他们", "所有", "全部"):
+                names = self.fetch_roomnames_sync(talker)
+                names_by_who = {v: k for k, v in (names or {}).items()}
+                wxid = names_by_who.get(cand) or self.resolve_member_sync(talker, cand)
+                if wxid:
+                    mdays = self.period_summary_days(content)
+                    if not mdays and any(w in content for w in ("所有", "全部", "完整", "历史")):
+                        mdays = 3650
+                    ans = self.summarize_member(talker, wxid, cand,
+                                                days=mdays or 30,
+                                                full_batch=True)
+                    if ans:
+                        return ans
         if self.wants_speak_stats(content):
             # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
             stat_days = self.period_summary_days(content)
@@ -3739,6 +3756,11 @@ class WxMovieBot(_PluginBase):
             if ans:
                 return ans
         days = self.period_summary_days(content)
+        if not days and any(w in content for w in ("总结", "回顾", "汇总", "整理", "梳理")) \
+                and any(w in content for w in ("所有", "全部", "历史", "整个", "一直以来", "开群以来")):
+            days = 3650
+            if not self.full_summary_requested(content):
+                content = content + " 完整"
         if days:
             if not self._summary_lock(talker):
                 self.send_quick_ack(talker, "上一条总结还在跑，等它出来再说，别急。")
