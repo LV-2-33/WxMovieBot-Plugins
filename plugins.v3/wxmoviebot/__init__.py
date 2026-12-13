@@ -2198,7 +2198,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.16"
+    plugin_version = "3.14.17"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3520,6 +3520,9 @@ class WxMovieBot(_PluginBase):
             if target_name:
                 names = self.fetch_roomnames_sync(talker)
                 wxid = next((k for k, v in (names or {}).items() if v == target_name), "")
+                if not wxid:
+                    # 名单里没有（缓存旧/群昵称不同）→ 让模块按群昵称+昵称精确匹配
+                    wxid = self.resolve_member_sync(talker, target_name)
                 if wxid:
                     ans = self.summarize_member(talker, wxid, target_name)
                     if ans:
@@ -5339,6 +5342,11 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/fixed", "endpoint": self.api_wxbridge_fixed,
              "methods": ["GET", "POST"], "auth": "apikey",
              "summary": "固定回复规则：GET 查看 / POST {rules} 写入（|| 分隔多条）"},
+            {"path": "/wxbridge/resolve_member", "endpoint": self.api_wxbridge_resolve_member,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "群成员名→wxid：GET ?room=xxx@chatroom&name=昵称"},
+            {"path": "/wxbridge/resolve_report", "endpoint": self.api_wxbridge_resolve_report,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回报群成员解析"},
             {"path": "/wxbridge/stats", "endpoint": self.api_wxbridge_stats,
              "methods": ["GET"], "auth": "apikey",
              "summary": "发言统计：GET ?room=xxx@chatroom&days=30&top=10"},
@@ -5385,6 +5393,56 @@ class WxMovieBot(_PluginBase):
             fallback = dict(_BRIDGE_DEFAULTS)
             fallback.update({"version": 0, "commands": []})
             return {"success": True, "data": fallback}
+
+    def api_wxbridge_resolve_report(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """模块回报「群成员名 → wxid」。"""
+        data = payload or {}
+        room = str(data.get("room") or "").strip()
+        name = str(data.get("name") or "").strip()
+        wxid = str(data.get("wxid") or "").strip()
+        if not room or not name:
+            return {"success": False, "message": "room/name 无效"}
+        cache = getattr(self, "_resolve", None)
+        if cache is None:
+            cache = {}
+            self._resolve = cache
+        cache[f"{room}#{name}"] = {
+            "wxid": wxid,
+            "groupName": str(data.get("groupName") or ""),
+            "nickname": str(data.get("nickname") or ""),
+            "ts": int(time.time()),
+        }
+        logger.info(f"{self.plugin_name} 成员解析回报 {name} -> {wxid or '未找到'}")
+        return {"success": True}
+
+    async def api_wxbridge_resolve_member(self, room: str = "", name: str = "",
+                                          wait: int = 10) -> Dict[str, Any]:
+        """按群成员昵称查 wxid（走模块，群昵称/微信昵称都能匹配）。"""
+        if not room or not name:
+            return {"success": False, "message": "缺少 room/name"}
+        wxid = self.resolve_member_sync(room, name, wait)
+        return {"success": True, "data": {"room": room, "name": name, "wxid": wxid}}
+
+    def resolve_member_sync(self, room: str, name: str, wait: int = 8) -> str:
+        """同步等模块把「昵称 → wxid」算出来。"""
+        target = str(room or "").strip()
+        who = str(name or "").strip()
+        if not target or not who:
+            return ""
+        key = f"{target}#{who}"
+        before = int((getattr(self, "_resolve", None) or {}).get(key, {}).get("ts") or 0)
+        try:
+            self._bridge_enqueue(target, f"{target}#{who}#{int(time.time())}", kind="resolve")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 成员解析下发失败：{error!r}")
+            return ""
+        deadline = time.monotonic() + max(1, min(int(wait or 8), 20))
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            hit = (getattr(self, "_resolve", None) or {}).get(key)
+            if hit and int(hit.get("ts") or 0) > before:
+                return str(hit.get("wxid") or "")
+        return ""
 
     async def api_wxbridge_stats(self, room: str = "", days: int = 30, top: int = 10,
                                  wait: int = 10) -> Dict[str, Any]:
