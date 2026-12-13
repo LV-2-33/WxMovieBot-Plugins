@@ -2184,7 +2184,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.33"
+    plugin_version = "3.14.34"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3108,6 +3108,21 @@ class WxMovieBot(_PluginBase):
                 "last_at": 0.0, "cmd_id": "", "count": 0,
             }
 
+    def recall_text_progress(self, talker: str) -> bool:
+        """把该会话上一条进度消息撤回（服务器下发的 recall 指令）。"""
+        cids = getattr(self, "_progress_cids", None) or {}
+        cid = str(cids.get(talker) or "")
+        if not cid:
+            return False
+        cids.pop(talker, None)
+        try:
+            ok = self.recall_cmd(cid, timeout=3.0)
+            logger.info(f"{self.plugin_name} 撤回进度消息 {cid} ok={ok}")
+            return ok
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 撤回进度失败：{error!r}")
+            return False
+
     def finish_ai_progress(self) -> None:
         """一轮结束（回答即将发出）：撤掉还挂着的那条工具进度——它就是"下一条"。"""
         with self._progress_lock():
@@ -3116,6 +3131,12 @@ class WxMovieBot(_PluginBase):
         message_id = str(ctx.get("cmd_id") or "")
         if message_id:
             self._recall_progress(message_id)
+        try:
+            talker = str(ctx.get("talker") or "")
+            if talker:
+                self.recall_text_progress(talker)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _recall_progress(self, cmd_id: str) -> None:
         if not cmd_id:
@@ -4810,8 +4831,19 @@ class WxMovieBot(_PluginBase):
         cur["at"] = now
         cur["count"] = int(cur.get("count") or 0) + 1
         state[talker] = cur
+        # 服务端下发撤回：先撤上一条进度，再发新的
         try:
-            self.enqueue_for_wechat(talker, body)
+            self.recall_text_progress(talker)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cid = self.enqueue_for_wechat(talker, body)
+            cids = getattr(self, "_progress_cids", None)
+            if cids is None:
+                cids = {}
+                self._progress_cids = cids
+            if cid:
+                cids[talker] = cid
             logger.info(f"{self.plugin_name} 进度 → {talker}：{body[:40]}")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 进度发送失败：{error!r}")
