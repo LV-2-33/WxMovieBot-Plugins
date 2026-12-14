@@ -2356,7 +2356,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.97"
+    plugin_version = "3.14.98"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2581,6 +2581,7 @@ class WxMovieBot(_PluginBase):
             self._session_epochs = {}
         self._ai_last_debug = ""
         self._ai_stop_reason = ""
+        self._sse_dbg = 0
         self._ai_tool_events = []
         self._ai_progress_ctx = {}
         self._ai_progress_lock = threading.RLock()
@@ -3435,8 +3436,19 @@ class WxMovieBot(_PluginBase):
                 event = json.loads(text[5:].strip())
             except (ValueError, TypeError):
                 return
-            if str(event.get("type") or "") == "tool" and event.get("message"):
-                self.note_ai_tool_event(str(event["message"]))
+            if not isinstance(event, dict):
+                return
+            etype = str(event.get("type") or "").lower()
+            msg = (event.get("message") or event.get("text") or event.get("label")
+                   or event.get("content") or "")
+            if isinstance(msg, (list, dict)):
+                msg = json.dumps(msg, ensure_ascii=False)
+            msg = str(msg or "").strip()
+            if not msg:
+                return
+            toolish = any(k in etype for k in ("tool", "skill", "action", "step", "call"))
+            if toolish or str(event.get("tool") or ""):
+                self.note_ai_tool_event(msg)
 
         started = time.monotonic()
         try:
@@ -5208,6 +5220,10 @@ class WxMovieBot(_PluginBase):
                     on_tick()
                 except Exception:  # noqa: BLE001
                     pass
+            if text and getattr(self, "_ai_log_payload", False):
+                if getattr(self, "_sse_dbg", 0) < 40:
+                    self._sse_dbg = getattr(self, "_sse_dbg", 0) + 1
+                    logger.info(f"{label} SSE: {text[:240]}")
             if text:
                 lines.append(text)
                 last_at = time.monotonic()
