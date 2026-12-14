@@ -477,8 +477,9 @@ _AI_SYSTEM_PROMPT = (
     "找片请求按三步走：①先调 moviepilot_api 的 operation_id=library.exists"
     "（参数 media_id + mtype=电影/电视剧，必要时带 season）确认库里有没有；"
     "这一步不能省，也不能用 media.search 或 subscription.list 代替。"
-    "②把库内情况告诉用户；库里已有就说已有，不要提示订阅。"
-    "③不要直接搜站点，先问一句「要我去站点搜吗」，用户同意或明确说搜/下载时才搜索。"
+    "②把库内情况告诉用户；库里已有就直接说已有（可带季集/位置），"
+    "不要提示订阅，也不要再问「要不要去站点搜」。"
+    "③只有库里没有时，才问一句「要我去站点搜吗」；用户同意或明确说搜/下载时才搜索。"
     "subscription.list 里没有 ≠ 库里没有；media.search 搜不到 ≠ 库里没有。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
@@ -2364,7 +2365,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.8"
+    plugin_version = "3.15.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
