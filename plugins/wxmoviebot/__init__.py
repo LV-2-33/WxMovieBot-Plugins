@@ -470,7 +470,8 @@ _AI_LOGIN_PATH = "/api/v1/login/access-token"
 # 响应也一律回写这个名字，所以不再做成设置项。
 _AI_MODEL_ID = "moviepilot-agent"
 _AI_SYSTEM_PROMPT = (
-    "每条「站点｜大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
+    "每条「大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
+    "不要出现站点名称，也不要列各站命中数；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
@@ -2351,7 +2352,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.3"
+    plugin_version = "3.15.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3547,11 +3548,20 @@ class WxMovieBot(_PluginBase):
         撤回策略：**只由下一条触发**——新工具进度来了先撤旧的；整轮结束（回答发出）撤最后一条。
         不再按固定秒数自动撤，这样一条工具进度可以一直挂在聊天里，直到有下一条取代它。
         """
+        leftover = ""
         with self._progress_lock():
+            old = dict(self._ai_progress_ctx or {})
+            leftover = str(old.get("cmd_id") or "")
             self._ai_progress_ctx = {
                 "talker": talker, "is_group": bool(is_group), "at_hit": bool(at_hit),
                 "last_at": 0.0, "cmd_id": "", "count": 0,
             }
+        if leftover:
+            # 上一轮的 🛠 没被撤掉（超时/被下一条覆盖）：新一轮开始时补撤
+            try:
+                self._recall_progress(leftover)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 补撤残留工具进度失败：{error!r}")
 
     def recall_text_progress(self, talker: str) -> bool:
         """把该会话上一条进度消息撤回（服务器下发的 recall 指令）。"""

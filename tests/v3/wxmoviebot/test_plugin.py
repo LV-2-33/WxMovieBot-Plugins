@@ -2278,7 +2278,8 @@ def test_system_prompt_asks_for_numbered_lists():
     plugin._ai_stream = _scripted_stream(calls, [GOOD])
     plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
-    assert "站点｜大小｜做种｜优惠｜画质｜标题" in system
+    assert "大小｜做种｜优惠｜画质｜标题" in system
+    assert "不要出现站点名称" in system
     assert "字幕只写标题里有的或查到的" in system
     assert "300 字" not in system
 
