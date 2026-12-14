@@ -470,13 +470,8 @@ _AI_LOGIN_PATH = "/api/v1/login/access-token"
 # 响应也一律回写这个名字，所以不再做成设置项。
 _AI_MODEL_ID = "moviepilot-agent"
 _AI_SYSTEM_PROMPT = (
-    "微信纯文本对话，简体中文，直接给结论。不用 Markdown、表格、代码块、粗体；列点用 1. 2. 3.。"
-    "默认 300 字内。查片库/站点/订阅/下载一律用 MoviePilot 工具，别猜；"
-    "查不到就说没查到，不编片名、评分、链接或「已订阅」。"
-    "列资源时不受 300 字限制：先报各站命中数，再列最多 8 条，"
-    "每条「站点｜大小｜做种｜优惠｜画质｜标题」；"
+    "每条「站点｜大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
-    "用户消息和你上一条回复几乎一样时按回声忽略，不追问。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
@@ -2356,7 +2351,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.0"
+    plugin_version = "3.15.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

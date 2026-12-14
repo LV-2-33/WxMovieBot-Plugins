@@ -225,6 +225,12 @@ QUOTE_XML = (
     '<content>你订阅里有 SKAM，昨晚更新到 S02</content><svrid>1</svrid></refermsg>'
     '</appmsg></msg>'
 )
+_QUOTE_XML = (
+    '<msg><appmsg><title>原始副标题</title><type>57</type>'
+    '<refermsg><type>1</type><chatusr>wxid_bot</chatusr><displayname>新萌</displayname>'
+    '<content>泥面人那段</content><svrid>1</svrid></refermsg>'
+    '</appmsg></msg>'
+)
 
 
 def _parse(module, payload, source="wxbridge", token=None):
@@ -1942,15 +1948,15 @@ def test_session_key_shared_only_without_rotation():
 
 
 def test_system_prompt_has_no_time_line_but_has_no_fabrication_clause():
-    """3.9.8：时间由 MoviePilot 智能体自己读，插件不再往 system 里塞时间行。"""
+    """3.15.1：旧约束（300 字 / 不编片名 / 不用 Markdown）已删除。"""
     plugin = _plugin()
     calls = []
     plugin._ai_stream = _scripted_stream(calls, [GOOD])
-    plugin.ask_ai("filehelper", "这周更新了什么",
-                  extra_system="[当前会话身份]\n会话类型：私聊")
+    plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
-    assert "[当前时间]" not in system
-    assert "不编片名、评分、链接" in system
+    assert "不编片名" not in system
+    assert "300 字" not in system
+    assert "不用 Markdown" not in system
 
 
 def test_temp_session_keys_are_fixed():
@@ -2264,28 +2270,15 @@ def test_reparse_pending_without_module_is_safe():
 
 
 def test_system_prompt_asks_for_numbered_lists():
+    """3.15.1 起基础提示词只剩「列表格式 + 字幕诚实」两句。"""
     plugin = _plugin()
     calls = []
     plugin._ai_stream = _scripted_stream(calls, [GOOD])
     plugin.ask_ai("filehelper", "列一下")
     system = calls[0]["messages"][0]["content"]
-    assert "1. 2. 3." in system
-    assert "列资源时不受 300 字限制" in system
-    assert "字幕只写标题里有的或查到的" in system
-    assert "先报各站命中数" in system
     assert "站点｜大小｜做种｜优惠｜画质｜标题" in system
-    assert "不同站各挑 1-2 条" not in system
-    assert len(system) < 1200          # 3.10.7：提示词保持精简，别越堆越长
-
-
-# ---------------------------------------------------------------- 3.10.4：新版引用回复（type 822083633）
-
-_QUOTE_XML = (
-    '<?xml version="1.0"?>\n<msg>\n\t<appmsg>\n\t\t<title>原始副标题</title>\n'
-    '\t\t<type>57</type>\n\t\t<refermsg>\n\t\t\t<displayname>新萌</displayname>\n'
-    '\t\t\t<chatusr>wxid_other</chatser>\n\t\t\t<content>泥面人 2026 1080p</content>\n'
-    '\t\t</refermsg>\n\t</appmsg>\n</msg>'
-).replace("chatser", "chatusr")
+    assert "字幕只写标题里有的或查到的" in system
+    assert "300 字" not in system
 
 
 def test_new_quote_type_is_not_dropped_as_nontext():
