@@ -488,17 +488,9 @@ _AI_FIRST_BYTE_TIMEOUT = 150.0
 _AI_IDLE_TIMEOUT = 20.0
 #: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
-#: 群消息「要不要回」的门控（单独一条小会话，只输出 YES/SKIP，不调工具）
-_AI_GATE_PROMPT = (
-    "你在判断群里一条消息要不要@机器人（MoviePilot 影视助手）回复。只输出 YES 或 SKIP，不要解释、不要调工具。"
-    "属于 YES 的只有三类：①@机器人或点名机器人；②引用机器人的话；③问片库/站点/订阅/下载/片源/字幕。"
-    "其余一律 SKIP，包括：别人之间的闲聊、聊游戏/生活/设备/工作、表情和单字、"
-    "看起来像在问群里其他人而不是问机器人的话。拿不准就 SKIP。"
-)
 #: 命中这些词就跳过门控直接进主对话（明显是找片/查库的请求）
 _RE_GATE_FASTPASS = re.compile(
     r"(片|电影|剧|字幕|4K|2160|1080|下载|订阅|搜索|搜一下|资源|种子|站点|emby|Emby|片源|洗版|磁力|入库)")
-_AI_GATE_TIMEOUT = 8.0
 
 #: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
 _TOOL_PROGRESS_MAX = 12
@@ -583,10 +575,6 @@ _INBOUND_SEEN_TTL = 600.0
 _INBOUND_SEEN_MAX = 2000
 # 群聊策略：smart（默认，AI 自己判断要不要回）/ at（只有被 @ 才回）/ all（全都回）
 _GROUP_POLICIES = ("smart", "at", "all")
-_GROUP_SMART_PROMPT = (
-    "群聊。默认不回：只有 @你、点名找你，或问片库/订阅/下载/站点/片源才答；"
-    "其余只输出 <SKIP>，不解释不复述。"
-)
 _ACTION_RESULT_RE = re.compile(
     r"(已添加订阅|订阅成功|已订阅|订阅已创建|已加入下载|开始下载|下载任务已添加|"
     r"已入库|整理完成|已整理|已删除订阅|已取消订阅)",
@@ -604,9 +592,6 @@ _REFUSAL_RE = re.compile(
     r"|无法(回答|回应|提供|协助)|不能(回答|回应|提供)|抱歉[，,].{0,20}(无法|不能))",
     re.IGNORECASE,
 )
-_GROUP_AT_PROMPT = "在叫你（@或引用），必须回答，不要 <SKIP>，不要只回表情。"
-#: 门控已经判定「要回」之后，主对话就别再让它自己判一遍（否则又会冒 <SKIP>，还白费推理）
-_GROUP_GATED_PROMPT = "群聊，已确认需要你回答：直接回答，不要输出 <SKIP>。"
 _SILENT_TOKENS = ("<skip>", "<skip/>", "[skip]", "skip", "【skip】")
 # 微信「引用回复」是 type=49 的 appmsg，正文 XML 里有 <refermsg>；只有带它的才算引用
 _RE_REFERMSG = re.compile(r"<refermsg>(.*?)</refermsg>", re.S | re.I)
@@ -872,6 +857,27 @@ class WxBridgeModule(_ModuleBase):
         # ---- Emby 账号命令（/注册 /重置密码 /绑定 /解绑 /我的账号 /用户列表 /菜单）
         # 拦截点放在这里：上面那几道护栏（echo/self/去重/回读/过旧）已经跑完，
         # 但还没进「宿主斜杠命令」和「AI」——命中就直接回，宿主不认识 /注册，AI 会抢答成说明。
+        is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
+        at_hit = plugin.group_at_hit(payload, quote) if is_group else False
+
+        # ---- 固定回复规则：命中直接回，不调 AI（群里必须先叫我们）
+        fixed = plugin.match_fixed_reply(content) if (at_hit or not is_group) else None
+        if fixed:
+            logger.info(f"固定回复命中：{content[:40]!r} -> {fixed[:40]!r}")
+            self._reply(talker, fixed)
+            return None
+
+        # ---- 管理类意图：非管理员拦截
+        is_admin = plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
+        if plugin.is_admin_intent(content) and not is_admin:
+            plugin._admin_blocked += 1
+            self._reply(talker, plugin._admin_block_reply)
+            return None
+        if not is_admin and plugin.member_command_blocked(content):
+            plugin._admin_blocked += 1
+            self._reply(talker, plugin._admin_block_reply)
+            return None
+
         # ---- 管理员：清空所有记忆（MP 侧会话 + 插件缓存）
         _wipe = str(content or "").strip()
         if _wipe in ("清空所有记忆", "/清空所有记忆", "清除所有记忆", "/清除所有记忆",
@@ -918,219 +924,127 @@ class WxBridgeModule(_ModuleBase):
                 text=content,
             )
 
-        # ---- 群聊触发策略：smart（AI 自己判断）/ at（只有被叫才回）/ all
-        is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
+        # ---- 群聊：只回 @ 和引用，其余自动丢弃
+        if is_group and not at_hit:
+            logger.info(f"群聊未 @/未引用，丢弃：talker={talker} content={content[:40]!r}")
+            return None
         group_extra = ""
-        at_hit = plugin.group_at_hit(payload, quote) if is_group else False
-        if is_group:
-            policy = plugin.group_policy()
-            if policy == "at" and not at_hit:
-                logger.info(f"群聊未被 @，静默：talker={talker} content={content[:40]!r}")
-                return None
-            if policy == "smart":
-                if not at_hit and plugin.gate_enabled() and plugin.gate_mode() == "at_only":
-                    # 设置成「只回 @/引用」：没被叫就完全不响（不调门控、不进主对话）
-                    logger.info(f"群聊未 @/未引用，按 at_only 静默：talker={talker} "
-                                f"content={content[:40]!r}")
-                    return None
-                if not at_hit and plugin.group_in_cooldown(talker):
-                    logger.info(f"群聊冷却中，静默：talker={talker}")
-                    return None
-                if at_hit:
-                    # 被 @/引用：和私聊一样，必须回答
-                    group_extra = _GROUP_AT_PROMPT
-                    if quote and quote.get("content"):
-                        group_extra += (
-                            f"\n这条消息引用了你说过的话：「{quote['content'][:200]}」，"
-                            "可以据此理解上下文，但不要复述它。"
-                        )
-                elif plugin.gate_enabled():
-                    # 门控已经放行，主对话不再重复「默认不回」的指令
-                    group_extra = _GROUP_GATED_PROMPT
-                else:
-                    group_extra = _GROUP_SMART_PROMPT
-
-        # ---- 固定回复：命中关键词直接回，不调 AI（群里只在被 @/引用时生效）
-        if not is_group or at_hit:
-            fixed = plugin.match_fixed_reply(content)
-            if fixed:
-                plugin.note_incoming(talker, content)
-                if is_group:
-                    plugin.note_group_reply(talker)
-                self._reply(talker, fixed)
-                return None
-
-        # ---- 权限：只有 admin_talkers 里的会话允许管理员操作；普通成员一律拦截
-        sender = str(payload.get("sender") or "")
-        is_admin = plugin.is_admin_talker(talker, sender)
-        if plugin.is_admin_intent(content) and not is_admin:
-            plugin._admin_blocked += 1
-            logger.warning(f"拦截管理员操作意图：talker={talker} content={content[:60]!r}")
-            self._reply(talker, plugin._admin_block_reply)
+        plugin.note_recent_chat(
+            talker,
+            str(payload.get("senderGroupName") or payload.get("senderName") or ""),
+            content,
+            bool(payload.get("isSelf")))
+        identity_extra = plugin.identity_extra(
+            talker, str(payload.get("sender") or ""), is_group,
+            str(payload.get("senderName") or ""),
+            str(payload.get("senderGroupName") or ""),
+            str(payload.get("roomName") or ""))
+        # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
+        identity_extra = identity_extra + (
+            "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
+            "不需要就别输出任何标记）：\n"
+            "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
+            "· [[SQL:SELECT …]]  只读聚合查询（单条，≤200 行）\n"
+            "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
+            "· [[RESOLVE:名字]]   群昵称 → wxid\n"
+            "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
+            "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
+            "· [[GROUP:#天数]]    整群全量记录要点\n"
+            "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
+            "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
+            "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
+            "最终回答里不要保留这些标记。")
+        seq = plugin.begin_turn(talker)
+        turn_lock = plugin.talker_lock(talker)
+        if not turn_lock.acquire(timeout=1.0):
+            plugin._pending_payloads[talker] = payload
+            logger.info(f"同会话忙，已排队最新一条：talker={talker}")
             return None
-        if not is_admin and plugin.member_command_blocked(content):
-            plugin._admin_blocked += 1
-            logger.warning(f"拦截成员高危命令：talker={talker} content={content[:60]!r}")
-            self._reply(talker, plugin._admin_block_reply)
-            return None
+        # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
+        plugin.begin_ai_progress(talker, is_group, at_hit)
 
-        # ---- 其余：一律 AI 优先（同一会话串行，回答过期就丢）
-        plugin.note_incoming(talker, content)
-        if plugin.ai_first_enabled() and not plugin.is_deterministic_command(content) \
-                and (plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
-                     or plugin._member_ai):
-            # 群聊没被叫：先用一条小会话判定要不要回（不通过就不进主对话、不占队列）
-            if is_group and not at_hit and plugin.gate_enabled() \
-                    and not plugin.ask_gate(talker, content):
-                return None
-            if plugin.is_summary_task(content):
-                # 拉记录的活放到后台线程，同群聊天照常走（web 通道不受影响）
-                threading.Thread(target=plugin.run_summary_bg,
-                                 args=(talker, content), daemon=True).start()
-                return None
-            seq = plugin.begin_turn(talker)
-            turn_lock = plugin.talker_lock(talker)
-            if not turn_lock.acquire(timeout=1.0):
-                # 不阻塞新消息：只保留每个会话最新一条，当前回合结束后自动处理
-                plugin._pending_payloads[talker] = payload
-                logger.info(f"同会话忙，已排队最新一条：talker={talker}")
-                return None
-            # 进度提示交给模块（Java 线程）调度：3s/8s/每5s，发新提示前撤回上一条；
-            # 模块收到正文命令时会先停止调度并撤回最后一条提示。
+        try:
             try:
-                plugin._last_mention = getattr(plugin, "_last_mention", {}) or {}
-                plugin._last_mention[talker] = str(payload.get("atText") or "")
-                _self_name = str(payload.get("selfName") or "").strip()
-                if _self_name:
-                    _sn = getattr(plugin, "_self_names", None)
-                    if _sn is None:
-                        _sn = {}
-                        plugin._self_names = _sn
-                    _sn[talker] = _self_name
-                plugin._last_sender = getattr(plugin, "_last_sender", {}) or {}
-                plugin._last_sender[talker] = (
-                    str(payload.get("sender") or ""),
-                    str(payload.get("senderGroupName") or payload.get("senderName") or ""),
+                answer = plugin.ask_ai_with_history(
+                    talker, content,
+                    extra_system=(group_extra + "\n" + identity_extra).strip(),
+                    progress_cb=None,
                 )
-            except Exception:  # noqa: BLE001
-                pass
-            plugin.note_recent_chat(
-                talker,
-                str(payload.get("senderGroupName") or payload.get("senderName") or ""),
-                content,
-                bool(payload.get("isSelf")))
-            identity_extra = plugin.identity_extra(
-                talker, str(payload.get("sender") or ""), is_group,
-                str(payload.get("senderName") or ""),
-                str(payload.get("senderGroupName") or ""),
-                str(payload.get("roomName") or ""))
-            # 订阅/添加类请求：明确告诉模型「这是要建订阅」，禁止寒暄
-            _sub = plugin.subscribe_intent(content)
-            if _sub:
-                identity_extra = identity_extra + (
-                    f"\n本条是订阅请求，片名：{_sub}。必须调用站点的搜索/订阅工具"
-                    f"（先搜站点命中，再创建订阅），把结果用一句话回报；"
-                    f"禁止只回「在的」「你说」这类寒暄，也不要反问片名。")
-            # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
-            identity_extra = identity_extra + (
-                "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
-                "不需要就别输出任何标记）：\n"
-                "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
-                "· [[SQL:SELECT …]]  只读聚合查询（单条，≤200 行）\n"
-                "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
-                "· [[RESOLVE:名字]]   群昵称 → wxid\n"
-                "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
-                "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
-                "· [[GROUP:#天数]]    整群全量记录要点\n"
-                "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
-                "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
-                "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
-                "最终回答里不要保留这些标记。")
-            # 这轮 AI 期间的「工具进度」发到这个会话（过会儿撤回）
-            plugin.begin_ai_progress(talker, is_group, at_hit)
-
-            try:
+            except TypeError:
                 try:
                     answer = plugin.ask_ai_with_history(
                         talker, content,
-                        extra_system=(group_extra + "\n" + identity_extra).strip(),
-                        progress_cb=None,
-                    )
+                        extra_system=(group_extra + "\n" + identity_extra).strip())
                 except TypeError:
                     try:
                         answer = plugin.ask_ai_with_history(
-                            talker, content,
-                            extra_system=(group_extra + "\n" + identity_extra).strip())
+                            talker, content, extra_system=group_extra,
+                            progress_cb=None)
                     except TypeError:
                         try:
-                            answer = plugin.ask_ai_with_history(
-                                talker, content, extra_system=group_extra,
-                                progress_cb=None)
+                            answer = plugin.ask_ai(talker, content,
+                                                  extra_system=group_extra)
                         except TypeError:
-                            try:
-                                answer = plugin.ask_ai(talker, content,
-                                                      extra_system=group_extra)
-                            except TypeError:
-                                # 测试/扩展里替换成两参数 ask_ai 时也能跑
-                                answer = plugin.ask_ai(talker, content)
-            finally:
-                try:
-                    plugin.finish_ai_progress()
-                except Exception:  # noqa: BLE001 - 收尾失败不能挡住回答
-                    pass
-                turn_lock.release()
-                pending = plugin._pending_payloads.pop(talker, None)
-                if pending:
-                    # 必须走插件的 reparse_pending：直接调 message_parser("WxBridge", p)
-                    # 少了 args 里的 source/channel_token，会第一行就 return None（这条消息就没了）
-                    threading.Timer(1.0, lambda p=pending: plugin.reparse_pending(p)).start()
-            if answer and answer.strip().lower() in _SILENT_TOKENS:
-                if is_group and at_hit:
-                    logger.info(f"被 @ 但模型想沉默，改成正常应答：talker={talker}")
-                    answer = "在的，你说。"
-                elif not is_group:
-                    logger.info(f"私聊模型想沉默，改成正常应答：talker={talker}")
-                    answer = "在的，你说。"
-                else:
-                    logger.info(f"群聊判定无需回复（<SKIP>）：talker={talker} content={content[:40]!r}")
-                    return None
-            if answer and plugin.drop_stale_answer() and plugin.is_stale_turn(talker, seq):
-                logger.info(
-                    f"回答已过期（期间有新消息），丢弃：talker={talker} "
-                    f"content={content[:30]!r}"
-                )
+                            # 测试/扩展里替换成两参数 ask_ai 时也能跑
+                            answer = plugin.ask_ai(talker, content)
+        finally:
+            try:
+                plugin.finish_ai_progress()
+            except Exception:  # noqa: BLE001 - 收尾失败不能挡住回答
+                pass
+            turn_lock.release()
+            pending = plugin._pending_payloads.pop(talker, None)
+            if pending:
+                # 必须走插件的 reparse_pending：直接调 message_parser("WxBridge", p)
+                # 少了 args 里的 source/channel_token，会第一行就 return None（这条消息就没了）
+                threading.Timer(1.0, lambda p=pending: plugin.reparse_pending(p)).start()
+        if answer and answer.strip().lower() in _SILENT_TOKENS:
+            if is_group and at_hit:
+                logger.info(f"被 @ 但模型想沉默，改成正常应答：talker={talker}")
+                answer = "在的，你说。"
+            elif not is_group:
+                logger.info(f"私聊模型想沉默，改成正常应答：talker={talker}")
+                answer = "在的，你说。"
+            else:
+                logger.info(f"群聊判定无需回复（<SKIP>）：talker={talker} content={content[:40]!r}")
                 return None
-            if answer:
-                if plugin.should_suppress_ai_action(answer):
-                    logger.info(f"AI 动作结果与通知重复，已抑制 AI 回复：{answer[:60]!r}")
-                    return None
-                plugin._last_answer_at[talker] = time.monotonic()
-                if is_group:
-                    plugin.note_group_reply(talker)
-                quote = None
-                try:
-                    qid = int(payload.get("msgId") or 0)
-                    if qid > 0 and content:
-                        quote = {
-                            "sender": str(payload.get("sender") or ""),
-                            "msgId": qid,
-                            "content": str(content)[:500],
-                            "name": str(payload.get("senderName") or ""),
-                        }
-                except Exception:
-                    quote = None
-                self._reply(talker, answer, quote=quote)
-                return None
-            # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
-            if plugin.ai_fail_silent():
-                logger.info(f"WxBridge AI 未命中，按配置完全静默：{content!r}")
-                return None
-            if is_group and not at_hit:
-                logger.info(f"WxBridge AI 未命中；群里没被 @，不发失败提示：{content!r}")
-                return None
-            logger.info(f"WxBridge AI 未命中，回一句提示：{content!r}")
-            self._reply(talker, plugin.ai_failed_reply())
+        if answer and plugin.drop_stale_answer() and plugin.is_stale_turn(talker, seq):
+            logger.info(
+                f"回答已过期（期间有新消息），丢弃：talker={talker} "
+                f"content={content[:30]!r}"
+            )
             return None
+        if answer:
+            if plugin.should_suppress_ai_action(answer):
+                logger.info(f"AI 动作结果与通知重复，已抑制 AI 回复：{answer[:60]!r}")
+                return None
+            plugin._last_answer_at[talker] = time.monotonic()
+            if is_group:
+                plugin.note_group_reply(talker)
+            quote = None
+            try:
+                qid = int(payload.get("msgId") or 0)
+                if qid > 0 and content:
+                    quote = {
+                        "sender": str(payload.get("sender") or ""),
+                        "msgId": qid,
+                        "content": str(content)[:500],
+                        "name": str(payload.get("senderName") or ""),
+                    }
+            except Exception:
+                quote = None
+            self._reply(talker, answer, quote=quote)
+            return None
+        # 原生列表渲染已移除：交给宿主搜索只会「搜了没人回」，所以 AI 答不上就明说
+        if plugin.ai_fail_silent():
+            logger.info(f"WxBridge AI 未命中，按配置完全静默：{content!r}")
+            return None
+        if is_group and not at_hit:
+            logger.info(f"WxBridge AI 未命中；群里没被 @，不发失败提示：{content!r}")
+            return None
+        logger.info(f"WxBridge AI 未命中，回一句提示：{content!r}")
+        self._reply(talker, plugin.ai_failed_reply())
+        return None
 
         # 走到这里只剩确定性命令（搜索/订阅/下载…）：也先下发进度提示
         return CommingMessage(
@@ -2442,7 +2356,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.93"
+    plugin_version = "3.14.96"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2482,7 +2396,6 @@ class WxMovieBot(_PluginBase):
     _pending_payloads: Dict[str, Dict[str, Any]] = {}
     _order_guard: bool = True
     # 群聊：smart / at / all；@ 名字；冷却秒数（防刷屏）
-    _group_policy: str = "smart"
     _group_cooldown: int = 8
     _last_group_reply: Dict[str, float] = {}
     # 进度提示：AI 迟迟不回时，按间隔反复告诉用户「还在查」，避免以为死了
@@ -2535,8 +2448,6 @@ class WxMovieBot(_PluginBase):
     _session_rot: Dict[str, int] = {}
     _session_turns: Dict[str, int] = {}
     _session_lock: Any = None
-    _ai_gate_enabled: bool = True
-    _ai_gate_mode: str = "at_only"      # at_only=只回 @/引用；smart=再让模型判一次
     #: 以哪个身份跑 Agent（MP 的 OpenAI 兼容层把 payload.user 同时当 session_key 和 username）
     _ai_agent_identity: str = ""
     _ai_agent_identity_mode: str = "prefix"   # prefix=身份:会话（隔离）；exact=只用身份（会话合并）
@@ -2546,7 +2457,6 @@ class WxMovieBot(_PluginBase):
     _ai_web_password: str = ""
     _web_token: str = ""
     _web_token_exp: float = 0.0
-    _ai_gate_timeout: float = _AI_GATE_TIMEOUT
     _ai_stop_reason: str = ""
     _ai_idle_timeout: float = _AI_IDLE_TIMEOUT
     _ai_first_byte_timeout: float = _AI_FIRST_BYTE_TIMEOUT
@@ -2690,7 +2600,6 @@ class WxMovieBot(_PluginBase):
             }
         except Exception:  # noqa: BLE001
             self._session_rot = {}
-        self._ai_gate_enabled = self._as_bool(cfg.get("ai_gate_enabled"), True)
         self._ai_agent_identity = str(cfg.get("ai_agent_identity") or "").strip()
         _channel = str(cfg.get("ai_channel") or "openai").strip().lower()
         self._ai_channel = _channel if _channel in ("openai", "web") else "openai"
@@ -2699,14 +2608,6 @@ class WxMovieBot(_PluginBase):
         self._web_token, self._web_token_exp = "", 0.0
         _identity_mode = str(cfg.get("ai_agent_identity_mode") or "").strip().lower()
         self._ai_agent_identity_mode = _identity_mode if _identity_mode in ("prefix", "exact") else "prefix"
-        _gate_mode = str(cfg.get("ai_gate_mode") or "").strip().lower()
-        self._ai_gate_mode = _gate_mode if _gate_mode in ("at_only", "smart") else "at_only"
-        try:
-            self._ai_gate_timeout = max(3.0, min(60.0, float(
-                cfg.get("ai_gate_timeout") if cfg.get("ai_gate_timeout") is not None
-                else _AI_GATE_TIMEOUT)))
-        except (TypeError, ValueError):
-            self._ai_gate_timeout = _AI_GATE_TIMEOUT
         self._progress_tool_to_wechat = self._as_bool(cfg.get("progress_tool_to_wechat"), True)
         try:
             self._progress_tool_gap = max(2.0, min(60.0, float(
@@ -2740,7 +2641,7 @@ class WxMovieBot(_PluginBase):
         except (TypeError, ValueError):
             self._turn_lock_wait = 180.0
         policy = str(cfg.get("group_policy") or "smart").strip().lower()
-        self._group_policy = policy if policy in _GROUP_POLICIES else "smart"
+        self._group_policy = "at"
         fixed_value = cfg.get("fixed_replies")
         if isinstance(fixed_value, (list, tuple)):
             fixed_value = "\n".join(str(item) for item in fixed_value if str(item).strip())
@@ -5120,63 +5021,6 @@ class WxMovieBot(_PluginBase):
                 messages.append({"role": role, "content": content})
         return messages[-2 * self._ai_history:]
 
-    def gate_enabled(self) -> bool:
-        return bool(getattr(self, "_ai_gate_enabled", True))
-
-    def gate_mode(self) -> str:
-        """at_only = 群里只回「@你 / 引用你」，其余直接静默；smart = 让模型再判一次。"""
-        mode = str(getattr(self, "_ai_gate_mode", "") or "")
-        return mode if mode in ("at_only", "smart") else "at_only"
-
-    def ask_gate(self, talker: str, content: str) -> bool:
-        """单独一条小会话判断「这条要不要回」：True=回，False=跳过。
-
-        用独立会话（`__gate__`），不碰主对话上下文；失败/超时一律按「回」处理（fail-open），
-        绝不因为门控坏掉就不理人。
-        """
-        if not self.ai_first_enabled():
-            return True
-        text = str(content or "").strip()
-        if not text:
-            return False
-        if len(text) <= 2:
-            # 单字/表情这类不值得起一次模型请求
-            logger.info(f"{self.plugin_name} 门控：内容太短，直接不回：{text!r}")
-            return False
-        if _RE_GATE_FASTPASS.search(text):
-            logger.info(f"{self.plugin_name} 门控：命中影视关键词，直接放行：{text[:40]!r}")
-            return True
-        payload = {
-            "model": _AI_MODEL_ID,
-            "stream": True,
-            "messages": [
-                {"role": "system", "content": _AI_GATE_PROMPT},
-                {"role": "user", "content": text[:300]},
-            ],
-            "user": f"__gate__{self._cache_key(talker)}",
-        }
-        started = time.monotonic()
-        try:
-            status, lines = self._ai_stream(
-                self._ai_endpoint(), self._ai_credential(), payload,
-                float(getattr(self, "_ai_gate_timeout", _AI_GATE_TIMEOUT)),
-                label="门控会话")
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 门控请求失败，按「回」处理：{error!r}")
-            return True
-        if status and status >= 400:
-            return True
-        elapsed = time.monotonic() - started
-        answer = self._ai_collect(lines or []).strip().upper()
-        if "SKIP" in answer or answer in ("不", "NO", "不回"):
-            logger.info(f"{self.plugin_name} 门控判定不回（{elapsed:.1f}s）：{text[:40]!r}")
-            return False
-        if not answer:
-            logger.info(f"{self.plugin_name} 门控没有明确结论（{elapsed:.1f}s），按要回处理")
-        else:
-            logger.info(f"{self.plugin_name} 门控放行（{elapsed:.1f}s）")
-        return True
-
     def clear_ai_memory(self, talker: str) -> str:
         """`/清空记忆`：这条会话换新 key（旧上下文不再带入），并清掉本地历史。"""
         with self._session_lock or threading.RLock():
@@ -7314,21 +7158,7 @@ class WxMovieBot(_PluginBase):
                                 "items": [
                                     {"title": "身份:会话（保隔离）", "value": "prefix"},
                                     {"title": "只用身份（会话合并）", "value": "exact"}]}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
-                            {"component": "VSwitch", "props": {
-                                "model": "ai_gate_enabled",
-                                "label": "群聊门控"}},
-                            {"component": "VSelect", "props": {
-                                "model": "ai_gate_mode",
-                                "label": "门控模式",
-                                "items": [
-                                    {"title": "只回 @/引用（其余全静默）", "value": "at_only"},
-                                    {"title": "让模型再判一次", "value": "smart"}]}},
-                            {"component": "VTextField", "props": {
-                                "model": "ai_gate_timeout",
-                                "label": "模型门控超时（秒）",
-                                "placeholder": "8"}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                                                {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "ai_shared_session", "label": "所有聊天共用一条 AI 会话"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
@@ -7337,15 +7167,7 @@ class WxMovieBot(_PluginBase):
                                 "label": "清空上下文并新开对话（保存后生效）"}}]},
                     ]},
                     {"component": "VRow", "content": [
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
-                            {"component": "VSelect", "props": {
-                                "model": "group_policy",
-                                "label": "群聊策略",
-                                "items": [
-                                    {"title": "智能判断（AI 决定回不回）", "value": "smart"},
-                                    {"title": "只有被 @ 才回", "value": "at"},
-                                    {"title": "全都回（旧行为）", "value": "all"}]}}]},
-                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                                                {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "group_cooldown",
                                 "label": "群聊冷却（秒，期间不接话，0=关）",
@@ -7584,19 +7406,15 @@ class WxMovieBot(_PluginBase):
             "ai_idle_timeout": 20,
             "ai_first_byte_timeout": 150,
             "ai_session_max_turns": 20,
-            "ai_gate_enabled": True,
-            "ai_gate_mode": "at_only",
             "ai_channel": "openai",
             "ai_web_user": "",
             "ai_web_password": "",
             "ai_agent_identity": "",
             "ai_agent_identity_mode": "prefix",
-            "ai_gate_timeout": 8,
             "ai_history": 6,
             "ai_shared_session": False,
             "new_conversation": False,
             "ai_log_payload": False,
-            "group_policy": "smart",
             "group_cooldown": 8,
             "fixed_replies": "",
             "progress_on_tool": True,

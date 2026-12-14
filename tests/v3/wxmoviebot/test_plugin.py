@@ -219,6 +219,14 @@ def _payload(**over):
     return base
 
 
+QUOTE_XML = (
+    '<msg><appmsg><title>SKAM 还有吗</title><type>57</type>'
+    '<refermsg><type>1</type><chatusr>wxid_bot</chatusr><displayname>机器人</displayname>'
+    '<content>你订阅里有 SKAM，昨晚更新到 S02</content><svrid>1</svrid></refermsg>'
+    '</appmsg></msg>'
+)
+
+
 def _parse(module, payload, source="wxbridge", token=None):
     plugin = module._plugin
     query = {"source": source}
@@ -391,15 +399,6 @@ def test_channel_token_verification():
 
 # ---------------------------------------------------------------- 群 / 名片
 
-def test_group_message_without_at_reaches_ai():
-    """策略 all 时，没 @ 我也直接进 AI。"""
-    plugin, module = _module(group_policy="all")
-    plugin._ai_first = True
-    plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
-    assert _parse(module, _payload(talker="123@chatroom", content="没 @ 的消息")) is None
-    assert plugin._bridge_payload()["commands"][0]["content"] == "AI 答"
-
-
 def test_describe_card():
     plugin = _plugin()
     text = plugin.describe_card({"cardUser": "wxid_x", "cardNick": "新萌", "cardAlias": "abc"})
@@ -421,16 +420,6 @@ def test_parser_rejects_bad_token():
 def test_parser_drops_self_messages():
     _, module = _module()
     assert _parse(module, _payload(isSelf=1)) is None
-
-
-def test_parser_group_without_at_passes():
-    """取消 @ 门槛后，群里没 @ 的消息也照样处理。"""
-    plugin, module = _module(ai_gate_mode="smart", )
-    plugin._ai_first = True
-    plugin.ask_ai = lambda t, c, extra_system="": "AI 答"
-    payload = _payload(talker="123@chatroom", content="今天聊什么")
-    assert _parse(module, payload) is None
-    assert plugin._bridge_payload()["commands"][0]["talker"] == "123@chatroom"
 
 
 def test_parser_group_with_at_passes():
@@ -1013,20 +1002,6 @@ def test_group_smart_skips_when_ai_returns_skip():
     assert plugin._bridge_payload()["commands"] == []
 
 
-def test_group_smart_replies_when_relevant():
-    plugin, module = _module(ai_gate_mode="smart", )
-    captured = {}
-
-    def fake(t, c, extra_system=""):
-        captured["extra"] = extra_system
-        return "你订阅里有 SKAM"
-
-    plugin.ask_ai = fake
-    _parse(module, _payload(talker="123@chatroom", content="SKAM 订阅还有吗"))
-    assert plugin._bridge_payload()["commands"][-1]["content"] == "你订阅里有 SKAM"
-    assert "<SKIP>" in captured["extra"]
-
-
 def test_group_at_policy_ignores_without_at():
     plugin, module = _module(group_policy="at")
     plugin.ask_ai = lambda t, c, extra_system="": "答"
@@ -1045,25 +1020,6 @@ def test_group_at_policy_respects_names():
     _parse(module, _payload(talker="123@chatroom", selfName="あ",
                             content="@あ\u2005SKAM 有吗", atText="@あ\u2005"))
     assert plugin._bridge_payload()["commands"][-1]["content"] == "答"
-
-
-def test_group_cooldown_stops_chatter():
-    plugin, module = _module(ai_gate_mode="smart", group_cooldown=30)
-    plugin.ask_ai = lambda t, c, extra_system="": "答"
-    _parse(module, _payload(talker="123@chatroom", content="第一句"))
-    assert len(plugin._bridge_payload()["commands"]) == 1
-    _parse(module, _payload(talker="123@chatroom", content="第二句"))
-    assert len(plugin._bridge_payload()["commands"]) == 1
-
-
-# ---------------------------------------------------------------- 引用回复（type=49）
-
-QUOTE_XML = (
-    '<msg><appmsg><title>SKAM 还有吗</title><type>57</type>'
-    '<refermsg><type>1</type><chatusr>wxid_bot</chatusr><displayname>机器人</displayname>'
-    '<content>你订阅里有 SKAM，昨晚更新到 S02</content><svrid>1</svrid></refermsg>'
-    '</appmsg></msg>'
-)
 
 
 def test_quote_from_self_triggers_at_policy():
@@ -1091,21 +1047,6 @@ def test_quote_survives_nontext_policy():
     plugin.ask_ai = lambda t, c, extra_system="": "答：" + c
     _parse(module, _payload(type=49, content=QUOTE_XML, selfWxid="wxid_bot"))
     assert plugin._bridge_payload()["commands"][-1]["content"] == "答：SKAM 还有吗"
-
-
-def test_quote_context_added_for_smart_prompt():
-    plugin, module = _module()          # smart
-    captured = {}
-
-    def fake(t, c, extra_system=""):
-        captured.update(extra=extra_system, content=c)
-        return "答"
-
-    plugin.ask_ai = fake
-    _parse(module, _payload(talker="123@chatroom", type=49, content=QUOTE_XML,
-                            selfWxid="wxid_bot"))
-    assert captured["content"] == "SKAM 还有吗"
-    assert "你订阅里有 SKAM" in captured["extra"]
 
 
 def test_plain_type49_without_refermsg_is_nontext():
@@ -1473,22 +1414,6 @@ def test_group_at_never_silent_even_if_model_returns_skip():
     assert cmds and cmds[-1]["content"] == "在的，你说。"
 
 
-def test_group_at_prompt_forbids_skip():
-    plugin, module = _module(group_policy="smart")
-    captured = {}
-
-    def fake(t, c, extra_system="", progress_cb=None):
-        captured["extra"] = extra_system
-        return "在的"
-
-    plugin.ask_ai = fake
-    _parse(module, _payload(talker="54560843942@chatroom", content="@机器人\u2005还在吗",
-                            atText="@机器人\u2005"))
-    assert "必须回答" in captured["extra"]
-    assert "不要 <SKIP>" in captured["extra"]
-    assert "默认不回" not in captured["extra"]
-
-
 def test_private_skip_is_converted_to_reply():
     plugin, module = _module()
     plugin.ask_ai = lambda t, c, extra_system="", progress_cb=None: "<SKIP>"
@@ -1539,15 +1464,10 @@ def test_fixed_reply_ignores_comments_and_malformed():
 
 
 def test_fixed_reply_group_requires_at():
-    plugin, module = _module(fixed_replies="在吗 => 在的", group_policy="at",
-                             group_at_names="机器人")
-    plugin.ask_ai = lambda *a, **k: "AI"
-    _parse(module, _payload(talker="123@chatroom", content="在吗", isGroup=True))
-    assert not plugin._bridge_payload()["commands"]
-    _parse(module, _payload(talker="123@chatroom", content="@机器人\u2005在吗",
-                            atText="@机器人\u2005", isGroup=True))
-    assert plugin._bridge_payload()["commands"][-1]["content"] == "在的"
-
+    """群聊里未 @ 机器人：连固定回复也不触发（消息直接丢弃）。"""
+    plugin, module = _module(fixed_replies="在吗 => 在的，你说")
+    _parse(module, _payload(talker="123@chatroom", content="你在吗？"))
+    assert not [c for c in plugin._bridge_payload()["commands"] if c.get("content")]
 
 def test_fixed_reply_fullwidth_arrow_separator():
     plugin, module = _module(fixed_replies="弹幕服务器＝＞https://danmaku.example.com/")
@@ -2374,7 +2294,8 @@ def test_new_quote_type_is_not_dropped_as_nontext():
     plugin, module = _module(ai_gate_mode="smart", )
     plugin.ask_ai = lambda *a, **k: "收到"
     payload = _payload(talker="52651142785@chatroom", type=822083633,
-                       content=_QUOTE_XML, rawContent=_QUOTE_XML, msgId=42)
+                       content=_QUOTE_XML, rawContent=_QUOTE_XML, msgId=42,
+                       atText="@机器人", selfName="机器人")
     assert plugin.ingress_reason(payload, {"nonText": True}) == ""
     assert _parse(module, payload) is None
     contents = [c.get("content", "") for c in plugin._bridge_payload()["commands"]]
@@ -2460,31 +2381,6 @@ def test_gate_skips_before_main_conversation():
     assert not [c for c in plugin._bridge_payload()["commands"] if "主对话回答" in c.get("content", "")]
 
 
-def test_gate_yes_enters_main_conversation():
-    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
-    plugin._ai_stream = lambda *a, **k: (200, [
-        'data: {"choices":[{"delta":{"content":"YES"}}]}'])
-    plugin.ask_ai = lambda *a, **k: "主对话回答"
-    assert _parse(module, _payload(talker="123@chatroom", sender="wxid_x",
-                                   content="这片有 4K 吗")) is None
-    assert any("主对话回答" in c.get("content", "")
-               for c in plugin._bridge_payload()["commands"])
-
-
-def test_gate_failure_fails_open():
-    """门控自己挂了不能变成「不理人」：按要回处理。"""
-    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
-
-    def boom(*a, **k):
-        raise RuntimeError("gate down")
-
-    plugin._ai_stream = boom
-    plugin.ask_ai = lambda *a, **k: "主对话回答"
-    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="今天在忙什么呢"))
-    assert any("主对话回答" in c.get("content", "")
-               for c in plugin._bridge_payload()["commands"])
-
-
 def test_gate_not_used_when_at():
     plugin, module = _module(group_cooldown=0)
     gate_calls = []
@@ -2552,31 +2448,6 @@ def test_clear_all_memory_aliases():
 
 # ---------------------------------------------------------------- 3.11.2：门控后不再重复群策略 / 90 秒迁移
 
-def test_gated_group_does_not_get_skip_instruction():
-    """门控放行后，主对话不该再收到「默认不回、只输出 <SKIP>」。"""
-    plugin, module = _module(ai_gate_mode="smart", group_cooldown=0)
-    captured = {}
-    plugin.ask_gate = lambda t, c: True
-    plugin._ai_stream = lambda *a, **k: (200, ['data: {"choices":[{"delta":{"content":"YES"}}]}'])
-
-    def fake_ai(t, c, extra_system="", **kw):
-        captured["extra"] = extra_system
-        return "好的"
-
-    plugin.ask_ai = fake_ai
-    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="这周更新了什么"))
-    assert "默认不回" not in captured["extra"]
-    assert "已确认需要你回答" in captured["extra"]
-
-
-def test_ungated_group_keeps_old_skip_policy():
-    plugin, module = _module(group_cooldown=0, ai_gate_enabled=False)
-    captured = {}
-    plugin.ask_ai = lambda t, c, extra_system="", **kw: captured.update(extra=extra_system) or "好"
-    _parse(module, _payload(talker="123@chatroom", sender="wxid_x", content="随便聊聊"))
-    assert "默认不回" in captured["extra"]
-
-
 def test_old_90s_first_byte_timeout_is_migrated():
     plugin = _plugin(ai_first_byte_timeout=90)
     assert plugin._ai_first_byte_timeout == 150.0
@@ -2586,42 +2457,6 @@ def test_old_90s_first_byte_timeout_is_migrated():
 
 
 # ---------------------------------------------------------------- 3.11.4：门控收紧 + 快通道
-
-def test_gate_prompt_is_strict_about_others():
-    import importlib
-    mod = _load_plugin()
-    assert "拿不准就 SKIP" in mod._AI_GATE_PROMPT
-    assert "别人之间的闲聊" in mod._AI_GATE_PROMPT
-
-
-def test_gate_fastpass_on_media_keywords():
-    plugin = _plugin()
-    calls = []
-    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [
-        'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
-    assert plugin.ask_gate("123@chatroom", "搜索泥面人 4K") is True
-    assert calls == []          # 没起门控请求
-
-
-def test_gate_short_message_skips_without_request():
-    plugin = _plugin()
-    calls = []
-    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [])
-    assert plugin.ask_gate("123@chatroom", "？") is False
-    assert plugin.ask_gate("123@chatroom", "1") is False
-    assert calls == []
-
-
-def test_gate_calls_model_for_ambiguous_chat():
-    plugin = _plugin()
-    calls = []
-    plugin._ai_stream = lambda *a, **k: calls.append(1) or (200, [
-        'data: {"choices":[{"delta":{"content":"SKIP"}}]}'])
-    assert plugin.ask_gate("123@chatroom", "你玩的这是啥") is False
-    assert len(calls) == 1
-
-
-# ---------------------------------------------------------------- 3.12.0：门控 at_only
 
 def test_at_only_mode_silences_without_at_and_without_gate_call():
     """门控设成 at_only：没 @ 没引用 → 完全不响，连模型门控都不调用。"""
