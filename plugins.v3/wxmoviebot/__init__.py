@@ -474,9 +474,11 @@ _AI_SYSTEM_PROMPT = (
     "不要出现站点名称，也不要列各站命中数；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
     "不要写任何开场说明（例如「以下按…列出」「同大小的两条…仅作补充」），直接列条目。"
-    "找片请求按三步走：①先查本地媒体库与订阅（有没有、缺哪几集）；"
-    "②把库内情况告诉用户；③不要直接搜站点，先问一句「要我去站点搜吗」，"
-    "用户同意或明确说搜/下载时才搜索。"
+    "找片请求按三步走：①先用 MoviePilot 的「媒体库存在性」接口（media_exists / "
+    "mediaserver 查询，不是 media.search 元数据搜索，也不是只看 subscription.list）"
+    "确认库里有没有、缺哪几集；②把库内情况告诉用户；"
+    "③不要直接搜站点，先问一句「要我去站点搜吗」，用户同意或明确说搜/下载时才搜索。"
+    "subscription.list 里没有 ≠ 库里没有；media.search 搜不到 ≠ 库里没有。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
@@ -2361,7 +2363,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.6"
+    plugin_version = "3.15.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
