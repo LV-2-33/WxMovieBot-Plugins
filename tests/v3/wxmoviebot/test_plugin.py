@@ -1925,15 +1925,13 @@ def test_group_admin_by_sender_wxid():
 
 
 def test_identity_extra_contains_sender_and_role():
-    """昵称/群名映射已删：只用入站带过来的 senderName + 角色。"""
-    plugin = _plugin(admin_talkers="wxid_admin")
-    extra = plugin.identity_extra("123@chatroom", "wxid_admin", True, "新萌")
-    assert "群聊" in extra and "123@chatroom" in extra
-    assert "wxid_admin" in extra and "新萌" in extra
-    assert "管理员" in extra
-    other = plugin.identity_extra("123@chatroom", "wxid_other", True)
-    assert "普通成员" in other and "wxid_other" in other
-
+    """3.14.99 起身份块不再下发角色/权限，只保留会话与发送者信息。"""
+    plugin, _ = _module()
+    text = plugin.identity_extra("123@chatroom", "wxid_x", True,
+                                 "新萌", "123", "我的世界方块交流群")
+    assert "会话类型：群聊" in text
+    assert "wxid_x" in text and "新萌" in text and "我的世界方块交流群" in text
+    assert "权限" not in text and "发送者角色" not in text
 
 def test_session_key_shared_only_without_rotation():
     """3.11.0：默认按会话分开（轮换按 talker 计，共用键会串味）；轮换关掉才允许共用。"""

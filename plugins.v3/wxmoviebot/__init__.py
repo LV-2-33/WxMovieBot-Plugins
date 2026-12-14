@@ -2356,7 +2356,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.98"
+    plugin_version = "3.14.99"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5514,14 +5514,10 @@ class WxMovieBot(_PluginBase):
     def identity_extra(self, talker: str, sender: str, is_group: bool,
                        sender_name: str = "", group_name: str = "",
                        room_name: str = "") -> str:
-        """把「谁在哪个会话里说话、什么角色」告诉 AI，便于它区分人和权限。
-
-        `sender_name` 是微信昵称，`group_name` 是这个人在本群的群昵称（群名片），两者可能不同。
-        """
+        """把「谁在哪个会话里说话」告诉 AI（不再下发角色/权限说明）。"""
         who = (sender or "").strip()
         name = (sender_name or "").strip()
         gname = (group_name or "").strip()
-        role = "管理员" if self.is_admin_talker(talker, who) else "普通成员"
         lines = [
             "[当前会话身份]",
             f"会话类型：{'群聊' if is_group else '私聊'}",
@@ -5538,11 +5534,6 @@ class WxMovieBot(_PluginBase):
             elif name:
                 label = f"（{name}）"
             lines.append(f"发送者 wxid：{who}{label}")
-        lines.append(f"发送者角色：{role}")
-        if role == "普通成员":
-            lines.append("权限：可搜索/查询/订阅/下载；不可重启、跑命令、管插件、删文件/配置。")
-        else:
-            lines.append("权限：管理员，全部操作可做。")
         lines.append("不要复述这段身份说明。")
         return "\n".join(lines)
 
