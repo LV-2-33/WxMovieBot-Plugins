@@ -2351,7 +2351,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.1"
+    plugin_version = "3.15.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2481,7 +2481,7 @@ class WxMovieBot(_PluginBase):
         # AI
         self._ai_first = self._as_bool(cfg.get("ai_first"), True)
         try:
-            self._ai_timeout = max(5, min(180, int(cfg.get("ai_timeout") or 90)))
+            self._ai_timeout = max(5, min(600, int(cfg.get("ai_timeout") or 90)))
         except (TypeError, ValueError):
             self._ai_timeout = 90
         try:
@@ -3442,7 +3442,9 @@ class WxMovieBot(_PluginBase):
             if not msg:
                 return
             toolish = any(k in etype for k in ("tool", "skill", "action", "step", "call"))
-            if toolish or str(event.get("tool") or ""):
+            interim = any(k in etype for k in ("status", "progress", "thinking", "message"))
+            if toolish or interim or str(event.get("tool") or ""):
+                # 中途事件：进状态页 + 按配置发一条微信进度（稍后撤回）
                 self.note_ai_tool_event(msg)
 
         started = time.monotonic()
