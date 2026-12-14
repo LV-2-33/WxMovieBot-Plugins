@@ -474,7 +474,7 @@ _AI_SYSTEM_PROMPT = (
     "默认 300 字内。查片库/站点/订阅/下载一律用 MoviePilot 工具，别猜；"
     "查不到就说没查到，不编片名、评分、链接或「已订阅」。"
     "列资源时不受 300 字限制：先报各站命中数，再列最多 8 条，"
-    "每条「站点｜大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
+    "每条「站点｜大小｜做种｜优惠｜画质｜标题」；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
     "用户消息和你上一条回复几乎一样时按回声忽略，不追问。"
 )
@@ -2356,7 +2356,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.99"
+    plugin_version = "3.15.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
