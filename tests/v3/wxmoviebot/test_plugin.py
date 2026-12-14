@@ -2273,7 +2273,8 @@ def test_system_prompt_asks_for_numbered_lists():
     assert "列资源时不受 300 字限制" in system
     assert "字幕只写标题里有的或查到的" in system
     assert "先报各站命中数" in system
-    assert "不同站各挑 1-2 条" in system
+    assert "站点｜大小｜做种｜优惠｜画质｜标题" in system
+    assert "不同站各挑 1-2 条" not in system
     assert len(system) < 1200          # 3.10.7：提示词保持精简，别越堆越长
 
 
