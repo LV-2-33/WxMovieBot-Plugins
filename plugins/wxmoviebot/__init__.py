@@ -72,6 +72,187 @@ _RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]
 _RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
+# ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
+_RE_SHARE_MOVIE = re.compile(r"\[movie\](.+?)\[/movie\]", re.I | re.S)
+_RE_SHARE_URL = re.compile(r"https?://[^\s|<>\"'\]\[（）)，。；、]+")
+_RE_SHARE_BV = re.compile(r"BV[0-9A-Za-z]{10}")
+_RE_SHARE_BILI = re.compile(
+    r"(?:https?://(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10})"
+    r"|https?://(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+)")
+_RE_SHARE_DY = re.compile(
+    r"(?:https?://v\.douyin\.com/[0-9A-Za-z_\-]+/?"
+    r"|https?://(?:www\.)?douyin\.com/video/\d+"
+    r"|https?://(?:www\.)?iesdouyin\.com/share/video/\d+)")
+_RE_SHARE_DY_PLAY = re.compile(r"https?://[^\s|\]\[）)，。；、]*(?:aweme|amemv)[^\s|\]\[）)，。；、]*")
+_RE_SHARE_KS = re.compile(r"https?://v\.kuaishou\.com/[0-9A-Za-z_\-]+/?")
+
+_BROWSER_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/122.0 Mobile Safari/537.36")
+# 695402：B站 / 抖音
+_EP_695_BILI = "https://v.695402.xyz/bilizl"
+_EP_695_DY = "https://v.695402.xyz/dyzl"
+# dyjx：抖音 / 快手（GET，支持整段口令）
+_EP_DYJX_DY = "https://dyjx.qdqqd.com/api/douyin?path=dyjx&url={}"
+_EP_DYJX_KS = "https://dyjx.qdqqd.com/api/kuaishou?path=ksjx&url={}"
+# 分享口令去重窗口（秒）
+_SHARE_DEDUPE_SECONDS = 600
+
+
+_RE_XML_TITLE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
+_RE_BILI_TEXT_TITLE = re.compile(r"【(.+?)-哔哩哔哩】")
+
+
+def _share_card_title(text: str) -> str:
+    """分享卡片自带的作品名：appmsg 的 ``<title>`` 或文本里的 ``【…-哔哩哔哩】``。"""
+    raw = str(text or "")
+    m = _RE_XML_TITLE.search(raw)
+    if m:
+        title = html.unescape(m.group(1)).strip()
+        if title:
+            return title
+    m = _RE_BILI_TEXT_TITLE.search(raw)
+    if m:
+        title = m.group(1).strip()
+        if title:
+            return title
+    return ""
+
+
+_RE_TITLE_TAG = re.compile(r"[#＃]\s*[^#＃\s]+")   # 抖音的「# 话题」中间常带一个空格
+_RE_TITLE_AT = re.compile(r"@[^\s@]+")
+
+
+def _share_clean_tags(text: str) -> str:
+    """去掉 ``#话题`` 和 ``@人``，顺手合并连续空白。"""
+    out = _RE_TITLE_TAG.sub(" ", str(text or ""))
+    out = _RE_TITLE_AT.sub(" ", out)
+    return re.sub(r"[ \t\u3000]+", " ", out)
+
+
+def _clean_share_title(title: str, limit: int = 180) -> str:
+    """
+    回给用户的标题：去掉 ``#话题``、**保留 @作者**，合并空白、砍掉首尾标点。
+
+    - 抖音 desc 基本是 ``文案 #话题d@作者``，695402 把「标题 / 连接字母 / @作者」拼在一起，
+      那个 d（B站是 b）要删掉，@作者 要留着；
+    - 用户明确要求「#井号标签不要回」。
+    """
+    text = str(title or "")
+    # 只去掉连接字母，作者原样保留成「标题 @作者」
+    text = re.sub(r"(?<=[^\x00-\x7f])\s*[a-z]@\s*", " @", text)
+    text = _RE_TITLE_TAG.sub(" ", text)          # 只去 #话题，@作者 不动
+    text = re.sub(r"[ \t\u3000]+", " ", text)
+    text = text.strip(" \t\u3000-—|/\\、,，.。:：")
+    # 只剩一个 @作者、没有正文 → 视为空，交给下一级兜底
+    if not re.sub(r"@[^\s@]+", "", text).strip(" \t\u3000-—|/\\、,，.。:："):
+        return ""
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+_RE_DY_CMD = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s*复制打开抖音[，,、]?\s*(?:看看)?【[^】]*】?\s*")
+_RE_DY_CMD_TAIL = re.compile(
+    r"\s*(?:复制此链接|打开Dou音搜索|复制打开抖音|直接观看视频)[^。！!]*?[，,。！!]?\s*$", re.I)
+
+
+_RE_DY_AUTHOR = re.compile(r"【(.+?)的作品】")
+
+
+def _share_author_of(text: str) -> str:
+    """
+    从分享文案的「【某某的作品】」取作者名。
+
+    比接口 desc 里的 ``@YK4U`` 可靠：那条 desc 里的名字带了多余前缀（分享文案写的是 K4U）。
+    """
+    m = _RE_DY_AUTHOR.search(str(text or ""))
+    if m:
+        name = _RE_TITLE_TAG.sub(" ", m.group(1))
+        name = re.sub(r"[ \t\u3000]+", " ", name).strip()
+        if name:
+            return name
+    return ""
+
+
+def _share_text_title(text: str, keep_tags: bool = False) -> str:
+    """
+    从“分享文案本身”里取标题：抖音直链（aweme 播放地址）没有 desc 可取，
+    但用户发的那段话本来就是作品文案，去掉链接/标记/#话题 就能当标题。
+    """
+    raw = str(text or "")
+    raw = _RE_SHARE_MOVIE.sub(" ", raw)
+    raw = _RE_SHARE_URL.sub(" ", raw)
+    raw = re.sub(r"<[^>]{1,120}>", " ", raw)      # 卡片 XML 残留（<msg><appmsg>…）别当标题
+    raw = re.sub(r"\[\[?[A-Za-z]{3,12}\s*[:：][^\]]*\]\]?", " ", raw)   # [[VIDEO:…]] 这类工具标记
+    if keep_tags:
+        # 兜底用：标题整条就是话题时（#乡村野钓生活记录 #钓不到鱼就挖野菜），
+        # 把词留下、只去掉 # 号，比回一句「抖音视频」有用
+        raw = re.sub(r"[#＃]", " ", raw)
+        raw = _RE_TITLE_AT.sub(" ", raw)
+        raw = re.sub(r"[ \t\u3000]+", " ", raw)
+    else:
+        raw = _share_clean_tags(raw)
+    # 抖音口令的固定包装：`2.11 a@N.jc 05/12 复制打开抖音，看看【某某的作品】正文 复制此链接…`
+    # 前缀是一串乱七八糟的分享码，正文在「】」之后，所以直接切掉整段前缀
+    cut = re.search(r"复制(?:打开抖音|此链接)[，,、]?\s*(?:看看)?【[^】]*】", raw)
+    if not cut:
+        cut = re.search(r"复制打开抖音[，,]?", raw)
+    if cut:
+        raw = raw[cut.end():]
+    raw = _RE_DY_CMD_TAIL.sub("", raw)
+    # 抖音分享文本尾部还挂着一串分享码：`YMW:/ 05/23 :7pm` / `dnd:/ 04/27 :3pm L@W.mD`
+    # 它不是标题的一部分，整段砍掉（否则会回出「dnd:/ 04/27 :3pm L」这种鬼东西）
+    raw = re.sub(r"\s*(?:\d{2}/\d{2}\s+)?[A-Za-z0-9._-]{2,5}:\s*/.*$", " ", raw, flags=re.S)
+    raw = re.sub(r"\s+", " ", raw)
+    raw = raw.strip(" \u3000-—|/\\、,，.。:：\n")
+    return raw if len(raw) >= 2 else ""
+
+
+def _share_links_of(text: str) -> List[Tuple[str, str]]:
+    """
+    从一条微信消息里抽出「能解析的分享链接」，按优先级返回 [(url, platform)]。
+
+    platform: direct（已经是可直下载的播放地址）/ bili / douyin / kuaishou。
+    WeChat 的分享卡片长这样：``文案#话题@xxx[movie]视频地址|封面图[/movie]``，
+    封面图要排到最后 —— 只发视频，别把封面当视频发。
+    """
+    raw = str(text or "")
+    urls: List[str] = []
+    m = _RE_SHARE_MOVIE.search(raw)
+    if m:
+        for part in m.group(1).split("|"):
+            part = part.strip()
+            if part.lower().startswith("http") and part not in urls:
+                urls.append(part)
+    for u in _RE_SHARE_URL.findall(raw):
+        u = html.unescape(u).strip().rstrip(".,;")
+        if u and u not in urls:
+            urls.append(u)
+    out: List[Tuple[str, str]] = []
+    for u in urls:
+        low = u.lower()
+        if _RE_SHARE_DY_PLAY.search(u) or low.endswith(".mp4") or "/aweme/v1/play" in low:
+            item = (u, "direct")
+        elif _RE_SHARE_BILI.search(u):
+            item = (u, "bili")
+        elif _RE_SHARE_DY.search(u):
+            item = (u, "douyin")
+        elif _RE_SHARE_KS.search(u):
+            item = (u, "kuaishou")
+        else:
+            continue
+        if item not in out:
+            out.append(item)
+    if not out:
+        # 只有裸 BV 号（分享文字里常见）：补成完整链接
+        bv = _RE_SHARE_BV.search(raw)
+        if bv:
+            out.append(("https://www.bilibili.com/video/" + bv.group(0), "bili"))
+    order = {"direct": 0, "bili": 1, "douyin": 1, "kuaishou": 1}
+    out.sort(key=lambda x: order.get(x[1], 9))
+    return out
+
 from fastapi import Body, Request
 
 from app import schemas
@@ -631,6 +812,15 @@ class WxBridgeModule(_ModuleBase):
         # ---- 服务器侧的入站判断（WxBridge 0.4 原样转发 + flags，模块不再本地丢消息）
         # 勾了「入站忽略」对应项才丢；细节见 ingress_reason()。
         flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
+
+        # ---- 分享口令（抖音 / B站 / 快手）优先处理
+        # 分享卡片是 type=49 的 appmsg（正文是 XML），按「非文本」策略会在下面被直接吞掉，
+        # 所以放在 ingress_reason 之前；只做最基本的自我保护（自己发的 / 机器人回声 / 斜杠命令）。
+        if (not payload.get("isSelf")) and (not flags.get("botEcho")) \
+                and not str(content or "").lstrip().startswith("/") \
+                and plugin.share_parse_hit(talker, content, payload):
+            return None
+
         reason = plugin.ingress_reason(payload, flags)
         if reason:
             plugin.note_ingress_skip(reason)
@@ -834,6 +1024,13 @@ class WxBridgeModule(_ModuleBase):
                 str(payload.get("senderName") or ""),
                 str(payload.get("senderGroupName") or ""),
                 str(payload.get("roomName") or ""))
+            # 订阅/添加类请求：明确告诉模型「这是要建订阅」，禁止寒暄
+            _sub = plugin.subscribe_intent(content)
+            if _sub:
+                identity_extra = identity_extra + (
+                    f"\n本条是订阅请求，片名：{_sub}。必须调用站点的搜索/订阅工具"
+                    f"（先搜站点命中，再创建订阅），把结果用一句话回报；"
+                    f"禁止只回「在的」「你说」这类寒暄，也不要反问片名。")
             # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
             identity_extra = identity_extra + (
                 "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -845,7 +1042,7 @@ class WxBridgeModule(_ModuleBase):
                 "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
                 "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
                 "· [[GROUP:#天数]]    整群全量记录要点\n"
-                "· [[VIDEO:手机路径或http链接]]  发一个视频（链接会先下载再发）\n"
+                "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
                 "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
                 "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
                 "最终回答里不要保留这些标记。")
@@ -2245,7 +2442,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.82"
+    plugin_version = "3.14.93"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2296,6 +2493,14 @@ class WxMovieBot(_PluginBase):
     _api_workers: int = 1
     _plugin_config: Dict[str, Any] = {}
     _channel_secret: str = ""
+    # 分享口令解析（群/私聊收到抖音、B站分享 → 回标题 + 发视频）
+    _share_parse: bool = True
+    _share_parse_groups: List[str] = []
+    _share_parse_cover: bool = False
+    _share_quote: bool = True
+    _share_seen: Dict[Any, float] = {}
+    #: 视频/语音发送结果（media_report 回来时按命令 id 记一条，发送线程据此决定何时发文字）
+    _media_reports: Dict[str, Dict[str, Any]] = {}
     # 通知落点
     _notify_enabled: bool = False
     _notify_talkers: List[str] = ["filehelper"]
@@ -2396,6 +2601,14 @@ class WxMovieBot(_PluginBase):
             ["filehelper"] if not raw_targets else []
         )
         self._notify_types = self._as_types(cfg.get("notify_types"))
+        # 分享口令解析：抖音 / B站 分享链接 → 标题 + 视频
+        self._share_parse = self._as_bool(cfg.get("share_parse"), True)
+        self._share_parse_cover = self._as_bool(cfg.get("share_parse_cover"), False)
+        self._share_quote = self._as_bool(cfg.get("share_quote"), True)
+        self._share_parse_groups = [t for t in self._as_types(cfg.get("share_parse_groups"))
+                                    if _RE_WECHAT_TALKER.match(t)]
+        self._share_seen = {}
+        self._media_reports = {}
         self._notify_strip_link = self._as_bool(cfg.get("notify_strip_link"), True)
         self._notify_images = self._as_bool(cfg.get("notify_images"), True)
         ingress = self._as_types(cfg.get("ingress_skip"))
@@ -2931,6 +3144,262 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 出站入队失败：{error!r}")
         return str(result.get("id") or "")
+
+    # ---------------------------------------------------------------- 分享口令解析
+    def share_parse_enabled(self) -> bool:
+        return bool(getattr(self, "_share_parse", True))
+
+    def share_parse_allowed(self, talker: str) -> bool:
+        """哪些会话生效：留空 = 所有群和私聊；填了就只认这些 talker。"""
+        if not self.share_parse_enabled():
+            return False
+        groups = list(getattr(self, "_share_parse_groups", []) or [])
+        if not groups:
+            return True
+        target = str(talker or "").strip()
+        return any(target == g or target.startswith(g) for g in groups)
+
+    def share_parse_hit(self, talker: str, content: str,
+                        payload: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        消息里带抖音/B站分享 → 起后台线程解析并回发「标题 + 视频」。
+
+        返回 True 表示已经接手（调用方直接 return None，不进 AI、不再当普通聊天）。
+        同会话同链接 10 分钟内不重复解析（群里几个人转同一条口令只回一次）。
+        """
+        try:
+            if not self.share_parse_allowed(talker):
+                return False
+            # 断线重连会补推历史消息：过旧的分享不解析（和入站的 stale 策略一致）
+            try:
+                ts_ms = int((payload or {}).get("ts")
+                            or (payload or {}).get("createTime") or 0)
+            except (TypeError, ValueError):
+                ts_ms = 0
+            if ts_ms > 0 and time.time() * 1000 - ts_ms > 300000:
+                return False
+            links = _share_links_of(content)
+            if not links:
+                return False
+            url, platform = links[0]
+            # 去重只认「同一条消息被投递两次」，**不按链接去重**：
+            # 之前用 (talker, url) 做 10 分钟窗口，结果你把同一个分享再发一遍时就石沉大海了。
+            msg_id = 0
+            try:
+                msg_id = int((payload or {}).get("msgId") or 0)
+            except (TypeError, ValueError):
+                msg_id = 0
+            key = (str(talker), ("m%d" % msg_id) if msg_id else ("u:" + url))
+            ttl = _SHARE_DEDUPE_SECONDS if msg_id else 60
+            now = time.monotonic()
+            with self._lock():
+                seen = getattr(self, "_share_seen", None)
+                if not isinstance(seen, dict):
+                    seen = {}
+                    self._share_seen = seen
+                for k, at in list(seen.items()):
+                    if now - float(at or 0) > _SHARE_DEDUPE_SECONDS:
+                        seen.pop(k, None)
+                if now - float(seen.get(key, 0.0) or 0.0) < ttl:
+                    logger.info(f"SHARE695 同一条消息重复投递，忽略：talker={talker} "
+                                f"msgId={msg_id} url={url[:80]}")
+                    return True
+                seen[key] = now
+            card_title = _share_card_title(content) or _share_text_title(content)
+            kw_title = _share_text_title(content, keep_tags=True)
+            author = _share_author_of(content)
+            quote = None
+            try:
+                qid = int((payload or {}).get("msgId") or 0)
+                if qid > 0 and getattr(self, "_share_quote", True):
+                    quote = {
+                        "sender": str((payload or {}).get("sender") or ""),
+                        "msgId": qid,
+                        "content": str(content or "")[:500],
+                        "name": str((payload or {}).get("senderName") or ""),
+                    }
+            except (TypeError, ValueError):
+                quote = None
+            logger.info(f"SHARE695 命中 platform={platform} talker={talker} url={url[:110]}"
+                        f" cardTitle={card_title[:40]!r}")
+            threading.Thread(target=self._share_parse_worker,
+                             args=(talker, url, platform, card_title, quote, kw_title,
+                                   author),
+                             name="wxshare", daemon=True).start()
+            return True
+        except Exception as error:  # noqa: BLE001 - 解析入口不能把入站链路搞挂
+            logger.warning(f"SHARE695 入口异常：{error!r}")
+            return False
+
+    def _share_parse_worker(self, talker: str, url: str, platform: str,
+                            card_title: str = "",
+                            quote: Optional[Dict[str, Any]] = None,
+                            kw_title: str = "",
+                            author: str = "") -> None:
+        """后台线程：解析 → 回标题 → 发视频（可选封面）。失败一定给一句话，不静默。"""
+        try:
+            if platform == "direct":
+                info: Dict[str, Any] = {"ok": True, "play": url, "title": "", "cover": ""}
+            else:
+                info = self._share_parse_api(url, platform)
+            if not info.get("ok"):
+                msg = str(info.get("error") or "解析失败")
+                logger.info(f"SHARE695 失败 platform={platform} url={url[:90]} msg={msg}")
+                self.enqueue_for_wechat(talker, f"分享解析失败：{msg}")
+                return
+            play = str(info.get("play") or "").strip()
+            title = str(info.get("title") or "").strip()
+            cover = str(info.get("cover") or "").strip()
+            if not play:
+                self.enqueue_for_wechat(talker, "分享解析失败：没拿到视频地址")
+                return
+            label = {"bili": "B站视频", "douyin": "抖音视频",
+                     "kuaishou": "快手视频"}.get(platform, "视频")
+            clean_title = (_clean_share_title(title)
+                           or _clean_share_title(card_title)
+                           or _clean_share_title(kw_title))
+            # 作者名以分享文案的「【某某的作品】」为准（接口 desc 可能多带一个前缀字母）
+            if clean_title and author:
+                if "@" in clean_title:
+                    clean_title = re.sub(r"@[^\s@]+", "@" + author, clean_title, count=1)
+                else:
+                    clean_title = clean_title + " @" + author
+                clean_title = _clean_share_title(clean_title)
+            head = clean_title or label
+            logger.info(f"SHARE695 解析 ok platform={platform} play={play[:100]} "
+                        f"title={head[:60]!r}")
+            # 先发视频：微信转码+上传要几十秒到几分钟，文字先发会显得「视频半天不来」。
+            # 模块 6.130 起 sendVideo 会一直盯 DB 里这条的 status（2=已发送），
+            # 发完才回报 media_report，所以这里能等它真的出去再发文字。
+            sent = self._bridge_enqueue(talker, play, kind="video")
+            cid = str((sent or {}).get("id") or "")
+            logger.info(f"SHARE695 视频已入队 id={cid} talker={talker} url={play[:100]}，"
+                        f"等发完再发文字")
+            video_ok = self._wait_media_report(cid, 320)
+            logger.info(f"SHARE695 视频发送结果 id={cid} ok={video_ok}")
+            # 文字（标题）在视频之后发，并且引用你那条原消息
+            self.enqueue_for_wechat(talker, head[:200], quote=quote)
+            if cover and getattr(self, "_share_parse_cover", False):
+                try:
+                    self.enqueue_image_for_wechat(talker, cover)
+                except Exception as error:  # noqa: BLE001
+                    logger.info(f"SHARE695 封面入队失败：{error!r}")
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"SHARE695 线程异常：{error!r}")
+
+    def _wait_media_report(self, cid: str, timeout: int = 320) -> Optional[bool]:
+        """等模块把这条视频的最终结果回报过来（ok=True 表示 status=2 已真正发出去）。"""
+        if not cid:
+            return None
+        deadline = time.monotonic() + max(5, int(timeout))
+        while time.monotonic() < deadline:
+            table = getattr(self, "_media_reports", None) or {}
+            hit = table.get(cid)
+            if hit:
+                return bool(hit.get("ok"))
+            time.sleep(1.0)
+        return None
+
+    def _note_media_report(self, cid: str, ok: bool, kind: str, talker: str) -> None:
+        try:
+            table = getattr(self, "_media_reports", None)
+            if not isinstance(table, dict):
+                table = {}
+                self._media_reports = table
+            if cid:
+                table[cid] = {"ok": bool(ok), "kind": kind, "talker": talker,
+                              "ts": time.time()}
+            if len(table) > 40:
+                for old in list(table)[:-40]:
+                    table.pop(old, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _share_http_post(self, url: str, payload: Dict[str, Any],
+                         timeout: int = 15) -> Dict[str, Any]:
+        """POST JSON，超时/异常返回 {}（调用方按解析失败处理）。失败重试 1 次。"""
+        import requests  # noqa: PLC0415
+
+        headers = {"User-Agent": _BROWSER_UA, "Content-Type": "application/json"}
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data
+            except Exception as error:  # noqa: BLE001
+                logger.info(f"SHARE695 POST {url} 第{attempt + 1}次失败：{error!r}")
+                time.sleep(2)
+        return {}
+
+    def _share_parse_dyjx(self, url: str, platform: str) -> Dict[str, Any]:
+        """dyjx 兜底：抖音 / 快手（GET，支持整段口令）。失败返回 {}。"""
+        import requests  # noqa: PLC0415
+
+        tpl = _EP_DYJX_KS if platform == "kuaishou" else _EP_DYJX_DY
+        endpoint = tpl.format(urllib.parse.quote(url, safe=""))
+        for attempt in range(2):
+            try:
+                resp = requests.get(endpoint, headers={"User-Agent": _BROWSER_UA}, timeout=8)
+                data = resp.json()
+                if not isinstance(data, dict):
+                    continue
+                if data.get("msg"):
+                    logger.info(f"SHARE695 dyjx 拒绝：{str(data.get('msg'))[:80]}")
+                    return {}
+                videos = data.get("all_videos") or data.get("videos") or []
+                play = ""
+                if isinstance(videos, list) and videos:
+                    first = videos[0]
+                    play = first if isinstance(first, str) else str(
+                        (first or {}).get("url") or "")
+                if not play:
+                    play = str(data.get("url") or data.get("play") or "")
+                if play:
+                    return {"ok": True, "play": play,
+                            "title": str(data.get("title") or ""),
+                            "cover": str(data.get("cover") or data.get("img") or "")}
+            except Exception as error:  # noqa: BLE001
+                logger.info(f"SHARE695 dyjx 第{attempt + 1}次失败：{error!r}")
+            time.sleep(1)
+        return {}
+
+    def _share_parse_api(self, url: str, platform: str) -> Dict[str, Any]:
+        """
+        695402 优先：B站 `/bilizl`、抖音 `/dyzl`（POST JSON，code 555/666 才算成功）。
+        抖音/快手失败再退回 dyjx；B站额外要求原文里有 BV 号（接口不做输入校验）。
+        """
+        if platform == "bili":
+            # 只有「完整视频链接里却没有 BV 号」才算垃圾输入；
+            # b23.tv / bili2233.cn 这类短链没有 BV，要交给服务端自己解
+            if "bilibili.com/video/" in url.lower() and not _RE_SHARE_BV.search(url):
+                return {"ok": False, "error": "链接里没有 BV 号"}
+            data = self._share_http_post(_EP_695_BILI, {"url": url})
+            code = data.get("code")
+            play = str(data.get("url") or "").strip()
+            if code in (555, 666) and play:
+                return {"ok": True, "play": play,
+                        "title": str(data.get("desc") or ""),
+                        "cover": str(data.get("img") or "")}
+            logger.info(f"SHARE695 bili 返回 code={code!r} 原文={str(data)[:120]}")
+            return {"ok": False, "error": "B站解析失败（服务端异常，稍后再试）"}
+
+        if platform == "douyin":
+            data = self._share_http_post(_EP_695_DY, {"url": url})
+            code = data.get("code")
+            play = str(data.get("url") or "").strip()
+            if code == 666 and play:
+                return {"ok": True, "play": play,
+                        "title": str(data.get("desc") or ""),
+                        "cover": str(data.get("img") or "")}
+            err = {1: "抖音笔记暂不支持解析",
+                   2: "主播未开播"}.get(code, "解析失败（链接可能失效）")
+            logger.info(f"SHARE695 douyin 695402 返回 code={code!r}，退回 dyjx")
+            fb = self._share_parse_dyjx(url, "douyin")
+            return fb if fb.get("ok") else {"ok": False, "error": err}
+
+        fb = self._share_parse_dyjx(url, "kuaishou")
+        return fb if fb.get("ok") else {"ok": False, "error": "快手解析失败"}
 
     def remember_commands(self, commands: List[str]) -> None:
         """模块的 `register_commands` 会把宿主命令菜单递过来，记下来给微信侧查。"""
@@ -3820,6 +4289,27 @@ class WxMovieBot(_PluginBase):
         return any(w in body.lower() for w in ("用sql", "用 sql", "sql查", "sql 查",
                                                "查一下表", "查库", "select ", "数据库查"))
 
+    _RE_SUB = re.compile(
+        r"^\s*(?:帮我)?(?:添加|订阅|下载|入库|追剧|追|加)\s*(?:一下|下|个)?\s*[《]?([^》\s]{2,40})[》]?\s*$")
+    _GREET_ANSWERS = ("在的", "在的，你说", "在的,你说", "你说", "嗯", "好的", "在")
+
+    @classmethod
+    def subscribe_intent(cls, text: str) -> str:
+        """「添加/订阅 某某」→ 返回片名；不是订阅请求返回空。"""
+        body = str(text or "").strip()
+        m = cls._RE_SUB.match(body)
+        if not m:
+            return ""
+        name = m.group(1).strip()
+        if not name or name in ("一下", "下", "吗", "呢"):
+            return ""
+        return name
+
+    @classmethod
+    def is_greeting_answer(cls, text: str) -> bool:
+        t = str(text or "").strip().strip("。.!！~ ")
+        return t in cls._GREET_ANSWERS
+
     def is_summary_task(self, content: str) -> bool:
         """这句话是不是需要拉大量记录的总结类请求（要做很久）。"""
         text = str(content or "")
@@ -4214,6 +4704,16 @@ class WxMovieBot(_PluginBase):
             finally:
                 self._summary_unlock(talker)
         answer = self.answer_with_tools(talker, content, extra_system=extra_system, **kwargs)
+        if self.is_greeting_answer(answer or "") and self.subscribe_intent(content):
+            name = self.subscribe_intent(content)
+            logger.info(f"{self.plugin_name} 订阅请求得到寒暄回复，重试：{name} {answer!r}")
+            answer = self.answer_with_tools(
+                talker, content,
+                extra_system=(extra_system + f"\n重申：立刻为《{name}》创建订阅并回报结果，"
+                              f"只回结果，不要寒暄，不要反问。"), **kwargs)
+            if self.is_greeting_answer(answer or "") or not answer:
+                answer = (f"收到：要订阅《{name}》。这条我没能直接下单，"
+                          f"你回一句「订阅 {name}」我再走订阅命令，或者稍后再试。")
         # 模型可以自己要一条只读 SQL
         sql_rounds = 0
         while answer and sql_rounds < 1:
@@ -6028,6 +6528,9 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "apikey", "summary": "让模块重读配置"},
             {"path": "/wxbridge/ai", "endpoint": self.api_wxbridge_ai,
              "methods": ["GET"], "auth": "apikey", "summary": "查看某会话的 AI 上下文"},
+            {"path": "/wxbridge/share_test", "endpoint": self.api_wxbridge_share_test,
+             "methods": ["GET"], "auth": "apikey",
+             "summary": "分享口令解析自检（不入队、不发微信）"},
             {"path": "/wxbridge/debug", "endpoint": self.api_wxbridge_debug,
              "methods": ["GET"], "auth": "apikey", "summary": "诊断：宿主认不认我们的模块"},
         ]
@@ -6181,6 +6684,7 @@ class WxMovieBot(_PluginBase):
         path = str(data.get("path") or "").strip()
         logger.info(f"{self.plugin_name} 媒体回报 kind={kind} ok={ok} talker={talker} "
                     f"path={path[:80]!r}")
+        self._note_media_report(str(data.get("id") or ""), ok, kind, talker)
         if talker and not ok and (path.startswith("http://") or path.startswith("https://")):
             try:
                 self.enqueue_for_wechat(talker, f"{kind} 没发出去，直链给你：{path}")
@@ -6541,6 +7045,32 @@ class WxMovieBot(_PluginBase):
             return {"success": True, "data": {"version": version}}
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": str(error), "data": {}}
+
+    async def api_wxbridge_share_test(self, url: str = "", text: str = "") -> Dict[str, Any]:
+        """
+        分享解析自检：只调接口、只回解析结果，**不入队也不发微信**。
+
+        ``/wxbridge/share_test?url=https://www.bilibili.com/video/BV1GJ411x7h7``
+        也可以直接给整段口令：``?text=<把微信里那条消息整段贴进来>``
+        """
+        raw = str(text or "").strip() or str(url or "").strip()
+        if not raw:
+            return {"success": False, "message": "缺少 url 或 text"}
+        links = _share_links_of(raw)
+        if not links:
+            return {"success": False,
+                    "message": "没识别出可解析的链接（要抖音/B站/快手分享链接，或 aweme 播放地址）"}
+        target, platform = links[0]
+        try:
+            if platform == "direct":
+                info: Dict[str, Any] = {"ok": True, "play": target, "title": "", "cover": ""}
+            else:
+                info = self._share_parse_api(target, platform)
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"解析异常：{error!r}"}
+        logger.info(f"SHARE695 自检 platform={platform} url={target[:90]} => {info}")
+        return {"success": bool(info.get("ok")), "data": dict(info, platform=platform,
+                                                              url=target)}
 
     def api_wxbridge_debug(self) -> Dict[str, Any]:
         """
@@ -7014,6 +7544,31 @@ class WxMovieBot(_PluginBase):
                                         "不再识别 @ 也不再需要填群昵称。"}}]},
                     ]},
                     {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "share_parse",
+                                "label": "分享口令自动解析（抖音/B站 → 回标题+发视频）"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "share_parse_cover", "label": "顺带把封面图也发出来"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "share_quote",
+                                "label": "标题那条以「引用你原消息」的形式发"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "share_parse_groups",
+                                "label": "只在哪些群生效（wxid@chatroom，逗号分隔；留空=所有群/私聊）",
+                                "placeholder": "12345678@chatroom"}}]},
+                        {"component": "VCol", "props": {"cols": 12}, "content": [
+                            {"component": "VAlert", "props": {
+                                "type": "info", "variant": "tonal", "density": "compact",
+                                "text": "群里发抖音/B站分享（含整段口令）会自动回一条标题 + 一条视频，"
+                                        "不需要 @机器人。解析优先 https://695402.xyz"
+                                        "（B站 /bilizl、抖音 /dyzl），失败退回 dyjx.qdqqd.com"
+                                        "（抖音 / 快手）。同一条链接 10 分钟内只回一次。"}}]},
+                    ]},
+                    {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12}, "content": [
                             {"component": "VAlert", "props": {
                                 "type": "warning", "variant": "tonal", "density": "compact",
@@ -7088,6 +7643,10 @@ class WxMovieBot(_PluginBase):
             "emby_rotate_minutes": 5,
             "emby_group_allow": True,
             "emby_login_url": "",
+            "share_parse": True,
+            "share_parse_cover": False,
+            "share_quote": True,
+            "share_parse_groups": "",
         }
 
     def get_page(self) -> List[dict]:
