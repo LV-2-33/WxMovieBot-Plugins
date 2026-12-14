@@ -779,7 +779,7 @@ class WxBridgeModule(_ModuleBase):
             payload["content"] = quote["title"]
             content = quote["title"].strip()
         msg_id = str(payload.get("msgId") or "").strip()
-        if msg_id and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
+        if msg_id and not payload.get("_replay") and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
             logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
             return None
 
@@ -2356,7 +2356,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.14.96"
+    plugin_version = "3.14.97"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5593,6 +5593,8 @@ class WxMovieBot(_PluginBase):
         if module is None or not payload:
             return
         try:
+            payload = dict(payload)
+            payload["_replay"] = True          # 排队重放：跳过「重复投递」去重
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             module.message_parser(
                 body=body, form={},
