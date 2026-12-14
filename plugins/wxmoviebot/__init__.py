@@ -473,6 +473,7 @@ _AI_SYSTEM_PROMPT = (
     "每条「大小｜做种｜优惠｜画质｜标题」，不同站各挑 1-2 条；"
     "不要出现站点名称，也不要列各站命中数；"
     "字幕只写标题里有的或查到的，否则写「未核实」。"
+    "不要写任何开场说明（例如「以下按…列出」「同大小的两条…仅作补充」），直接列条目。"
 )
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
@@ -506,6 +507,11 @@ _RE_AGENT_STATUS_LINE = re.compile(
     r"[^（()）\n]{0,80}?[）)]\s*$",
     re.M,
 )
+_RE_PREAMBLE = re.compile(
+    r"^[ \t]*(?:以下[^\n]{0,80}(?:列出|资源|按「)|同大小的[^\n]{0,60}补充|"
+    r"下面是[^\n]{0,40}资源|按「[^」]{2,20}」列出)[^\n]*$",
+    re.M)
+
 _RE_AGENT_STATUS_TAIL = re.compile(
     r"[（(]\s*(?:" + _AGENT_STATUS_VERBS + r")[^）)\n]*$"
 )
@@ -2352,7 +2358,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.4"
+    plugin_version = "3.15.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3498,6 +3504,7 @@ class WxMovieBot(_PluginBase):
         raw = str(text or "")
         raw = _RE_AGENT_STATUS_LINE.sub("", raw)
         raw = _RE_AGENT_STATUS_TAIL.sub("", raw)
+        raw = _RE_PREAMBLE.sub("", raw)
         # 模型偶尔把工具标记当正文写出来（[[HISTORY:30]]），一律剥掉
         raw = _RE_HISTORY.sub("", raw)
         raw = re.sub(r"[\[［]{2}\s*HISTORY\s*[:：].*?[\]］]{2}", "", raw, flags=re.I)
