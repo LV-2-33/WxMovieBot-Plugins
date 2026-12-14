@@ -3455,6 +3455,9 @@ class WxMovieBot(_PluginBase):
             status, lines = self._ai_stream(
                 f"http://127.0.0.1:{port}{_AI_WEB_STREAM_PATH}", token, body,
                 self._ai_timeout, on_status=_tool_status, label="网页Agent")
+            if getattr(self, "_ai_log_payload", False):
+                for ln in (lines or [])[:40]:
+                    logger.info(f"网页Agent SSE: {str(ln)[:240]}")
         except Exception as error:  # noqa: BLE001
             self._ai_error = f"web-stream: {error}"
             logger.warning(f"{self.plugin_name} 网页 Agent 请求失败：{error!r}")
@@ -5220,10 +5223,6 @@ class WxMovieBot(_PluginBase):
                     on_tick()
                 except Exception:  # noqa: BLE001
                     pass
-            if text and getattr(self, "_ai_log_payload", False):
-                if getattr(self, "_sse_dbg", 0) < 40:
-                    self._sse_dbg = getattr(self, "_sse_dbg", 0) + 1
-                    logger.info(f"{label} SSE: {text[:240]}")
             if text:
                 lines.append(text)
                 last_at = time.monotonic()
