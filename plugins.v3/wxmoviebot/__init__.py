@@ -2351,7 +2351,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.2"
+    plugin_version = "3.15.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5227,7 +5227,7 @@ class WxMovieBot(_PluginBase):
                     got_content = True
                 if on_status is not None:
                     try:
-                        _notify_status(text, on_status)
+                        on_status(text)          # 原始 SSE 行交给回调自己判类型
                     except Exception:  # noqa: BLE001
                         pass
         return lines
@@ -5243,8 +5243,14 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def _ai_collect(lines: List[str]) -> str:
-        """SSE 行 → 回答文本：取 choices[0].delta.content，兼容 message.content 与裸文本。"""
-        buffer: List[str] = []
+        """SSE 行 → 回答文本（只保留最后一个 assistant 消息的正文）。
+
+        MP 的 /agent/stream 会把同一次请求里的**多个 assistant 消息**都推过来
+        （中间那句「我先读一下缓存…」也是一条 assistant 消息）。这里按
+        「tool / start / 新一轮 thinking(running)」切段，最终只取最后一段，
+        避免把中途话拼进最终答案。
+        """
+        segments: List[List[str]] = [[]]
         seen_full = False
         for line in lines or []:
             text = (line or "").strip()
@@ -5253,37 +5259,46 @@ class WxMovieBot(_PluginBase):
             if text.startswith("data:"):
                 text = text[5:].strip()
             if not text or text == "[DONE]":
-                if text == "[DONE]":
-                    break
                 continue
             if text.startswith(":"):
                 continue
             try:
                 chunk = json.loads(text)
             except (ValueError, TypeError):
-                if not buffer:
-                    buffer.append(text)
                 continue
             if not isinstance(chunk, dict):
                 continue
-            choices = chunk.get("choices")
-            if not isinstance(choices, list):
+            ctype = str(chunk.get("type") or "").lower()
+            if ctype in ("tool", "start") or (
+                    ctype == "thinking" and str(chunk.get("status") or "") == "running"):
+                if segments[-1]:
+                    segments.append([])
                 continue
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                piece = None
-                delta = choice.get("delta")
-                if isinstance(delta, dict):
-                    piece = delta.get("content")
-                if not piece:
-                    message = choice.get("message")
-                    if isinstance(message, dict) and not seen_full:
-                        piece = message.get("content")
-                        seen_full = True
-                if isinstance(piece, str) and piece:
-                    buffer.append(piece)
-        return "".join(buffer)
+            choices = chunk.get("choices")
+            if isinstance(choices, list):
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    piece = None
+                    delta = choice.get("delta")
+                    if isinstance(delta, dict):
+                        piece = delta.get("content")
+                    if not piece:
+                        message = choice.get("message")
+                        if isinstance(message, dict) and not seen_full:
+                            piece = message.get("content")
+                            if piece:
+                                seen_full = True
+                    if piece:
+                        segments[-1].append(str(piece))
+                continue
+            if ctype == "delta" and isinstance(chunk.get("content"), str):
+                segments[-1].append(chunk["content"])
+        for seg in reversed(segments):
+            joined = "".join(seg).strip()
+            if joined:
+                return joined
+        return ""
 
     @classmethod
     def _plain_text(cls, text: str, limit: int = _AI_TEXT_LIMIT) -> str:

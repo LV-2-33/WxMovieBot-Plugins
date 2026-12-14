@@ -1156,7 +1156,9 @@ def test_read_sse_lines_detects_tool_status():
     seen = []
     mod.WxMovieBot._read_sse_lines(FakeResponse(), time.monotonic() + 5,
                                    on_status=seen.append)
-    assert seen == ["（查询了 1 个技能说明）"]
+    # 3.15.3 起回调收到的是原始 SSE 行，由回调自己判类型
+    assert any("查询了 1 个技能说明" in x for x in seen)
+    assert any(x.startswith("data:") for x in seen)
 
 
 def test_ask_ai_records_elapsed_and_chars():
