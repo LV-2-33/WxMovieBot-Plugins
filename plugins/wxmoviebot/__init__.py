@@ -854,7 +854,13 @@ class WxBridgeModule(_ModuleBase):
         content = str(payload.get("content") or "").strip()
         if not talker:
             return None
+        _orig_content = content
         quote = plugin.parse_quote(content) if "<refermsg>" in content.lower() else {}
+        if quote:
+            try:
+                plugin._active_quote_xml[talker] = _orig_content
+            except Exception:  # noqa: BLE001
+                pass
         if quote:
             try:
                 plugin._last_quote = getattr(plugin, "_last_quote", {}) or {}
@@ -2517,7 +2523,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.9"
+    plugin_version = "3.16.10"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2592,6 +2598,7 @@ class WxMovieBot(_PluginBase):
     _active_quoted_file: Dict[str, str] = {}
     _active_quoted_file_xml: Dict[str, str] = {}
     _active_quoted_msg_xml: Dict[str, str] = {}
+    _active_quote_xml: Dict[str, str] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
     _voice_token: str = ""
@@ -5086,7 +5093,8 @@ class WxMovieBot(_PluginBase):
                         if not room:
                             _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
                         else:
-                            self._bridge_enqueue(room, qbody, kind="forwardmsg")
+                            _fwd_xml = str((getattr(self, "_active_quote_xml", {}) or {}).get(talker) or qbody)
+                            self._bridge_enqueue(room, _fwd_xml, kind="forwardmsg")
                             _append("FORWARDQUOTE", f"引用的是微信【{_qkind}】消息，已交给微信官方转发到 {room}")
                             logger.info(f"{self.plugin_name} FORWARDQUOTE 命中【{_qkind}】消息 → "
                                         f"kind=forwardmsg → {room}")
