@@ -322,6 +322,10 @@ except ImportError:  # pragma: no cover
     _EventType = None  # type: ignore[assignment]
 
 
+_RESTART_HOOKED = False
+_BOOT_NOTIFIED_PID = 0
+
+
 def _register_trigger(event_name: str):
     """
     官方写法 ``@eventmanager.register(EventType.X)`` 的安全版。
@@ -2377,7 +2381,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.10"
+    plugin_version = "3.15.11"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2768,6 +2772,90 @@ class WxMovieBot(_PluginBase):
             self.register_module()
         else:
             self.unregister_module()
+
+        self._install_restart_hooks()
+
+    # ---------------------------------------------------------- 重启/启动通知
+    def _restart_notify_targets(self):
+        ts = [t for t in (getattr(self, "_notify_talkers", None) or []) if t]
+        if not ts:
+            ts = [t for t in (getattr(self, "_admin_talkers", None) or []) if t]
+        if not ts:
+            ts = ["filehelper"]
+        return [t for t in ts if str(t).strip()]
+
+    def _send_boot_note(self, text: str) -> None:
+        for t in self._restart_notify_targets():
+            try:
+                self.enqueue_for_wechat(t, text)
+                logger.info(f"{self.plugin_name} 启动/重启通知 → {t}：{text}")
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 启动/重启通知失败：{error!r}")
+
+    def _on_exit_notify(self) -> None:
+        """进程退出（重启/更新）前发一条，并记下 pending 供下次启动用。"""
+        if getattr(self, "_exit_notified", False):
+            return
+        self._exit_notified = True
+        try:
+            self.save_data("restart_pending", int(time.time()))
+        except Exception:  # noqa: BLE001
+            pass
+        self._send_boot_note("🔄 MoviePilot 正在重启/更新，稍等…")
+        # 给模块一点时间把这条拉走（SSE 推送通常 <1s）
+        time.sleep(1.5)
+
+    def _install_restart_hooks(self) -> None:
+        """注册退出通知 + 启动完成通知（每进程只装一次）。"""
+        global _RESTART_HOOKED, _BOOT_NOTIFIED_PID
+        if not getattr(self, "_enabled", False):
+            return
+        try:
+            import atexit
+            import signal
+
+            if not _RESTART_HOOKED:
+                _RESTART_HOOKED = True
+                atexit.register(self._on_exit_notify)
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        old = signal.getsignal(sig)
+
+                        def _handler(signum, frame, _old=old):
+                            try:
+                                self._on_exit_notify()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            if callable(_old):
+                                _old(signum, frame)
+
+                        signal.signal(sig, _handler)
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 安装重启钩子失败：{error!r}")
+
+        pid = os.getpid()
+        if _BOOT_NOTIFIED_PID == pid:
+            return                      # reload 不重复发启动通知
+        _BOOT_NOTIFIED_PID = pid
+        pending = 0
+        try:
+            pending = int(self.get_data("restart_pending") or 0)
+        except (TypeError, ValueError):
+            pending = 0
+        try:
+            self.save_data("restart_pending", 0)
+        except Exception:  # noqa: BLE001
+            pass
+        import datetime
+        now_txt = datetime.datetime.now().strftime("%H:%M:%S")
+        if pending and time.time() - pending < 3600:
+            self._send_boot_note(
+                f"✅ MoviePilot 重启完成（WxMovieBot v{self.plugin_version}，{now_txt}）")
+        else:
+            self._send_boot_note(
+                f"🟢 MoviePilot 已启动（WxMovieBot v{self.plugin_version}，{now_txt}）")
 
     def get_state(self) -> bool:
         return self._enabled
