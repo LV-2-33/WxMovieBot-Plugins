@@ -138,6 +138,29 @@ def _share_card_title(text: str) -> str:
     return ""
 
 
+_RE_QUOTED_XML_MSG = re.compile(
+    r"^\s*(?:<\?xml[^>]*\?>\s*)?<(msg|voicemsg|appmsg|img|videomsg|emoji|location|map|card|voipmsg)\b",
+    re.I | re.S)
+_QUOTED_XML_KIND = {
+    "msg": "消息", "voicemsg": "语音", "appmsg": "卡片/文件/链接", "img": "图片",
+    "videomsg": "视频", "emoji": "表情", "location": "位置", "map": "位置",
+    "card": "名片", "voipmsg": "通话",
+}
+
+
+def _quoted_xml_kind(text: str) -> str:
+    """引用内容如果是微信消息 XML，返回类型中文名；否则空串。"""
+    m = _RE_QUOTED_XML_MSG.match(str(text or ""))
+    if not m:
+        return ""
+    return _QUOTED_XML_KIND.get(m.group(1).lower(), "消息")
+
+
+def _quoted_xml_is_file(text: str) -> bool:
+    raw = str(text or "")
+    return "<appmsg" in raw and bool(re.search(r"<type>\s*6\s*</type>", raw))
+
+
 _FILE_ACK_RE = re.compile(r"收到[「『]([^」』]{1,120})[」』]文件")
 _RE_APPMSG_SUBTYPE = re.compile(r"<type>\s*(\d+)\s*</type>")
 
@@ -855,14 +878,24 @@ class WxBridgeModule(_ModuleBase):
                 except Exception:  # noqa: BLE001
                     pass
             # 直接引用了「文件消息」本身：refermsg 里是文件 appmsg XML
-            _qfinfo = _appmsg_file_info(str(quote.get("content") or "").strip())
+            _qcontent = str(quote.get("content") or "").strip()
+            _qfinfo = _appmsg_file_info(_qcontent)
             if _qfinfo:
                 payload = dict(payload)
                 payload["_quoted_file"] = _qfinfo["name"]
-                payload["_quoted_file_xml"] = str(quote.get("content") or "")
+                payload["_quoted_file_xml"] = _qcontent
                 try:
                     plugin._active_quoted_file[talker] = _qfinfo["name"]
                     plugin._active_quoted_file_xml[talker] = payload["_quoted_file_xml"]
+                except Exception:  # noqa: BLE001
+                    pass
+            elif _quoted_xml_kind(_qcontent):
+                # 引用了微信原始消息（语音/图片/视频/卡片/文本 XML…）→ 通用转发对象
+                payload = dict(payload)
+                payload["_quoted_msg_xml"] = _qcontent
+                payload["_quoted_msg_kind"] = _quoted_xml_kind(_qcontent)
+                try:
+                    plugin._active_quoted_msg_xml[talker] = _qcontent
                 except Exception:  # noqa: BLE001
                     pass
         msg_id = str(payload.get("msgId") or "").strip()
@@ -1052,6 +1085,13 @@ class WxBridgeModule(_ModuleBase):
                 identity_extra = identity_extra + (
                     f"\n用户引用的是你的文件回执，对应文件：《{_qfile}》。"
                     f"（{_extra}）这是用户要下发的「文件转发/转语音」任务对象。")
+        _qmsg = str(payload.get("_quoted_msg_xml") or "").strip()
+        if _qmsg:
+            _qkind = str(payload.get("_quoted_msg_kind") or "消息")
+            identity_extra = identity_extra + (
+                f"\n用户引用了一条微信【{_qkind}】消息（原始 XML 在系统手里）。"
+                f"要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]] 即可，"
+                f"系统会走微信官方转发；不要把 XML 原文放进回复，也不要手写内容。")
         # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
         identity_extra = identity_extra + (
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -1068,7 +1108,8 @@ class WxBridgeModule(_ModuleBase):
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
             "· [[SENDTEXT:目标会话#文本]]  管理员：给别的群/私聊发文本（目标可写群id或群名）\n"
             "· [[SENDVOICE:目标会话#路径或URL]]  管理员：给指定群发语音\n"
-            "· [[FORWARDQUOTE:目标会话]]  管理员：把本条引用的消息转发到目标会话\n"
+            "· [[FORWARDQUOTE:目标会话]]  管理员：把本条引用的微信消息原样转发到目标会话"
+            "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
             "· [[HISTORYOF:目标会话#N]]  管理员：拉目标群最近 N 条记录\n"
             "· [[SUMMARYOF:目标会话#天数]]  管理员：总结目标群最近 N 天聊天\n"
             "· [[FORWARDFILE:目标会话]]  管理员：把（引用的）最近收到的文件原样转发到目标会话\n"
@@ -2476,7 +2517,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.8"
+    plugin_version = "3.16.9"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2550,6 +2591,7 @@ class WxMovieBot(_PluginBase):
     _received_files: Dict[str, Dict[str, Any]] = {}
     _active_quoted_file: Dict[str, str] = {}
     _active_quoted_file_xml: Dict[str, str] = {}
+    _active_quoted_msg_xml: Dict[str, str] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
     _voice_token: str = ""
@@ -5027,6 +5069,7 @@ class WxMovieBot(_PluginBase):
                     q = dict((getattr(self, "_last_quote", {}) or {}).get(talker) or {})
                     qbody = str(q.get("content") or q.get("title") or "").strip()
                     _qfi = _appmsg_file_info(qbody) if "<appmsg" in qbody else None
+                    _qkind = _quoted_xml_kind(qbody)
                     if not self.is_admin_context(talker):
                         _append("FORWARDQUOTE", "只有管理员能转发引用消息（忽略）")
                     elif _qfi and qbody:
@@ -5038,6 +5081,15 @@ class WxMovieBot(_PluginBase):
                             _append("FORWARDQUOTE", f"引用的是文件《{_qfi.get('name')}》，已按文件转发到 {room}")
                             logger.info(f"{self.plugin_name} FORWARDQUOTE 命中文件引用 → 按文件转发 "
                                         f"《{_qfi.get('name')}》→ {room}")
+                    elif _qkind and qbody:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, qbody, kind="forwardmsg")
+                            _append("FORWARDQUOTE", f"引用的是微信【{_qkind}】消息，已交给微信官方转发到 {room}")
+                            logger.info(f"{self.plugin_name} FORWARDQUOTE 命中【{_qkind}】消息 → "
+                                        f"kind=forwardmsg → {room}")
                     elif not qbody:
                         _append("FORWARDQUOTE", "本条消息没有引用内容可转发")
                     else:
