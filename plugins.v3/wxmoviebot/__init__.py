@@ -2400,7 +2400,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.3"
+    plugin_version = "3.16.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3605,10 +3605,17 @@ class WxMovieBot(_PluginBase):
 
         def _tool_status(raw: str) -> None:
             text = str(raw or "").strip()
-            if not text.startswith("data:"):
+            if text.startswith("data:"):
+                text = text[5:].strip()
+            if not text or text == "[DONE]":
+                return
+            if not text.startswith("{"):
+                # 纯进度文字（OpenAI choices 过滤出来的「（查询了…）」）
+                if any(k in text for k in ("（查询", "（执行", "(查询", "(执行")):
+                    self.note_ai_tool_event(text)
                 return
             try:
-                event = json.loads(text[5:].strip())
+                event = json.loads(text)
             except (ValueError, TypeError):
                 return
             if not isinstance(event, dict):
@@ -3732,6 +3739,7 @@ class WxMovieBot(_PluginBase):
         with self._progress_lock():
             old = dict(self._ai_progress_ctx or {})
             leftover = str(old.get("cmd_id") or "")
+            leftover_talker = str(old.get("talker") or "")
             self._ai_progress_ctx = {
                 "talker": talker, "is_group": bool(is_group), "at_hit": bool(at_hit),
                 "last_at": 0.0, "cmd_id": "", "count": 0,
@@ -3739,7 +3747,7 @@ class WxMovieBot(_PluginBase):
         if leftover:
             # 上一轮的 🛠 没被撤掉（超时/被下一条覆盖）：新一轮开始时补撤
             try:
-                self._recall_progress(leftover)
+                self._recall_progress(leftover, leftover_talker)
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 补撤残留工具进度失败：{error!r}")
 
@@ -3751,7 +3759,7 @@ class WxMovieBot(_PluginBase):
             return False
         cids.pop(talker, None)
         try:
-            ok = self.recall_cmd(cid, timeout=3.0)
+            ok = self.recall_cmd(cid, timeout=3.0, talker_hint=talker)
             logger.info(f"{self.plugin_name} 撤回进度消息 {cid} ok={ok}")
             return ok
         except Exception as error:  # noqa: BLE001
@@ -3765,7 +3773,7 @@ class WxMovieBot(_PluginBase):
             self._ai_progress_ctx = {}
         message_id = str(ctx.get("cmd_id") or "")
         if message_id:
-            self._recall_progress(message_id)
+            self._recall_progress(message_id, str(ctx.get("talker") or ""))
         try:
             talker = str(ctx.get("talker") or "")
             if talker:
@@ -3773,13 +3781,13 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
 
-    def _recall_progress(self, cmd_id: str) -> None:
+    def _recall_progress(self, cmd_id: str, talker: str = "") -> None:
         """撤回工具进度：失败重试一次，并把结果落日志（之前只打 cmdId，看不出成败）。"""
         if not cmd_id:
             return
         for attempt in (1, 2):
             try:
-                ok = self.recall_cmd(cmd_id, timeout=3.0)
+                ok = self.recall_cmd(cmd_id, timeout=3.0, talker_hint=talker)
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 撤回工具进度异常（第{attempt}次）：{error!r}")
                 ok = False
@@ -3810,7 +3818,7 @@ class WxMovieBot(_PluginBase):
         if count >= _TOOL_PROGRESS_MAX:
             return
         if previous:
-            self._recall_progress(previous)      # 下一条来了才撤上一条，不按时间
+            self._recall_progress(previous, talker)      # 下一条来了才撤上一条，不按时间
         message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
         if not message_id:
             return
@@ -5758,7 +5766,22 @@ class WxMovieBot(_PluginBase):
                     got_content = True
                 if on_status is not None:
                     try:
-                        on_status(text)          # 原始 SSE 行交给回调自己判类型
+                        # ① OpenAI 风格 choices 里的「（查询了…）（执行了…）」进度片段
+                        _notify_status(text, on_status)
+                        # ② MP /agent/stream 的 type 事件（tool/thinking/delta/start）
+                        # 原样交给回调（_tool_status 自己判类型）；OpenAI 分块带 choices，不重复给
+                        probe = text.strip()
+                        if probe.startswith("data:"):
+                            probe = probe[5:].strip()
+                        ev = None
+                        if probe and probe != "[DONE]":
+                            try:
+                                ev = json.loads(probe)
+                            except (ValueError, TypeError):
+                                ev = None
+                        if isinstance(ev, dict) and not ev.get("choices") \
+                                and str(ev.get("type") or "").strip():
+                            on_status(text)
                     except Exception:  # noqa: BLE001
                         pass
         return lines
@@ -6280,7 +6303,7 @@ class WxMovieBot(_PluginBase):
                 return 0
             time.sleep(0.1)
 
-    def recall_cmd(self, cmd_id: str, timeout: float = 2.0) -> bool:
+    def recall_cmd(self, cmd_id: str, timeout: float = 2.0, talker_hint: str = "") -> bool:
         """按 command id 撤回对应消息（用于进度提示）。"""
         if not cmd_id:
             return False
@@ -6290,6 +6313,8 @@ class WxMovieBot(_PluginBase):
             if isinstance(item, dict) and item.get("cmdId") == cmd_id:
                 talker = str(item.get("talker") or "")
                 break
+        if not talker:
+            talker = str(talker_hint or "")      # selfMsgs 里没带 talker 时用调用方已知会话
         mid = self.cmd_msg_id(cmd_id, timeout)
         if not talker or mid <= 0:
             logger.info(f"进度撤回跳过：cmdId={cmd_id} talker={talker!r} msgId={mid}")
