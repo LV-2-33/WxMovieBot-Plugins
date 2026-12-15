@@ -2400,7 +2400,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.0"
+    plugin_version = "3.16.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2468,7 +2468,6 @@ class WxMovieBot(_PluginBase):
     # 管理员单独通知：开关 / 类型（空=全部）/ 落点（空=管理员会话）
     _admin_notify_enabled: bool = False
     _admin_notify_types: List[str] = []
-    _admin_notify_talkers: List[str] = []
     # 最近一次入站引用（「引用的消息转发到别的群」用）
     _last_quote: Dict[str, Dict[str, Any]] = {}
     # 通知里是否去掉链接（入库/下载通知常带 ?#/history 这种详情页，微信里没用）
@@ -2568,8 +2567,6 @@ class WxMovieBot(_PluginBase):
         self._admin_ai_channel = _aac if _aac in ("openai", "web") else ""
         self._admin_notify_enabled = self._as_bool(cfg.get("admin_notify_enabled"), False)
         self._admin_notify_types = self._as_types(cfg.get("admin_notify_types"))
-        _ant = self._as_types(str(cfg.get("admin_notify_talkers") or ""))
-        self._admin_notify_talkers = [t for t in _ant if _RE_WECHAT_TALKER.match(t)]
         # 分享口令解析：抖音 / B站 分享链接 → 标题 + 视频
         self._share_parse = self._as_bool(cfg.get("share_parse"), True)
         self._share_parse_cover = self._as_bool(cfg.get("share_parse_cover"), False)
@@ -3167,13 +3164,9 @@ class WxMovieBot(_PluginBase):
         return self._type_selected(self._admin_notify_types, mtype)
 
     def admin_notify_targets(self) -> List[str]:
-        """管理员通知落点：admin_notify_talkers → admin_talkers → filehelper。"""
-        ts = [t for t in (self._admin_notify_talkers or []) if t]
-        if not ts:
-            ts = [t for t in (self._admin_talkers or []) if t]
-        if not ts:
-            ts = ["filehelper"]
-        return ts
+        """管理员通知落点：直接用现有的「管理员会话」admin_talkers（没配则 filehelper）。"""
+        ts = [t for t in (self._admin_talkers or []) if t]
+        return ts or ["filehelper"]
 
     def verify_channel_token(self, token: Any) -> bool:
         """入站请求的渠道令牌校验（独立密钥，不是宿主 API_TOKEN；恒时比较）。"""
@@ -7680,11 +7673,7 @@ class WxMovieBot(_PluginBase):
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "admin_notify_enabled",
-                                "label": "管理员单独通知（额外发）"}},
-                            {"component": "VTextField", "props": {
-                                "model": "admin_notify_talkers",
-                                "label": "管理员通知会话（逗号分隔，空=管理员会话）",
-                                "placeholder": "wxid_…"}}]},
+                                "label": "管理员单独通知（追加发到上面「管理员会话」）"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VSelect", "props": {
                                 "model": "admin_notify_types",
@@ -7867,7 +7856,6 @@ class WxMovieBot(_PluginBase):
             "notify_types": [],
             "admin_ai_channel": "",
             "admin_notify_enabled": False,
-            "admin_notify_talkers": "",
             "admin_notify_types": [],
             "ingress_skip": list(_INGRESS_DEFAULT),
             "mirror_guard": True,
