@@ -70,6 +70,14 @@ _RE_GROUP_TOOL = re.compile(r"\[\[\s*GROUP\s*(?:[:：]\s*)?(\d{1,4})?\s*\]\]", r
 _RE_STATS_TOOL = re.compile(r"\[\[\s*STATS\s*[:：]?\s*(\d{1,4})?\s*\]\]", re.I)
 _RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]", re.I)
 _RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
+_RE_ANY_TOOL = re.compile(
+    r"\[\[\s*(?:HISTORY|SQL|STATS|RESOLVE|ROOMNAMES|MEMBER|GROUP|VIDEO|IMAGE|VOICE|"
+    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF)\b", re.I)
+_RE_SENDTEXT_TOOL = re.compile(r"\[\[\s*SENDTEXT\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,2000}?)\s*\]\]", re.I | re.S)
+_RE_SENDVOICE_TOOL = re.compile(r"\[\[\s*SENDVOICE\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,300}?)\s*\]\]", re.I)
+_RE_FORWARDQ_TOOL = re.compile(r"\[\[\s*FORWARDQUOTE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
+_RE_HISTORYOF_TOOL = re.compile(r"\[\[\s*HISTORYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,3}))?\s*\]\]", re.I)
+_RE_SUMMARYOF_TOOL = re.compile(r"\[\[\s*SUMMARYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 # ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
@@ -797,6 +805,12 @@ class WxBridgeModule(_ModuleBase):
         if not talker:
             return None
         quote = plugin.parse_quote(content) if "<refermsg>" in content.lower() else {}
+        if quote:
+            try:
+                plugin._last_quote = getattr(plugin, "_last_quote", {}) or {}
+                plugin._last_quote[talker] = dict(quote)
+            except Exception:  # noqa: BLE001
+                pass
         if quote and quote.get("title"):
             # 引用消息的 M1 是整段 XML，本轮真正说的话在 <title> 里
             payload = dict(payload)
@@ -978,6 +992,11 @@ class WxBridgeModule(_ModuleBase):
             "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
             "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
+            "· [[SENDTEXT:目标会话#文本]]  管理员：给别的群/私聊发文本（目标可写群id或群名）\n"
+            "· [[SENDVOICE:目标会话#路径或URL]]  管理员：给指定群发语音\n"
+            "· [[FORWARDQUOTE:目标会话]]  管理员：把本条引用的消息转发到目标会话\n"
+            "· [[HISTORYOF:目标会话#N]]  管理员：拉目标群最近 N 条记录\n"
+            "· [[SUMMARYOF:目标会话#天数]]  管理员：总结目标群最近 N 天聊天\n"
             "最终回答里不要保留这些标记。")
         seq = plugin.begin_turn(talker)
         turn_lock = plugin.talker_lock(talker)
@@ -2381,7 +2400,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.11"
+    plugin_version = "3.16.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2444,6 +2463,14 @@ class WxMovieBot(_PluginBase):
     _notify_talkers: List[str] = ["filehelper"]
     # 允许推到微信的通知类型（枚举名，空 = 全部）
     _notify_types: List[str] = []
+    # 管理员专属：走单独 AI 通道（"" = 与普通相同；openai / web）
+    _admin_ai_channel: str = ""
+    # 管理员单独通知：开关 / 类型（空=全部）/ 落点（空=管理员会话）
+    _admin_notify_enabled: bool = False
+    _admin_notify_types: List[str] = []
+    _admin_notify_talkers: List[str] = []
+    # 最近一次入站引用（「引用的消息转发到别的群」用）
+    _last_quote: Dict[str, Dict[str, Any]] = {}
     # 通知里是否去掉链接（入库/下载通知常带 ?#/history 这种详情页，微信里没用）
     _notify_strip_link: bool = True
     # 通知里的配图（海报）是否一起发到微信
@@ -2536,6 +2563,13 @@ class WxMovieBot(_PluginBase):
             ["filehelper"] if not raw_targets else []
         )
         self._notify_types = self._as_types(cfg.get("notify_types"))
+        # 管理员专属 AI 通道 / 管理员单独通知
+        _aac = str(cfg.get("admin_ai_channel") or "").strip().lower()
+        self._admin_ai_channel = _aac if _aac in ("openai", "web") else ""
+        self._admin_notify_enabled = self._as_bool(cfg.get("admin_notify_enabled"), False)
+        self._admin_notify_types = self._as_types(cfg.get("admin_notify_types"))
+        _ant = self._as_types(str(cfg.get("admin_notify_talkers") or ""))
+        self._admin_notify_talkers = [t for t in _ant if _RE_WECHAT_TALKER.match(t)]
         # 分享口令解析：抖音 / B站 分享链接 → 标题 + 视频
         self._share_parse = self._as_bool(cfg.get("share_parse"), True)
         self._share_parse_cover = self._as_bool(cfg.get("share_parse_cover"), False)
@@ -3097,7 +3131,9 @@ class WxMovieBot(_PluginBase):
         注意：只作用于「系统通知 → 微信」这条兜底路径，会话内的回复（带微信 talker）
         不经过这里。
         """
-        selected = self._notify_types
+        return self._type_selected(self._notify_types, mtype)
+
+    def _type_selected(self, selected: List[str], mtype: Any) -> bool:
         if not selected or mtype is None:
             return True
 
@@ -3125,6 +3161,19 @@ class WxMovieBot(_PluginBase):
         return any(
             str(item).strip().lower() in lowered for item in selected if str(item).strip()
         )
+
+    def allow_admin_notify_type(self, mtype: Any) -> bool:
+        """管理员额外通知的类型过滤（空=全部）。"""
+        return self._type_selected(self._admin_notify_types, mtype)
+
+    def admin_notify_targets(self) -> List[str]:
+        """管理员通知落点：admin_notify_talkers → admin_talkers → filehelper。"""
+        ts = [t for t in (self._admin_notify_talkers or []) if t]
+        if not ts:
+            ts = [t for t in (self._admin_talkers or []) if t]
+        if not ts:
+            ts = ["filehelper"]
+        return ts
 
     def verify_channel_token(self, token: Any) -> bool:
         """入站请求的渠道令牌校验（独立密钥，不是宿主 API_TOKEN；恒时比较）。"""
@@ -4503,6 +4552,48 @@ class WxMovieBot(_PluginBase):
         return answer or None
 
 
+    def _admin_sender_of(self, talker: str) -> str:
+        snd = (getattr(self, "_last_sender", {}) or {}).get(talker)
+        if isinstance(snd, (list, tuple)) and snd:
+            return str(snd[0] or "")
+        return ""
+
+    def is_admin_context(self, talker: str) -> bool:
+        """当前这条消息是否管理员（按会话或发送者 wxid 判定）。"""
+        try:
+            return bool(self.is_admin_talker(str(talker or ""), self._admin_sender_of(talker)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def resolve_room_talker(self, target: str) -> str:
+        """目标会话：可写 xxx@chatroom / wxid_xxx，也可写群名称或私聊昵称。"""
+        t = str(target or "").strip()
+        if not t:
+            return ""
+        if _RE_WECHAT_TALKER.match(t):
+            return t
+        try:
+            res = self.run_sql_sync(
+                "SELECT chatroomname, displayname, chatroomnick FROM chatroom", 10)
+            rows = (((res or {}).get("result") or {}).get("rows") or [])
+            for r in rows:
+                if len(r) < 3:
+                    continue
+                for v in (r[1], r[2]):
+                    v = str(v or "").strip()
+                    if v and (v == t or t in v or v in t):
+                        return str(r[0] or "")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 解析群名失败：{error!r}")
+        try:
+            for _room, hit in (getattr(self, "_roomnames", {}) or {}).items():
+                for wxid, nm in ((hit or {}).get("names") or {}).items():
+                    if str(nm or "").strip() == t:
+                        return str(wxid)
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     def answer_with_tools(self, talker: str, content: str, extra_system: str = "",
                           rounds: int = 4, **kwargs: Any) -> Optional[str]:
         """主对话：允许 AI 用 6 种数据工具（SQL/统计/名单/解析/成员全量/整群全量）。"""
@@ -4511,10 +4602,16 @@ class WxMovieBot(_PluginBase):
                 "resolve": 0, "names": 0}
         answer: Optional[str] = None
         preview = ""
+        pending = ""
         for _ in range(max(1, rounds) + 1):
-            answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
-            text = str(answer or "")
+            if pending:
+                answer = pending
+                text = pending
+            else:
+                answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
+                text = str(answer or "")
             handled = False
+            m = None
 
             def _append(tag: str, body: str) -> None:
                 nonlocal system
@@ -4634,15 +4731,132 @@ class WxMovieBot(_PluginBase):
                     _append("HISTORY", body)
                     handled = True
             if not handled:
+                m = _RE_SENDTEXT_TOOL.search(text)
+                if m and used.get("sendtext", 0) < 2:
+                    used["sendtext"] = used.get("sendtext", 0) + 1
+                    tgt, body = m.group(1).strip(), m.group(2).strip()
+                    if not self.is_admin_context(talker):
+                        _append("SENDTEXT", "只有管理员能把消息发到别的会话（忽略）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("SENDTEXT", f"找不到目标会话：{tgt}")
+                        else:
+                            self.enqueue_for_wechat(room, body)
+                            _append("SENDTEXT", f"已发到 {room}：{body[:40]}")
+                            logger.info(f"{self.plugin_name} 工具 SENDTEXT：{talker} → {room} "
+                                        f"{body[:40]!r}")
+                    handled = True
+            if not handled:
+                m = _RE_SENDVOICE_TOOL.search(text)
+                if m and used.get("sendvoice", 0) < 2:
+                    used["sendvoice"] = used.get("sendvoice", 0) + 1
+                    tgt, vp = m.group(1).strip(), m.group(2).strip()
+                    if not self.is_admin_context(talker):
+                        _append("SENDVOICE", "只有管理员能给别的会话发语音（忽略）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("SENDVOICE", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, vp, kind="voice")
+                            _append("SENDVOICE", f"已提交给 {room}：{vp[:100]}")
+                            logger.info(f"{self.plugin_name} 工具 SENDVOICE：{talker} → {room} {vp[:100]}")
+                    handled = True
+            if not handled:
+                m = _RE_FORWARDQ_TOOL.search(text)
+                if m and used.get("forwardquote", 0) < 1:
+                    used["forwardquote"] = used.get("forwardquote", 0) + 1
+                    tgt = m.group(1).strip()
+                    q = dict((getattr(self, "_last_quote", {}) or {}).get(talker) or {})
+                    qbody = str(q.get("content") or q.get("title") or "").strip()
+                    if not self.is_admin_context(talker):
+                        _append("FORWARDQUOTE", "只有管理员能转发引用消息（忽略）")
+                    elif not qbody:
+                        _append("FORWARDQUOTE", "本条消息没有引用内容可转发")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
+                        else:
+                            prefix = "【转发】"
+                            if q.get("display") or q.get("sender"):
+                                prefix += f"{q.get('display') or q.get('sender')}："
+                            self.enqueue_for_wechat(room, prefix + qbody[:500])
+                            _append("FORWARDQUOTE", f"已将引用内容转发到 {room}")
+                            logger.info(f"{self.plugin_name} 工具 FORWARDQUOTE：{talker} → {room} "
+                                        f"{qbody[:40]!r}")
+                    handled = True
+            if not handled:
+                m = _RE_HISTORYOF_TOOL.search(text)
+                if m and used.get("historyof", 0) < 2:
+                    used["historyof"] = used.get("historyof", 0) + 1
+                    tgt = m.group(1).strip()
+                    n = max(1, min(int(m.group(2) or 50), 200))
+                    if not self.is_admin_context(talker):
+                        _append("HISTORYOF", "只有管理员能拉别的会话的记录（忽略）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("HISTORYOF", f"找不到目标会话：{tgt}")
+                        else:
+                            rows = self.fetch_history_sync(room, n, wait=15)
+                            body = "\n".join(self.format_history_lines(rows, 120))[:6000] or "（没读到记录）"
+                            _append("HISTORYOF", f"{room} 最近 {len(rows)} 条：\n{body}")
+                            logger.info(f"{self.plugin_name} 工具 HISTORYOF：{room} {len(rows)} 条")
+                    handled = True
+            if not handled:
+                m = _RE_SUMMARYOF_TOOL.search(text)
+                if m and used.get("summaryof", 0) < 1:
+                    used["summaryof"] = used.get("summaryof", 0) + 1
+                    tgt = m.group(1).strip()
+                    days = max(1, min(int(m.group(2) or 7), 3650))
+                    if not self.is_admin_context(talker):
+                        _append("SUMMARYOF", "只有管理员能总结别的会话（忽略）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("SUMMARYOF", f"找不到目标会话：{tgt}")
+                        else:
+                            ans = self.summarize_period(room, days=days) or "（总结失败）"
+                            _append("SUMMARYOF", f"{room} 最近 {days} 天总结：\n{ans}")
+                            logger.info(f"{self.plugin_name} 工具 SUMMARYOF：{room} {days}天")
+                    handled = True
+            if handled:
+                # 一条回答里可能有多个标记：已处理一个后，把剩下的标记下一轮直接处理，不重复问模型
+                try:
+                    rest = text.replace(m.group(0), "", 1).strip() if m else ""
+                except Exception:  # noqa: BLE001
+                    rest = ""
+                pending = rest if (rest and _RE_ANY_TOOL.search(rest)) else ""
+                continue
+            if not handled:
                 break
+        if answer and not pending:
+            answer = self._to_answer_text(answer)
+        elif pending:
+            answer = self._to_answer_text(pending)
         if answer:
             cleaned = str(answer)
             for rx in (_RE_SQL, _RE_HISTORY, _RE_MEMBER_TOOL, _RE_GROUP_TOOL,
                        _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL,
-                       _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL):
+                       _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
+                       _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
+                       _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL):
                 cleaned = rx.sub("", cleaned)
             answer = cleaned.strip() or None
         return answer
+
+    @staticmethod
+    def _to_answer_text(answer: Any) -> Optional[str]:
+        cleaned = str(answer or "")
+        for rx in (_RE_SQL, _RE_HISTORY, _RE_MEMBER_TOOL, _RE_GROUP_TOOL,
+                   _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL,
+                   _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
+                   _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
+                   _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL):
+            cleaned = rx.sub("", cleaned)
+        return cleaned.strip() or None
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
@@ -4842,6 +5056,21 @@ class WxMovieBot(_PluginBase):
                 return list(hit.get("messages") or [])
         return []
 
+    def ai_channel_for(self, talker: str) -> str:
+        """管理员会话可单独走 openai（配置 admin_ai_channel），其余走 ai_channel。"""
+        ac = str(getattr(self, "_admin_ai_channel", "") or "").strip().lower()
+        if ac in ("openai", "web"):
+            try:
+                sender = ""
+                snd = (getattr(self, "_last_sender", {}) or {}).get(talker)
+                if snd:
+                    sender = str(snd[0] or "")
+                if self.is_admin_talker(str(talker or ""), sender):
+                    return ac
+            except Exception:  # noqa: BLE001
+                pass
+        return str(getattr(self, "_ai_channel", "") or "openai")
+
     def ask_ai(self, talker: str, content: str, extra_system: str = "",
                progress_cb: Any = None, _retry: bool = False,
                _session_suffix: str = "", on_tick: Any = None,
@@ -4852,7 +5081,7 @@ class WxMovieBot(_PluginBase):
             return None
 
         base = _AI_SYSTEM_PROMPT if base_system else ""
-        mode = str(channel or self._ai_channel or "openai").strip().lower()
+        mode = str(channel or self.ai_channel_for(talker) or "openai").strip().lower()
         if mode == "web":
             return self._ask_ai_web(talker, content, extra_system,
                                     base_system=base)
@@ -6362,15 +6591,24 @@ class WxMovieBot(_PluginBase):
 
             if userid and _RE_WECHAT_TALKER.match(userid):
                 talkers = [userid]
-            elif not userid and self._notify_enabled and self._notify_talkers:
+            elif not userid:
                 mtype = data.get("type") or data.get("mtype")
-                if not self.allow_notify_type(mtype):
-                    logger.info(
-                        f"{self.plugin_name} 通知类型未勾选，跳过："
-                        f"{getattr(mtype, 'value', mtype)!r}"
-                    )
+                talkers = []
+                if self._notify_enabled and self._notify_talkers:
+                    if self.allow_notify_type(mtype):
+                        talkers.extend(self.notify_talkers())
+                    else:
+                        logger.info(
+                            f"{self.plugin_name} 通知类型未勾选，跳过："
+                            f"{getattr(mtype, 'value', mtype)!r}"
+                        )
+                if getattr(self, "_admin_notify_enabled", False) \
+                        and self.allow_admin_notify_type(mtype):
+                    for t in self.admin_notify_targets():
+                        if t not in talkers:
+                            talkers.append(t)
+                if not talkers:
                     return
-                talkers = self.notify_talkers()
             else:
                 return
 
@@ -7432,6 +7670,32 @@ class WxMovieBot(_PluginBase):
                     ]},
                     {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "admin_ai_channel",
+                                "label": "管理员会话 AI 通道（单独）",
+                                "items": [
+                                    {"title": "同普通（不单独）", "value": ""},
+                                    {"title": "openai（系统级）", "value": "openai"},
+                                    {"title": "web（网页账号）", "value": "web"}]}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "admin_notify_enabled",
+                                "label": "管理员单独通知（额外发）"}},
+                            {"component": "VTextField", "props": {
+                                "model": "admin_notify_talkers",
+                                "label": "管理员通知会话（逗号分隔，空=管理员会话）",
+                                "placeholder": "wxid_…"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSelect", "props": {
+                                "model": "admin_notify_types",
+                                "label": "管理员通知类型（不选 = 全部）",
+                                "multiple": True,
+                                "chips": True,
+                                "clearable": True,
+                                "items": self._notify_type_options()}}]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
                                 "model": "notice_dedupe_seconds",
                                 "label": "同一条通知去重窗口（秒，0=关）",
@@ -7601,6 +7865,10 @@ class WxMovieBot(_PluginBase):
             "ai_server_session": True,
             "notify_talker": "filehelper",
             "notify_types": [],
+            "admin_ai_channel": "",
+            "admin_notify_enabled": False,
+            "admin_notify_talkers": "",
+            "admin_notify_types": [],
             "ingress_skip": list(_INGRESS_DEFAULT),
             "mirror_guard": True,
             "order_guard": True,
