@@ -2400,7 +2400,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.2"
+    plugin_version = "3.16.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2470,6 +2470,11 @@ class WxMovieBot(_PluginBase):
     _admin_notify_types: List[str] = []
     # 最近一次入站引用（「引用的消息转发到别的群」用）
     _last_quote: Dict[str, Dict[str, Any]] = {}
+    # 语音转码：临时文件 → HTTP 提供给手机模块下载
+    _voice_files: Dict[str, Dict[str, Any]] = {}
+    _voice_token: str = ""
+    _bridge_public_base: str = ""
+    _ffmpeg_encoders: str = ""
     # 通知里是否去掉链接（入库/下载通知常带 ?#/history 这种详情页，微信里没用）
     _notify_strip_link: bool = True
     # 通知里的配图（海报）是否一起发到微信
@@ -4553,6 +4558,156 @@ class WxMovieBot(_PluginBase):
         return answer or None
 
 
+    # ---------------------------------------------------------- 语音格式转码
+    _VOICE_MAGICS = (("#!SILK_V3", "silk"), ("#!AMR", "amr"), ("#!OPUS_RAW_V1", "opus"))
+
+    @classmethod
+    def voice_format_of(cls, path: str) -> str:
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(16)
+        except Exception:  # noqa: BLE001
+            return ""
+        for magic, fmt in cls._VOICE_MAGICS:
+            if head.startswith(magic.encode()):
+                return fmt
+        return ""
+
+    def _voice_serve(self, path: str) -> str:
+        """把转码好的语音登记成 HTTP 链接，手机模块下载后再按 SILK/AMR 发送。"""
+        base = str(getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+        if not base or not os.path.isfile(path):
+            return ""
+        now = time.time()
+        files = getattr(self, "_voice_files", None)
+        if not isinstance(files, dict):
+            files = {}
+        for k, item in list(files.items()):
+            if not isinstance(item, dict) or now - float(item.get("at") or 0) > 3600:
+                files.pop(k, None)
+        key = secrets.token_urlsafe(9)
+        files[key] = {"path": path, "at": now}
+        self._voice_files = files
+        token, _port = self._host_credential()
+        query = f"key={key}"
+        if token:
+            query += f"&apikey={token}"
+        url = f"{base}/api/v1/plugin/WxMovieBot/wxbridge/voice_get?{query}"
+        logger.info(f"{self.plugin_name} 语音转码就绪：{os.path.basename(path)} "
+                    f"({os.path.getsize(path)}B) → {url[:110]}")
+        return url
+
+    def _voice_transcode(self, local: str, vdir: str) -> str:
+        """把任意音频转成微信可发的 SILK（优先）或 AMR-NB，失败返回空。"""
+        import hashlib
+        import shutil
+        import subprocess
+
+        ffmpeg = shutil.which("ffmpeg")
+        encoders = ""
+        if ffmpeg:
+            try:
+                if not getattr(self, "_ffmpeg_encoders", ""):
+                    out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                                         capture_output=True, timeout=10, check=False)
+                    self._ffmpeg_encoders = (out.stdout or b"").decode("utf-8", "ignore")
+                encoders = self._ffmpeg_encoders
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} ffmpeg 探测失败：{error!r}")
+        base = os.path.join(vdir, "enc_" + hashlib.md5(local.encode("utf-8")).hexdigest()[:10])
+
+        def _run(cmd: List[str]) -> bool:
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=90, check=False)
+                if r.returncode != 0:
+                    logger.warning(f"{self.plugin_name} 转码命令失败 rc={r.returncode} "
+                                   f"{(r.stderr or b'')[-200:]!r}")
+                return r.returncode == 0
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 转码命令异常：{error!r}")
+                return False
+
+        if ffmpeg:
+            # 1) SILK（ffmpeg 带 libsilkw / silk 编码器的构建）
+            for enc in ("libsilkw", "libsilk", "silk"):
+                if enc in encoders:
+                    out = base + ".silk"
+                    if _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", local,
+                             "-vn", "-ac", "1", "-ar", "24000", "-c:a", enc, "-b:a", "24k",
+                             "-f", "silk", out]) and self.voice_format_of(out) == "silk":
+                        return out
+            # 2) AMR-NB（libopencore_amrnb，微信也认）
+            for enc in ("libopencore_amrnb", "amr_nb"):
+                if enc in encoders:
+                    out = base + ".amr"
+                    if _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", local,
+                             "-vn", "-ac", "1", "-ar", "8000", "-c:a", enc, "-b:a", "12.2k",
+                             "-f", "amr", out]) and self.voice_format_of(out) == "amr":
+                        return out
+            # 3) 外部 silk_v3_encoder：ffmpeg 解成 24k PCM 再编码
+            silk_bin = shutil.which("silk_v3_encoder") or shutil.which("silk_v3_encoder.sh")
+            if silk_bin:
+                pcm = base + ".pcm"
+                out = base + ".silk"
+                if _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", local,
+                         "-vn", "-ac", "1", "-ar", "24000", "-f", "s16le", "-acodec",
+                         "pcm_s16le", pcm]):
+                    for args in ([pcm, out, "-tencent", "1"], [pcm, out]):
+                        if _run([silk_bin] + args) and self.voice_format_of(out) == "silk":
+                            return out
+        logger.warning(
+            f"{self.plugin_name} 语音转码不可用：ffmpeg={ffmpeg or '无'} "
+            f"encoder={'有' if ('libopencore_amrnb' in encoders or 'libsilkw' in encoders or 'silk' in encoders) else '无'}"
+        )
+        return ""
+
+    def prepare_voice_for_wechat(self, src: str) -> str:
+        """输入：音频 http 链接 / 插件可见的本地路径 / 手机路径。
+
+        已符合微信格式（SILK/AMR/OPUS raw）→ 直接登记 HTTP 给手机；
+        其它格式（mp3/m4a/wav/ogg/flac…）→ ffmpeg 转 SILK（不行转 AMR）→ 登记 HTTP；
+        转不了 → 原样返回（老行为，模块自己尽力）。
+        """
+        raw = str(src or "").strip()
+        if not raw:
+            return raw
+        if "/wxbridge/voice_get" in raw:
+            return raw
+        try:
+            import hashlib
+            import tempfile
+
+            import requests
+
+            vdir = os.path.join(tempfile.gettempdir(), "wxmoviebot_voice")
+            os.makedirs(vdir, exist_ok=True)
+            local = ""
+            if raw.startswith(("http://", "https://")):
+                local = os.path.join(vdir, "dl_" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:12] + ".bin")
+                if not os.path.isfile(local) or os.path.getsize(local) < 64:
+                    resp = requests.get(raw, stream=True, timeout=30,
+                                        headers={"User-Agent": "Mozilla/5.0"})
+                    resp.raise_for_status()
+                    with open(local, "wb") as fh:
+                        for chunk in resp.iter_content(1 << 16):
+                            if chunk:
+                                fh.write(chunk)
+            elif os.path.isfile(raw):
+                local = raw
+            else:
+                return raw                       # 手机本机路径：插件看不到，原样给模块
+            fmt = self.voice_format_of(local)
+            if fmt in ("silk", "amr", "opus"):
+                url = self._voice_serve(local)
+                return url or raw
+            out = self._voice_transcode(local, vdir)
+            if out:
+                return self._voice_serve(out) or raw
+            return raw
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 语音准备失败，按原样发送：{error!r}")
+            return raw
+
     def _admin_sender_of(self, talker: str) -> str:
         snd = (getattr(self, "_last_sender", {}) or {}).get(talker)
         if isinstance(snd, (list, tuple)) and snd:
@@ -4623,9 +4778,10 @@ class WxMovieBot(_PluginBase):
                 used["voice"] = used.get("voice", 0) + 1
                 vp = m.group(1).strip()
                 try:
-                    self._bridge_enqueue(talker, vp, kind="voice")
-                    logger.info(f"{self.plugin_name} 工具 VOICE：{vp[:120]}")
-                    _append("VOICE", f"已提交发送：{vp[:120]}")
+                    vp2 = self.prepare_voice_for_wechat(vp)
+                    self._bridge_enqueue(talker, vp2, kind="voice")
+                    logger.info(f"{self.plugin_name} 工具 VOICE：{vp[:80]} → {vp2[:110]}")
+                    _append("VOICE", f"已提交发送：{vp2[:120]}")
                 except Exception as error:  # noqa: BLE001
                     _append("VOICE", f"发送失败：{error!r}")
                 handled = True
@@ -4760,9 +4916,10 @@ class WxMovieBot(_PluginBase):
                         if not room:
                             _append("SENDVOICE", f"找不到目标会话：{tgt}")
                         else:
-                            self._bridge_enqueue(room, vp, kind="voice")
-                            _append("SENDVOICE", f"已提交给 {room}：{vp[:100]}")
-                            logger.info(f"{self.plugin_name} 工具 SENDVOICE：{talker} → {room} {vp[:100]}")
+                            vp2 = self.prepare_voice_for_wechat(vp)
+                            self._bridge_enqueue(room, vp2, kind="voice")
+                            _append("SENDVOICE", f"已提交给 {room}：{vp2[:100]}")
+                            logger.info(f"{self.plugin_name} 工具 SENDVOICE：{talker} → {room} {vp[:60]} → {vp2[:100]}")
                     handled = True
             if not handled:
                 m = _RE_FORWARDQ_TOOL.search(text)
@@ -7106,6 +7263,28 @@ class WxMovieBot(_PluginBase):
                     f"群人数={data.get('memberCount') or '?'}")
         return {"success": True}
 
+    def api_wxbridge_voice_get(self, key: str = "", token: str = ""):
+        """给手机模块下载转码后的语音（SILK/AMR）。鉴权由插件框架的 apikey 负责。"""
+        try:
+            from fastapi.responses import FileResponse
+
+            files = getattr(self, "_voice_files", None) or {}
+            item = files.get(str(key or token or ""))
+            path = str((item or {}).get("path") or "") if isinstance(item, dict) else ""
+            if not path or not os.path.isfile(path):
+                from fastapi import HTTPException
+                raise HTTPException(status_code=404, detail="voice not found")
+            logger.info(f"{self.plugin_name} 语音下载：{os.path.basename(path)} "
+                        f"({os.path.getsize(path)}B)")
+            return FileResponse(path, media_type="application/octet-stream",
+                                headers={"Cache-Control": "no-store"})
+        except Exception as error:  # noqa: BLE001
+            if error.__class__.__name__ == "HTTPException":
+                raise
+            logger.warning(f"{self.plugin_name} 语音下载失败：{error!r}")
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="voice not found")
+
     async def api_wxbridge_poll(self, request: Request, since: int = 0,
                                 wait: int = _POLL_WAIT_DEFAULT,
                                 ack: str = "", cfg: int = -1) -> Dict[str, Any]:
@@ -7116,6 +7295,12 @@ class WxMovieBot(_PluginBase):
         ``since`` 是上次拿到的 version（幂等游标），``ack`` 是上一轮发送成功的 command id
         （逗号分隔，重复传无副作用）。返回体与 ``/wxbridge/config`` 完全一致。
         """
+        try:
+            b = str(request.base_url).rstrip("/")
+            if b:
+                self._bridge_public_base = b
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._poll_count = int(getattr(self, "_poll_count", 0)) + 1
             self._poll_last_at = int(time.time())
