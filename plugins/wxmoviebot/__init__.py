@@ -854,6 +854,17 @@ class WxBridgeModule(_ModuleBase):
                     plugin._active_quoted_file[talker] = payload["_quoted_file"]
                 except Exception:  # noqa: BLE001
                     pass
+            # 直接引用了「文件消息」本身：refermsg 里是文件 appmsg XML
+            _qfinfo = _appmsg_file_info(str(quote.get("content") or "").strip())
+            if _qfinfo:
+                payload = dict(payload)
+                payload["_quoted_file"] = _qfinfo["name"]
+                payload["_quoted_file_xml"] = str(quote.get("content") or "")
+                try:
+                    plugin._active_quoted_file[talker] = _qfinfo["name"]
+                    plugin._active_quoted_file_xml[talker] = payload["_quoted_file_xml"]
+                except Exception:  # noqa: BLE001
+                    pass
         msg_id = str(payload.get("msgId") or "").strip()
         if msg_id and not payload.get("_replay") and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
             logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
@@ -1032,9 +1043,15 @@ class WxBridgeModule(_ModuleBase):
             _extra = f"匹配文件《{_qfile}》"
             if _rec.get("name") == _qfile:
                 _extra += f"（{_rec.get('size') or '?'} 字节，msgId={_rec.get('msgId') or '?'}）"
-            identity_extra = identity_extra + (
-                f"\n用户引用的是你的文件回执，对应文件：《{_qfile}》。"
-                f"（{_extra}）这是用户要下发的「文件转发/转语音」任务对象。")
+            if payload.get("_quoted_file_xml"):
+                identity_extra = identity_extra + (
+                    f"\n用户直接引用了文件消息《{_qfile}》本身（不是文字、不是回执）。"
+                    f"要转发文件用 [[FORWARDFILE:目标会话]]，要转语音用 [[FILEVOICE:目标会话]]，"
+                    f"不要用 FORWARDQUOTE（那会把 XML 原文当文字发出去）。")
+            else:
+                identity_extra = identity_extra + (
+                    f"\n用户引用的是你的文件回执，对应文件：《{_qfile}》。"
+                    f"（{_extra}）这是用户要下发的「文件转发/转语音」任务对象。")
         # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
         identity_extra = identity_extra + (
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -2459,7 +2476,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.7"
+    plugin_version = "3.16.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2532,6 +2549,7 @@ class WxMovieBot(_PluginBase):
     # 收到的文件（管理员发文件 → 回执「收到《名》文件」→ 用户引用回执下发转发任务）
     _received_files: Dict[str, Dict[str, Any]] = {}
     _active_quoted_file: Dict[str, str] = {}
+    _active_quoted_file_xml: Dict[str, str] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
     _voice_token: str = ""
@@ -4778,6 +4796,16 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 语音准备失败，按原样发送：{error!r}")
             return raw
 
+    def _file_source_for(self, talker: str):
+        """当前该用的文件：(name, xml)。优先引用的文件消息，其次最近收到的文件。"""
+        rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
+        qxml = str((getattr(self, "_active_quoted_file_xml", {}) or {}).get(talker) or "")
+        qname = str((getattr(self, "_active_quoted_file", {}) or {}).get(talker) or "")
+        if qxml and "<appmsg" in qxml:
+            info = _appmsg_file_info(qxml) or {}
+            return (qname or info.get("name") or rec.get("name") or "文件"), qxml
+        return str(rec.get("name") or qname or "文件"), str(rec.get("xml") or "")
+
     def _admin_sender_of(self, talker: str) -> str:
         snd = (getattr(self, "_last_sender", {}) or {}).get(talker)
         if isinstance(snd, (list, tuple)) and snd:
@@ -4998,8 +5026,18 @@ class WxMovieBot(_PluginBase):
                     tgt = m.group(1).strip()
                     q = dict((getattr(self, "_last_quote", {}) or {}).get(talker) or {})
                     qbody = str(q.get("content") or q.get("title") or "").strip()
+                    _qfi = _appmsg_file_info(qbody) if "<appmsg" in qbody else None
                     if not self.is_admin_context(talker):
                         _append("FORWARDQUOTE", "只有管理员能转发引用消息（忽略）")
+                    elif _qfi and qbody:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, qbody, kind="file")
+                            _append("FORWARDQUOTE", f"引用的是文件《{_qfi.get('name')}》，已按文件转发到 {room}")
+                            logger.info(f"{self.plugin_name} FORWARDQUOTE 命中文件引用 → 按文件转发 "
+                                        f"《{_qfi.get('name')}》→ {room}")
                     elif not qbody:
                         _append("FORWARDQUOTE", "本条消息没有引用内容可转发")
                     else:
@@ -5063,13 +5101,9 @@ class WxMovieBot(_PluginBase):
                 if m and used.get("forwardfile", 0) < 2:
                     used["forwardfile"] = used.get("forwardfile", 0) + 1
                     tgt = m.group(1).strip()
-                    rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
-                    qname = str((self._active_quoted_file or {}).get(talker) or "")
-                    xml = str(rec.get("xml") or "")
+                    fname, xml = self._file_source_for(talker)
                     if not self.is_admin_context(talker):
                         _append("FORWARDFILE", "只有管理员能转发文件（忽略）")
-                    elif qname and rec.get("name") and qname != rec.get("name"):
-                        _append("FORWARDFILE", f"引用的文件《{qname}》不是最近这份《{rec.get('name')}》")
                     elif not xml:
                         _append("FORWARDFILE", "没有可转发的文件（先给机器人发一份文件）")
                     else:
@@ -5078,22 +5112,18 @@ class WxMovieBot(_PluginBase):
                             _append("FORWARDFILE", f"找不到目标会话：{tgt}")
                         else:
                             self._bridge_enqueue(room, xml, kind="file")
-                            _append("FORWARDFILE", f"已把文件《{rec.get('name')}》转发到 {room}")
+                            _append("FORWARDFILE", f"已把文件《{fname}》转发到 {room}")
                             logger.info(f"{self.plugin_name} 工具 FORWARDFILE：{talker} → {room} "
-                                        f"《{rec.get('name')}》")
+                                        f"《{fname}》")
                     handled = True
             if not handled:
                 m = _RE_FILEVOICE_TOOL.search(text)
                 if m and used.get("filevoice", 0) < 2:
                     used["filevoice"] = used.get("filevoice", 0) + 1
                     tgt = m.group(1).strip()
-                    rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
-                    qname = str((self._active_quoted_file or {}).get(talker) or "")
-                    xml = str(rec.get("xml") or "")
+                    fname, xml = self._file_source_for(talker)
                     if not self.is_admin_context(talker):
                         _append("FILEVOICE", "只有管理员能转文件语音（忽略）")
-                    elif qname and rec.get("name") and qname != rec.get("name"):
-                        _append("FILEVOICE", f"引用的文件《{qname}》不是最近这份《{rec.get('name')}》")
                     elif not xml:
                         _append("FILEVOICE", "没有可转语音的文件（先给机器人发一份文件）")
                     else:
@@ -5102,9 +5132,9 @@ class WxMovieBot(_PluginBase):
                             _append("FILEVOICE", f"找不到目标会话：{tgt}")
                         else:
                             self._bridge_enqueue(room, xml, kind="filevoice")
-                            _append("FILEVOICE", f"已把文件《{rec.get('name')}》转语音发到 {room}（后台等待结果）")
+                            _append("FILEVOICE", f"已把文件《{fname}》转语音发到 {room}（后台等待结果）")
                             logger.info(f"{self.plugin_name} 工具 FILEVOICE：{talker} → {room} "
-                                        f"《{rec.get('name')}》")
+                                        f"《{fname}》")
                     handled = True
             if not handled:
                 break
