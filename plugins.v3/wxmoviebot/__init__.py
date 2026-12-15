@@ -72,12 +72,14 @@ _RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]
 _RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
 _RE_ANY_TOOL = re.compile(
     r"\[\[\s*(?:HISTORY|SQL|STATS|RESOLVE|ROOMNAMES|MEMBER|GROUP|VIDEO|IMAGE|VOICE|"
-    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF)\b", re.I)
+    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF|FORWARDFILE|FILEVOICE)\b", re.I)
 _RE_SENDTEXT_TOOL = re.compile(r"\[\[\s*SENDTEXT\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,2000}?)\s*\]\]", re.I | re.S)
 _RE_SENDVOICE_TOOL = re.compile(r"\[\[\s*SENDVOICE\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_FORWARDQ_TOOL = re.compile(r"\[\[\s*FORWARDQUOTE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_HISTORYOF_TOOL = re.compile(r"\[\[\s*HISTORYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,3}))?\s*\]\]", re.I)
 _RE_SUMMARYOF_TOOL = re.compile(r"\[\[\s*SUMMARYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
+_RE_FORWARDFILE_TOOL = re.compile(r"\[\[\s*FORWARDFILE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
+_RE_FILEVOICE_TOOL = re.compile(r"\[\[\s*FILEVOICE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 # ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
@@ -848,6 +850,10 @@ class WxBridgeModule(_ModuleBase):
             if _qm:
                 payload = dict(payload)
                 payload["_quoted_file"] = _qm.group(1).strip()
+                try:
+                    plugin._active_quoted_file[talker] = payload["_quoted_file"]
+                except Exception:  # noqa: BLE001
+                    pass
         msg_id = str(payload.get("msgId") or "").strip()
         if msg_id and not payload.get("_replay") and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
             logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
@@ -872,6 +878,7 @@ class WxBridgeModule(_ModuleBase):
         if (not payload.get("isSelf")) and not str(content or "").lstrip().startswith("/"):
             _finfo = _appmsg_file_info(content)
             if _finfo:
+                _finfo["_raw_content"] = content
                 try:
                     plugin.handle_incoming_file(talker, payload, _finfo)
                 except Exception as error:  # noqa: BLE001
@@ -1047,6 +1054,8 @@ class WxBridgeModule(_ModuleBase):
             "· [[FORWARDQUOTE:目标会话]]  管理员：把本条引用的消息转发到目标会话\n"
             "· [[HISTORYOF:目标会话#N]]  管理员：拉目标群最近 N 条记录\n"
             "· [[SUMMARYOF:目标会话#天数]]  管理员：总结目标群最近 N 天聊天\n"
+            "· [[FORWARDFILE:目标会话]]  管理员：把（引用的）最近收到的文件原样转发到目标会话\n"
+            "· [[FILEVOICE:目标会话]]  管理员：把（引用的）最近收到的文件转成微信语音发到目标会话\n"
             "最终回答里不要保留这些标记。")
         seq = plugin.begin_turn(talker)
         turn_lock = plugin.talker_lock(talker)
@@ -2450,7 +2459,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.5"
+    plugin_version = "3.16.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2522,6 +2531,7 @@ class WxMovieBot(_PluginBase):
     _last_quote: Dict[str, Dict[str, Any]] = {}
     # 收到的文件（管理员发文件 → 回执「收到《名》文件」→ 用户引用回执下发转发任务）
     _received_files: Dict[str, Dict[str, Any]] = {}
+    _active_quoted_file: Dict[str, str] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
     _voice_token: str = ""
@@ -5049,6 +5059,54 @@ class WxMovieBot(_PluginBase):
                 pending = rest if (rest and _RE_ANY_TOOL.search(rest)) else ""
                 continue
             if not handled:
+                m = _RE_FORWARDFILE_TOOL.search(text)
+                if m and used.get("forwardfile", 0) < 2:
+                    used["forwardfile"] = used.get("forwardfile", 0) + 1
+                    tgt = m.group(1).strip()
+                    rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
+                    qname = str((self._active_quoted_file or {}).get(talker) or "")
+                    xml = str(rec.get("xml") or "")
+                    if not self.is_admin_context(talker):
+                        _append("FORWARDFILE", "只有管理员能转发文件（忽略）")
+                    elif qname and rec.get("name") and qname != rec.get("name"):
+                        _append("FORWARDFILE", f"引用的文件《{qname}》不是最近这份《{rec.get('name')}》")
+                    elif not xml:
+                        _append("FORWARDFILE", "没有可转发的文件（先给机器人发一份文件）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("FORWARDFILE", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, xml, kind="file")
+                            _append("FORWARDFILE", f"已把文件《{rec.get('name')}》转发到 {room}")
+                            logger.info(f"{self.plugin_name} 工具 FORWARDFILE：{talker} → {room} "
+                                        f"《{rec.get('name')}》")
+                    handled = True
+            if not handled:
+                m = _RE_FILEVOICE_TOOL.search(text)
+                if m and used.get("filevoice", 0) < 2:
+                    used["filevoice"] = used.get("filevoice", 0) + 1
+                    tgt = m.group(1).strip()
+                    rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
+                    qname = str((self._active_quoted_file or {}).get(talker) or "")
+                    xml = str(rec.get("xml") or "")
+                    if not self.is_admin_context(talker):
+                        _append("FILEVOICE", "只有管理员能转文件语音（忽略）")
+                    elif qname and rec.get("name") and qname != rec.get("name"):
+                        _append("FILEVOICE", f"引用的文件《{qname}》不是最近这份《{rec.get('name')}》")
+                    elif not xml:
+                        _append("FILEVOICE", "没有可转语音的文件（先给机器人发一份文件）")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("FILEVOICE", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, xml, kind="filevoice")
+                            _append("FILEVOICE", f"已把文件《{rec.get('name')}》转语音发到 {room}（后台等待结果）")
+                            logger.info(f"{self.plugin_name} 工具 FILEVOICE：{talker} → {room} "
+                                        f"《{rec.get('name')}》")
+                    handled = True
+            if not handled:
                 break
         if answer and not pending:
             answer = self._to_answer_text(answer)
@@ -5060,7 +5118,8 @@ class WxMovieBot(_PluginBase):
                        _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL,
                        _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                        _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
-                       _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL):
+                       _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
+                       _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL):
                 cleaned = rx.sub("", cleaned)
             answer = cleaned.strip() or None
         return answer
@@ -5072,7 +5131,8 @@ class WxMovieBot(_PluginBase):
                    _RE_STATS_TOOL, _RE_RESOLVE_TOOL, _RE_NAMES_TOOL,
                    _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                    _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
-                   _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL):
+                   _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
+                   _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL):
             cleaned = rx.sub("", cleaned)
         return cleaned.strip() or None
 
@@ -5287,6 +5347,7 @@ class WxMovieBot(_PluginBase):
             "name": name, "size": size,
             "msgId": str((payload or {}).get("msgId") or ""),
             "sender": sender, "at": time.time(),
+            "xml": str(payload.get("_raw_content") or ""),
         }
         try:
             self.save_data("received_files", dict(self._received_files))
@@ -7557,6 +7618,11 @@ class WxMovieBot(_PluginBase):
                 queued = self._bridge_enqueue(talker, image or content, kind="video")
                 logger.info(f"{self.plugin_name} 主动发视频：{talker} <- "
                             f"{(image or content)[:120]!r}")
+                return {"success": True, "data": queued or {}}
+            if kind in ("file", "filevoice"):
+                queued = self._bridge_enqueue(talker, content, kind=kind)
+                logger.info(f"{self.plugin_name} 主动发文件({kind})：{talker} <- "
+                            f"xml {len(content)}B")
                 return {"success": True, "data": queued or {}}
             if image or kind == "image":
                 _img = image or content
