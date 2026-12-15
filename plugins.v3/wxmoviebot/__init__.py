@@ -84,6 +84,16 @@ _RE_SHARE_DY = re.compile(
     r"|https?://(?:www\.)?douyin\.com/video/\d+"
     r"|https?://(?:www\.)?iesdouyin\.com/share/video/\d+)")
 _RE_SHARE_DY_PLAY = re.compile(r"https?://[^\s|\]\[）)，。；、]*(?:aweme|amemv)[^\s|\]\[）)，。；、]*")
+_RE_RED_PACKET_WORDS = ("wxhb_personalreceive", "mmpayhb", "微信红包",
+                        "<wcpayinfo", "sendid=", "wxpay", "wxhb")
+
+
+def is_red_packet_content(text: str) -> bool:
+    """红包/转账/支付类消息：绝不能当分享链接去解析。"""
+    raw = str(text or "")
+    return any(w in raw for w in _RE_RED_PACKET_WORDS)
+
+
 _RE_SHARE_KS = re.compile(r"https?://v\.kuaishou\.com/[0-9A-Za-z_\-]+/?")
 
 _BROWSER_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 "
@@ -210,6 +220,8 @@ def _share_text_title(text: str, keep_tags: bool = False) -> str:
 
 
 def _share_links_of(text: str) -> List[Tuple[str, str]]:
+    if is_red_packet_content(text):
+        return []
     """
     从一条微信消息里抽出「能解析的分享链接」，按优先级返回 [(url, platform)]。
 
@@ -2365,7 +2377,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.15.9"
+    plugin_version = "3.15.10"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3080,6 +3092,17 @@ class WxMovieBot(_PluginBase):
         """
         try:
             if not self.share_parse_allowed(talker):
+                return False
+            raw_text = str(content or "")
+            if is_red_packet_content(raw_text) or "红包" in _share_card_title(raw_text):
+                logger.info(f"SHARE695 跳过：红包/支付消息 talker={talker}")
+                return False
+            # 只有普通文本（type=1）或 appmsg 卡片（低字节 49）才可能是分享
+            try:
+                _mt = int((payload or {}).get("type") or 0)
+            except (TypeError, ValueError):
+                _mt = 0
+            if _mt and _mt != 1 and (_mt & 0xFF) != 49:
                 return False
             # 断线重连会补推历史消息：过旧的分享不解析（和入站的 stale 策略一致）
             try:
