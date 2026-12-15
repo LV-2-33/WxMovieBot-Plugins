@@ -136,6 +136,31 @@ def _share_card_title(text: str) -> str:
     return ""
 
 
+_FILE_ACK_RE = re.compile(r"收到[「『]([^」』]{1,120})[」』]文件")
+_RE_APPMSG_SUBTYPE = re.compile(r"<type>\s*(\d+)\s*</type>")
+
+
+def _appmsg_file_info(content: str) -> Optional[Dict[str, str]]:
+    """appmsg 文件消息（<type>6</type>）→ {name, size}；不是文件返回 None。"""
+    raw = str(content or "")
+    if "<appmsg" not in raw:
+        return None
+    m = _RE_APPMSG_SUBTYPE.search(raw)
+    if not m or m.group(1) != "6":
+        return None
+    name = ""
+    for tm in re.finditer(r"<title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</title>", raw, re.S):
+        val = html.unescape(tm.group(1)).strip()
+        if val:
+            name = val
+            break
+    size = ""
+    sm = re.search(r"<totallen>\s*(\d+)\s*</totallen>", raw)
+    if sm:
+        size = sm.group(1)
+    return {"name": name or "文件", "size": size}
+
+
 _RE_TITLE_TAG = re.compile(r"[#＃]\s*[^#＃\s]+")   # 抖音的「# 话题」中间常带一个空格
 _RE_TITLE_AT = re.compile(r"@[^\s@]+")
 
@@ -817,6 +842,12 @@ class WxBridgeModule(_ModuleBase):
             payload["rawContent"] = content
             payload["content"] = quote["title"]
             content = quote["title"].strip()
+        if quote:
+            _qtext = str(quote.get("content") or "") + " " + str(quote.get("title") or "")
+            _qm = _FILE_ACK_RE.search(_qtext)
+            if _qm:
+                payload = dict(payload)
+                payload["_quoted_file"] = _qm.group(1).strip()
         msg_id = str(payload.get("msgId") or "").strip()
         if msg_id and not payload.get("_replay") and plugin.seen_inbound(f"{talker}:{msg_id}:{hash(content)}"):
             logger.info(f"重复投递，忽略：talker={talker} msgId={msg_id}")
@@ -836,6 +867,16 @@ class WxBridgeModule(_ModuleBase):
         # ---- 服务器侧的入站判断（WxBridge 0.4 原样转发 + flags，模块不再本地丢消息）
         # 勾了「入站忽略」对应项才丢；细节见 ingress_reason()。
         flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
+
+        # ---- 收到文件（appmsg <type>6</type>）：回执一句，让用户能引用它下发转发任务
+        if (not payload.get("isSelf")) and not str(content or "").lstrip().startswith("/"):
+            _finfo = _appmsg_file_info(content)
+            if _finfo:
+                try:
+                    plugin.handle_incoming_file(talker, payload, _finfo)
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(f"{plugin.plugin_name} 文件回执失败：{error!r}")
+                return None
 
         # ---- 分享口令（抖音 / B站 / 快手）优先处理
         # 分享卡片是 type=49 的 appmsg（正文是 XML），按「非文本」策略会在下面被直接吞掉，
@@ -978,6 +1019,15 @@ class WxBridgeModule(_ModuleBase):
             str(payload.get("senderName") or ""),
             str(payload.get("senderGroupName") or ""),
             str(payload.get("roomName") or ""))
+        _qfile = str(payload.get("_quoted_file") or "").strip()
+        if _qfile:
+            _rec = (plugin._received_files or {}).get(talker) or {}
+            _extra = f"匹配文件《{_qfile}》"
+            if _rec.get("name") == _qfile:
+                _extra += f"（{_rec.get('size') or '?'} 字节，msgId={_rec.get('msgId') or '?'}）"
+            identity_extra = identity_extra + (
+                f"\n用户引用的是你的文件回执，对应文件：《{_qfile}》。"
+                f"（{_extra}）这是用户要下发的「文件转发/转语音」任务对象。")
         # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
         identity_extra = identity_extra + (
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -2400,7 +2450,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.4"
+    plugin_version = "3.16.5"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2470,6 +2520,8 @@ class WxMovieBot(_PluginBase):
     _admin_notify_types: List[str] = []
     # 最近一次入站引用（「引用的消息转发到别的群」用）
     _last_quote: Dict[str, Dict[str, Any]] = {}
+    # 收到的文件（管理员发文件 → 回执「收到《名》文件」→ 用户引用回执下发转发任务）
+    _received_files: Dict[str, Dict[str, Any]] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
     _voice_token: str = ""
@@ -5221,6 +5273,29 @@ class WxMovieBot(_PluginBase):
             if hit and int(hit.get("ts") or 0) > before:
                 return list(hit.get("messages") or [])
         return []
+
+    def handle_incoming_file(self, talker: str, payload: Dict[str, Any],
+                             info: Dict[str, str]) -> None:
+        """管理员发文件 → 回一句「收到《名》文件」，记下文件信息供引用后转发。"""
+        sender = str((payload or {}).get("sender") or "")
+        if not self.is_admin_talker(str(talker or ""), sender):
+            logger.info(f"{self.plugin_name} 收到文件但不是管理员，忽略：{talker} {info.get('name')}")
+            return
+        name = str(info.get("name") or "文件")[:120]
+        size = str(info.get("size") or "")
+        self._received_files[talker] = {
+            "name": name, "size": size,
+            "msgId": str((payload or {}).get("msgId") or ""),
+            "sender": sender, "at": time.time(),
+        }
+        try:
+            self.save_data("received_files", dict(self._received_files))
+        except Exception:  # noqa: BLE001
+            pass
+        reply = f"收到「{name}」文件。引用这条回复，再说要发到哪个群，我就转发过去。"
+        cid = self.enqueue_for_wechat(talker, reply)
+        logger.info(f"{self.plugin_name} 收到文件：{talker} 《{name}》 {size}B "
+                    f"msgId={self._received_files[talker]['msgId']} 已回执 id={cid}")
 
     def ai_channel_for(self, talker: str) -> str:
         """管理员会话可单独走 openai（配置 admin_ai_channel），其余走 ai_channel。"""
