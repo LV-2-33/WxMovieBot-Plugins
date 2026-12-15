@@ -2400,7 +2400,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.1"
+    plugin_version = "3.16.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2867,8 +2867,15 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 安装重启钩子失败：{error!r}")
 
         pid = os.getpid()
+        global _BOOT_NOTIFIED_PID
+        try:
+            if os.environ.get("WX_MOVIEBOT_BOOT_PID") == str(pid):
+                return                  # 同进程内 reload / 更新插件：不重复发
+            os.environ["WX_MOVIEBOT_BOOT_PID"] = str(pid)
+        except Exception:  # noqa: BLE001
+            pass
         if _BOOT_NOTIFIED_PID == pid:
-            return                      # reload 不重复发启动通知
+            return
         _BOOT_NOTIFIED_PID = pid
         pending = 0
         try:
@@ -2881,12 +2888,13 @@ class WxMovieBot(_PluginBase):
             pass
         import datetime
         now_txt = datetime.datetime.now().strftime("%H:%M:%S")
+        # 只有「上一次是正常退出（记下 restart_pending）」才发重启完成；
+        # 平时启动 / 更新插件重载 一律不发（用户要求：更新插件时不要 🟢 已启动）
         if pending and time.time() - pending < 3600:
             self._send_boot_note(
                 f"✅ MoviePilot 重启完成（WxMovieBot v{self.plugin_version}，{now_txt}）")
         else:
-            self._send_boot_note(
-                f"🟢 MoviePilot 已启动（WxMovieBot v{self.plugin_version}，{now_txt}）")
+            logger.info(f"{self.plugin_name} 本次启动非重启（无 restart_pending），不发启动通知")
 
     def get_state(self) -> bool:
         return self._enabled
