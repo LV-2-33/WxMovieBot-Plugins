@@ -138,6 +138,15 @@ def _share_card_title(text: str) -> str:
     return ""
 
 
+_RE_QUOTED_SENDER_PREFIX = re.compile(r"^\s*wxid_[A-Za-z0-9_\-]+:\s*", re.S)
+
+
+def _strip_quoted_sender_prefix(text: str) -> str:
+    """群里引用内容的 refermsg 常带 'wxid_xxx:\n' 前缀；剥掉后再认 XML。"""
+    raw = str(text or "")
+    return _RE_QUOTED_SENDER_PREFIX.sub("", raw, count=1).lstrip()
+
+
 _RE_QUOTED_XML_MSG = re.compile(
     r"^\s*(?:<\?xml[^>]*\?>\s*)?<(msg|voicemsg|appmsg|img|videomsg|emoji|location|map|card|voipmsg)\b",
     re.I | re.S)
@@ -150,7 +159,7 @@ _QUOTED_XML_KIND = {
 
 def _quoted_xml_kind(text: str) -> str:
     """引用内容如果是微信消息 XML，返回类型中文名；否则空串。"""
-    m = _RE_QUOTED_XML_MSG.match(str(text or ""))
+    m = _RE_QUOTED_XML_MSG.match(_strip_quoted_sender_prefix(str(text or "")))
     if not m:
         return ""
     return _QUOTED_XML_KIND.get(m.group(1).lower(), "消息")
@@ -167,7 +176,7 @@ _RE_APPMSG_SUBTYPE = re.compile(r"<type>\s*(\d+)\s*</type>")
 
 def _appmsg_file_info(content: str) -> Optional[Dict[str, str]]:
     """appmsg 文件消息（<type>6</type>）→ {name, size}；不是文件返回 None。"""
-    raw = str(content or "")
+    raw = _strip_quoted_sender_prefix(str(content or ""))
     if "<appmsg" not in raw:
         return None
     m = _RE_APPMSG_SUBTYPE.search(raw)
@@ -2523,7 +2532,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.11"
+    plugin_version = "3.16.12"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5075,14 +5084,15 @@ class WxMovieBot(_PluginBase):
                     tgt = m.group(1).strip()
                     q = dict((getattr(self, "_last_quote", {}) or {}).get(talker) or {})
                     qbody = str(q.get("content") or q.get("title") or "").strip()
-                    _qfi = _appmsg_file_info(qbody) if "<appmsg" in qbody else None
+                    _qbody_clean = _strip_quoted_sender_prefix(qbody)
+                    _qfi = _appmsg_file_info(_qbody_clean) if "<appmsg" in _qbody_clean else None
                     _qkind = _quoted_xml_kind(qbody)
-                    if _qfi and qbody:
+                    if _qfi and _qbody_clean:
                         room = self.resolve_room_talker(tgt)
                         if not room:
                             _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
                         else:
-                            self._bridge_enqueue(room, qbody, kind="file")
+                            self._bridge_enqueue(room, _qbody_clean, kind="file")
                             _append("FORWARDQUOTE", f"引用的是文件《{_qfi.get('name')}》，已按文件转发到 {room}")
                             logger.info(f"{self.plugin_name} FORWARDQUOTE 命中文件引用 → 按文件转发 "
                                         f"《{_qfi.get('name')}》→ {room}")
