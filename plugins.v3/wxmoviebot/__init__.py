@@ -605,8 +605,9 @@ _AI_TOOL_PROMPT = (
     "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
     "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
     "查群名：当前群 id 见「[当前会话身份]」的「会话 id」；先查 "
-    "SELECT displayname, chatroomnick FROM chatroom WHERE chatroomname='群id'，"
-    "为空再查 SELECT nickname, conRemark FROM rcontact WHERE username='群id'；"
+    "SELECT conRemark, nickname FROM rcontact WHERE username='群id'（rcontact.nickname 是群真实名称），"
+    "为空再查 SELECT chatroomnick, displayname FROM chatroom WHERE chatroomname='群id'"
+    "（chatroom.displayname 常是成员昵称拼接，只能最后兜底）；"
     "取第一个非空且不是 wxid_ / 32位hex / xxx@chatroom 的值；"
     "直接查表，别查 sqlite_master；content 若以 <msg>/<appmsg> 开头（引用回复/卡片），"
     "只读取其中 <title> 的正文或摘要，绝对不要把 XML 原样输出给用户\n"
@@ -2660,7 +2661,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.47"
+    plugin_version = "3.16.48"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4760,8 +4761,12 @@ class WxMovieBot(_PluginBase):
         "（可能不全，membercount 是真实人数）\n"
         "查群名 / 通过群 id 查群名：\n"
         "· 当前群 id 见 [当前会话身份] 的「会话 id」（形如 xxx@chatroom）；用户给出群 id 就直接用于 WHERE。\n"
-        "· 先查：SELECT displayname, chatroomnick FROM chatroom WHERE chatroomname='群id' LIMIT 1\n"
-        "· 若为空再查：SELECT nickname, conRemark FROM rcontact WHERE username='群id' LIMIT 1\n"
+        "· 群的真实名称（群昵称）在 rcontact.nickname（备注 conRemark 其次）："
+        "SELECT conRemark, nickname FROM rcontact WHERE username='群id' LIMIT 1\n"
+        "· 若为空再查 chatroom.chatroomnick："
+        "SELECT chatroomnick, displayname FROM chatroom WHERE chatroomname='群id' LIMIT 1\n"
+        "· 注意：chatroom.displayname 经常只是群成员昵称拼接（如 'Robbie、新萌、Ryuko Matoi、鯨雲...'），"
+        "不是群真实名称，只有前两项都为空时才用它兜底。\n"
         "· 取第一个非空、不是 wxid_ 开头、不是 32 位 hex、不是 xxx@chatroom 的值作为群名；"
         "都为空就如实说没查到，不要编造。\n"
         "\n全量原文你拿不到（SQL 只有 200 行）。要看某个人/整群的完整发言，改用这两个工具：\n"
@@ -6601,11 +6606,13 @@ class WxMovieBot(_PluginBase):
         if not room_id.lower().endswith("@chatroom"):
             return ""
         safe = room_id.replace("'", "''")
+        # 群真实名称（群昵称）存在 rcontact.nickname（其次 conRemark）；
+        # chatroom.displayname 常是成员昵称拼接（如 "Robbie、新萌、..."），只能作最后兜底。
         queries = (
-            "SELECT chatroomname, displayname, chatroomnick FROM chatroom "
-            f"WHERE chatroomname='{safe}' LIMIT 1",
-            "SELECT username, nickname, conRemark FROM rcontact "
+            "SELECT conRemark, nickname FROM rcontact "
             f"WHERE username='{safe}' LIMIT 1",
+            "SELECT chatroomnick, displayname FROM chatroom "
+            f"WHERE chatroomname='{safe}' LIMIT 1",
         )
         for sql in queries:
             try:
