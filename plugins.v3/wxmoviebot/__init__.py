@@ -1121,14 +1121,14 @@ class WxBridgeModule(_ModuleBase):
             "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
             "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
-            "· [[SENDTEXT:目标会话#文本]]  管理员：给别的群/私聊发文本（目标可写群id或群名）\n"
-            "· [[SENDVOICE:目标会话#路径或URL]]  管理员：给指定群发语音\n"
+            "· [[SENDTEXT:目标会话#文本]]  给别的群/私聊发文本（目标可写群id或群名）\n"
+            "· [[SENDVOICE:目标会话#路径或URL]]  给指定群发语音\n"
             "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
             "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
-            "· [[HISTORYOF:目标会话#N]]  管理员：拉目标群最近 N 条记录\n"
-            "· [[SUMMARYOF:目标会话#天数]]  管理员：总结目标群最近 N 天聊天\n"
+            "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
+            "· [[SUMMARYOF:目标会话#天数]]  总结目标群最近 N 天聊天\n"
             "· [[FORWARDFILE:目标会话]]  把（引用的）最近收到的文件原样转发到目标会话\n"
-            "· [[FILEVOICE:目标会话]]  管理员：把（引用的）最近收到的文件转成微信语音发到目标会话\n"
+            "· [[FILEVOICE:目标会话]]  把（引用的）最近收到的文件转成微信语音发到目标会话\n"
             "最终回答里不要保留这些标记。")
         seq = plugin.begin_turn(talker)
         turn_lock = plugin.talker_lock(talker)
@@ -2532,7 +2532,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.12"
+    plugin_version = "3.16.13"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5048,7 +5048,7 @@ class WxMovieBot(_PluginBase):
                 if m and used.get("sendtext", 0) < 2:
                     used["sendtext"] = used.get("sendtext", 0) + 1
                     tgt, body = m.group(1).strip(), m.group(2).strip()
-                    if not self.is_admin_context(talker):
+                    if False:
                         _append("SENDTEXT", "只有管理员能把消息发到别的会话（忽略）")
                     else:
                         room = self.resolve_room_talker(tgt)
@@ -5065,7 +5065,7 @@ class WxMovieBot(_PluginBase):
                 if m and used.get("sendvoice", 0) < 2:
                     used["sendvoice"] = used.get("sendvoice", 0) + 1
                     tgt, vp = m.group(1).strip(), m.group(2).strip()
-                    if not self.is_admin_context(talker):
+                    if False:
                         _append("SENDVOICE", "只有管理员能给别的会话发语音（忽略）")
                     else:
                         room = self.resolve_room_talker(tgt)
@@ -5127,7 +5127,7 @@ class WxMovieBot(_PluginBase):
                     used["historyof"] = used.get("historyof", 0) + 1
                     tgt = m.group(1).strip()
                     n = max(1, min(int(m.group(2) or 50), 200))
-                    if not self.is_admin_context(talker):
+                    if False:
                         _append("HISTORYOF", "只有管理员能拉别的会话的记录（忽略）")
                     else:
                         room = self.resolve_room_talker(tgt)
@@ -5145,7 +5145,7 @@ class WxMovieBot(_PluginBase):
                     used["summaryof"] = used.get("summaryof", 0) + 1
                     tgt = m.group(1).strip()
                     days = max(1, min(int(m.group(2) or 7), 3650))
-                    if not self.is_admin_context(talker):
+                    if False:
                         _append("SUMMARYOF", "只有管理员能总结别的会话（忽略）")
                     else:
                         room = self.resolve_room_talker(tgt)
@@ -5188,7 +5188,7 @@ class WxMovieBot(_PluginBase):
                     used["filevoice"] = used.get("filevoice", 0) + 1
                     tgt = m.group(1).strip()
                     fname, xml = self._file_source_for(talker)
-                    if not self.is_admin_context(talker):
+                    if False:
                         _append("FILEVOICE", "只有管理员能转文件语音（忽略）")
                     elif not xml:
                         _append("FILEVOICE", "没有可转语音的文件（先给机器人发一份文件）")
