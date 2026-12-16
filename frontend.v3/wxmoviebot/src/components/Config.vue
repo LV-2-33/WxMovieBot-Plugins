@@ -1,25 +1,28 @@
 <template>
-  <div class="p115-page-host p115-scope" :data-p115-theme="themeMode" :data-p115-transparent="isTransparent ? 'true' : 'false'">
+  <div class="p115-page-host p115-scope" :data-p115-theme="themeMode" :data-p115-transparent="isTransparent ? 'true' : 'false'" @wheel="handleWheel">
     <div class="p115-window">
       <div class="p115-aurora" />
       <header class="p115-window-header">
         <div class="p115-header-brand">
-          <div class="p115-squircle-icon"><v-icon icon="mdi-wechat" size="21" /></div>
+          <div class="p115-squircle-icon"><v-icon icon="mdi-cog-outline" size="21" /></div>
           <div class="p115-header-titles">
             <div class="p115-header-title">
               <span>微信影视助手配置</span>
               <span v-if="isDirty" class="p115-badge p115-badge--amber"><span class="p115-badge-dot" />有未保存修改</span>
               <span v-else-if="!loading" class="p115-badge p115-badge--blue"><span class="p115-badge-dot" />已同步</span>
             </div>
-            <div class="p115-header-subtitle">WxMovieBot · 支持搜索全部配置项 · 保存后生效 · 手机模块参数可在「手机模块」分类调整</div>
+            <div class="p115-header-subtitle">支持 ⌘K / Ctrl+K 检索配置项 · ⌘S / Ctrl+S 一键保存 · 自动保护未保存变更</div>
           </div>
         </div>
         <div class="d-flex align-center gap-2 flex-shrink-0">
-          <button v-if="isDirty" type="button" class="p115-btn p115-btn--subtle p115-btn--sm" @click="resetToLoaded">
-            <v-icon size="15" icon="mdi-restore" /><span>还原更改</span>
+          <button v-if="isDirty" type="button" class="p115-btn p115-btn--subtle p115-btn--sm" title="放弃当前修改并恢复至上次加载状态" @click="resetToLoaded">
+            <v-icon size="15" icon="mdi-restore" /><span class="d-none d-sm-inline">还原更改</span>
           </button>
-          <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="loading" @click="loadConfig">
-            <v-icon size="15" icon="mdi-refresh" /><span>刷新</span>
+          <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="loading" title="重新读取 MoviePilot 配置" @click="loadConfig">
+            <v-icon size="15" icon="mdi-refresh" /><span class="d-none d-sm-inline">重新加载</span>
+          </button>
+          <button type="button" class="p115-btn p115-btn--ghost p115-btn--icon p115-btn--sm" title="关闭窗口" aria-label="关闭窗口" @click="$emit('close')">
+            <v-icon size="17" icon="mdi-close" />
           </button>
         </div>
       </header>
@@ -28,7 +31,7 @@
         <aside class="p115-config-sidebar">
           <div class="p115-search-wrap">
             <v-icon size="16" icon="mdi-magnify" class="p115-search-icon" />
-            <input v-model="searchQuery" type="text" class="p115-search-input" placeholder="搜索配置项（名称/字段）" />
+            <input ref="searchInputRef" v-model="searchQuery" type="text" class="p115-search-input" placeholder="搜索配置项（⌘K / Ctrl+K）" />
             <button v-if="searchQuery" type="button" class="p115-search-clear" @click="searchQuery = ''">
               <v-icon size="14" icon="mdi-close-circle" />
             </button>
@@ -46,7 +49,7 @@
           <nav v-else class="p115-sidebar-nav">
             <button v-for="cat in categories" :key="cat.key" type="button" class="p115-nav-item"
                     :class="{ 'p115-nav-item--active': mainCategory === cat.key }" @click="mainCategory = cat.key">
-              <span class="p115-nav-icon-box" :style="{ background: hexToRgba(cat.color, 0.16), color: cat.color }">
+              <span class="p115-nav-icon-box" :style="{ background: 'linear-gradient(135deg, ' + cat.color + ' 0%, ' + cat.color + 'cc 100%)', color: '#ffffff' }">
                 <v-icon size="16" :icon="cat.icon" />
               </span>
               <span class="p115-nav-label">{{ cat.label }}</span>
@@ -107,7 +110,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { categories, fields, defaults } from '../data/configSchema.js'
 import { useThemeAdapter } from './composables/useThemeAdapter.js'
 import AppleSettingsGroup from './ui/AppleSettingsGroup.vue'
@@ -127,6 +130,7 @@ const saveLoading = ref(false)
 const mainCategory = ref('basic')
 const searchQuery = ref('')
 const contentPaneRef = ref(null)
+const searchInputRef = ref(null)
 const config = reactive({})
 const loaded = ref({})
 const message = reactive({ text: '', type: 'info' })
@@ -249,7 +253,36 @@ async function saveConfig() {
   }
 }
 
-onMounted(() => loadConfig())
+function handleWheel(e) {
+  const stage = contentPaneRef.value
+  if (!stage || e.ctrlKey) return
+  const target = e.target
+  // 多行文本框和下拉浮层保留自己的滚动，不被内容区抢走
+  if (target && target.closest && target.closest('textarea, .v-overlay-container, .v-menu__content')) return
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  const unit = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? stage.clientHeight : 1
+  const maxTop = Math.max(0, stage.scrollHeight - stage.clientHeight)
+  const before = stage.scrollTop
+  stage.scrollTop = Math.max(0, Math.min(maxTop, before + e.deltaY * unit))
+  if (stage.scrollTop !== before) e.preventDefault()
+}
+function handleKeydown(e) {
+  const key = String(e.key || '').toLowerCase()
+  if ((e.metaKey || e.ctrlKey) && key === 'k') {
+    e.preventDefault()
+    searchInputRef.value?.focus()
+  } else if ((e.metaKey || e.ctrlKey) && key === 's') {
+    e.preventDefault()
+    if (!saveLoading.value && !loading.value) saveConfig()
+  } else if (key === 'escape' && searchQuery.value) {
+    searchQuery.value = ''
+  }
+}
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown)
+  loadConfig()
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 </script>
 
 <style scoped>
