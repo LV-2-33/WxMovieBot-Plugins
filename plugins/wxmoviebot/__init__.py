@@ -2608,7 +2608,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.26"
+    plugin_version = "3.16.27"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5073,7 +5073,7 @@ class WxMovieBot(_PluginBase):
         return ""
 
     def answer_with_tools(self, talker: str, content: str, extra_system: str = "",
-                          rounds: int = 4, **kwargs: Any) -> Optional[str]:
+                          rounds: int = 6, **kwargs: Any) -> Optional[str]:
         """主对话：允许 AI 用 6 种数据工具（SQL/统计/名单/解析/成员全量/整群全量）。"""
         system = extra_system
         used = {"member": 0, "group": 0, "sql": 0, "history": 0, "stats": 0,
@@ -5089,6 +5089,7 @@ class WxMovieBot(_PluginBase):
                 answer = self.ask_ai(talker, content, extra_system=system, **kwargs)
                 text = str(answer or "")
             handled = False
+            member_direct = ""
             m = None
 
             def _append(tag: str, body: str) -> None:
@@ -5146,6 +5147,7 @@ class WxMovieBot(_PluginBase):
                     else f"找不到成员「{who}」"
                 logger.info(f"{self.plugin_name} 工具 MEMBER：{who} → {wxid or '无'} 近 {days} 天")
                 _append("MEMBER", body)
+                member_direct = str(body or "").strip()
                 handled = True
             if not handled:
                 m = _RE_GROUP_TOOL.search(text)
@@ -5342,7 +5344,14 @@ class WxMovieBot(_PluginBase):
                     rest = text.replace(m.group(0), "", 1).strip() if m else ""
                 except Exception:  # noqa: BLE001
                     rest = ""
-                pending = rest if (rest and _RE_ANY_TOOL.search(rest)) else ""
+                has_more_tools = bool(rest and _RE_ANY_TOOL.search(rest))
+                if member_direct and not has_more_tools:
+                    # 成员发言总结本身就是成品文案，直接回给用户；
+                    # 不能再问模型（它可能把轮次耗在查 rcontact/重复 RESOLVE 上，最后说没拉到记录）
+                    answer = member_direct
+                    pending = ""
+                    break
+                pending = rest if has_more_tools else ""
                 continue
             if not handled:
                 m = _RE_MP3_TOOL.search(text)
