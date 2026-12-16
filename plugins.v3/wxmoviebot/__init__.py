@@ -2655,7 +2655,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.41"
+    plugin_version = "3.16.42"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7647,6 +7647,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页读取已忽略发送者"},
             {"path": "/ignore_remove", "endpoint": self.api_ui_ignore_remove,
              "methods": ["POST"], "auth": "bear", "summary": "Vue 配置页移除已忽略发送者"},
+            {"path": "/fixed_qa", "endpoint": self.api_ui_fixed_qa,
+             "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页展示所有固定问答"},
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
@@ -8621,6 +8623,42 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} Vue 保存配置失败：{error!r}")
             return {"code": 1, "msg": f"保存失败：{error!r}"}
+
+    async def api_ui_fixed_qa(self) -> Dict[str, Any]:
+        """Vue 配置页：展示全部固定问答（自定义 fixed_replies + 内置确定性回复）。"""
+        try:
+            raw_rules = self._fixed_replies_raw or (self._plugin_config or {}).get("fixed_replies") or ""
+            custom = []
+            for keyword, regex, reply in self._parse_fixed_rules(raw_rules):
+                custom.append({
+                    "type": "regex" if regex is not None else "contains",
+                    "keyword": (regex if regex is not None else keyword),
+                    "reply": reply,
+                })
+            builtin = [
+                {"name": "群名查询", "trigger": "这是哪个群 / 这是什么群 / 这个群叫什么 / 群名称是什么（群里 @ 或引用机器人）",
+                 "reply": "这个群叫「{群名}」。\n群名取不到时：群名暂时没取到；当前群 id 是 {群id}。"},
+                {"name": "忽略发送者", "trigger": "/忽略 昵称或wxid\n/取消忽略 昵称或wxid|全部\n/忽略列表",
+                 "reply": "“已加入忽略名单：昵称（wxid）…” / “已移出忽略名单：…” / 当前忽略名单（wxid + 昵称）；修改仅管理员可用。"},
+                {"name": "单会话记忆命令", "trigger": "/清空记忆 /清除记忆 /重置记忆 /忘记上下文 /清空上下文 /清除上下文 /重置上下文 /新对话",
+                 "reply": "🧠 本会话记忆已清空（新会话 rN），接着聊就行。"},
+                {"name": "清空所有记忆（管理员）", "trigger": "/清空所有记忆 /清除所有记忆 /清空全部记忆 /清除全部记忆 /清空所有对话 /清除所有对话",
+                 "reply": "已清空所有会话记忆（MP 会话 + 插件缓存），下一条开始是全新对话。"},
+                {"name": "Emby 账号命令", "trigger": "/注册 用户名 /重置密码 [用户名] /重置 /绑定 /解绑 /我的账号 /我的帐号 /用户列表 /菜单 /帮助 /?（需开启 emby_enabled）",
+                 "reply": "按绑定状态、管理员权限和 Emby 配置动态回复（注册/密码/绑定/解绑结果或命令菜单）。"},
+                {"name": "名片消息", "trigger": "收到微信名片（type=42）",
+                 "reply": "收到名片：{昵称}（{alias}）\n要加好友或查这个人，直接在手机上操作；我只能收发消息。"},
+                {"name": "管理员拦截 / 成员禁用", "trigger": "非管理员触发管理类意图，或命中 member_blocked_commands 正则",
+                 "reply": "配置的 admin_block_reply，默认：这个操作需要管理员在 MoviePilot 网页端执行。"},
+                {"name": "失败 / 答不上来", "trigger": "AI 超时、空回复或工具轮次耗尽",
+                 "reply": "ai_prompt_failed_reply（默认：AI 这次没答上来（超时或服务繁忙）。\n换个说法再试一次；要直接查片就用「搜索 片名」）。"},
+                {"name": "自定义固定回复", "trigger": "fixed_replies：一行一条「关键词 => 回复」或「re:正则 => 回复」；群里需 @ 或引用",
+                 "reply": "命中后立即返回配置的回复，不进 AI；关键词为包含匹配（忽略大小写），同长度按具体规则优先。"},
+            ]
+            return {"custom": custom, "builtin": builtin}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 读取固定问答失败：{error!r}")
+            return {"custom": [], "builtin": []}
 
     @staticmethod
     def _ui_parse_ignore_raw(raw: Any) -> List[str]:

@@ -115,6 +115,47 @@
                 </div>
               </AppleSettingsGroup>
             </div>
+            <div v-if="mainCategory === 'chat' && !searchQuery.trim()" class="p115-section-stack mt-4">
+              <AppleSettingsGroup title="固定问答" subtitle="不调用 AI 的确定性回复 / 自定义 fixed_replies 规则" icon="mdi-comment-question-outline">
+                <template #action>
+                  <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="fixedQaLoading" @click="loadFixedQa">
+                    <v-icon size="14" icon="mdi-refresh" /><span>刷新</span>
+                  </button>
+                </template>
+                <div class="p115-qa-wrap">
+                  <div v-if="fixedQaLoading" class="p115-qa-empty">正在读取固定问答…</div>
+                  <template v-else>
+                    <div class="p115-qa-subtitle">自定义固定回复（fixed_replies）</div>
+                    <div v-if="!fixedQa.custom.length" class="p115-qa-empty">还没有自定义规则。可在上方「固定回复」按「关键词 => 回复」或「re:正则 => 回复」添加。</div>
+                    <div v-else class="p115-qa-table-wrap">
+                      <table class="p115-qa-table">
+                        <thead><tr><th>匹配方式</th><th>关键词 / 正则</th><th>回复</th></tr></thead>
+                        <tbody>
+                          <tr v-for="(rule, idx) in fixedQa.custom" :key="idx">
+                            <td><span class="p115-badge" :class="rule.type === 'regex' ? 'p115-badge--amber' : 'p115-badge--blue'">{{ rule.type === 'regex' ? '正则' : '包含' }}</span></td>
+                            <td><code class="p115-qa-code">{{ rule.keyword }}</code></td>
+                            <td><pre class="p115-qa-pre">{{ rule.reply }}</pre></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div class="p115-qa-subtitle">内置固定问答 / 确定性命令</div>
+                    <div class="p115-qa-table-wrap">
+                      <table class="p115-qa-table">
+                        <thead><tr><th>场景</th><th>触发</th><th>回复 / 行为</th></tr></thead>
+                        <tbody>
+                          <tr v-for="item in fixedQa.builtin" :key="item.name">
+                            <td class="p115-qa-name">{{ item.name }}</td>
+                            <td><pre class="p115-qa-pre">{{ item.trigger }}</pre></td>
+                            <td><pre class="p115-qa-pre">{{ item.reply }}</pre></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </template>
+                </div>
+              </AppleSettingsGroup>
+            </div>
           </div>
         </main>
       </div>
@@ -167,6 +208,8 @@ const loaded = ref({})
 const message = reactive({ text: '', type: 'info' })
 const ignoreList = ref([])
 const ignoreLoading = ref(false)
+const fixedQa = ref({ custom: [], builtin: [] })
+const fixedQaLoading = ref(false)
 
 const fieldGroups = computed(() => {
   const out = []
@@ -248,6 +291,22 @@ async function loadIgnoreList() {
     ignoreLoading.value = false
   }
 }
+async function loadFixedQa() {
+  if (!props.api || typeof props.api.get !== 'function') { fixedQa.value = { custom: [], builtin: [] }; return }
+  fixedQaLoading.value = true
+  try {
+    const data = await props.api.get(`plugin/${PLUGIN_ID}/fixed_qa`)
+    fixedQa.value = {
+      custom: Array.isArray(data?.custom) ? data.custom : [],
+      builtin: Array.isArray(data?.builtin) ? data.builtin : [],
+    }
+  } catch (e) {
+    console.warn('load fixed qa failed', e)
+    fixedQa.value = { custom: [], builtin: [] }
+  } finally {
+    fixedQaLoading.value = false
+  }
+}
 async function removeIgnored(wxid) {
   if (!wxid) return
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -292,6 +351,7 @@ async function loadConfig() {
   loaded.value = JSON.parse(JSON.stringify(merged))
   loading.value = false
   loadIgnoreList()
+  loadFixedQa()
 }
 async function saveConfig() {
   saveLoading.value = true
@@ -308,6 +368,7 @@ async function saveConfig() {
     else emit('save', payload)
     loaded.value = JSON.parse(JSON.stringify(payload))
     loadIgnoreList()
+  loadFixedQa()
     message.text = '配置已保存，插件正在重载（手机模块参数会在下次轮询生效）。'
     message.type = 'success'
     setTimeout(() => { if (message.text) message.text = '' }, 5000)
@@ -651,4 +712,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 .p115-ignore-wxid { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; color: var(--p115-text-primary); white-space: nowrap; }
 .p115-ignore-actions-col { text-align: right !important; white-space: nowrap; }
 .p115-ignore-remove { color: #d34a4a !important; }
+
+/* 固定问答表格 */
+.p115-qa-wrap { padding: 2px 12px 12px; min-width: 0; }
+.p115-qa-empty { padding: 6px 4px 14px; font-size: 0.8rem; color: var(--p115-text-secondary); line-height: 1.6; }
+.p115-qa-subtitle { margin: 12px 4px 8px; font-size: 0.78rem; font-weight: 620; color: var(--p115-text-secondary); }
+.p115-qa-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--p115-border-hairline); border-radius: 11px; margin-bottom: 8px; }
+.p115-qa-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.p115-qa-table th { text-align: left; font-size: 0.72rem; font-weight: 620; color: var(--p115-text-tertiary); padding: 9px 12px; border-bottom: 1px solid var(--p115-border-hairline); background: var(--p115-bg-inset); white-space: nowrap; }
+.p115-qa-table td { padding: 9px 12px; border-bottom: 1px solid var(--p115-border-hairline); vertical-align: top; color: var(--p115-text-primary); }
+.p115-qa-table tbody tr:last-child td { border-bottom: none; }
+.p115-qa-table tbody tr:hover { background: var(--p115-bg-hover); }
+.p115-qa-name { white-space: nowrap; font-weight: 560; }
+.p115-qa-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; white-space: pre-wrap; word-break: break-word; }
+.p115-qa-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--p115-font-sans); font-size: 0.78rem; line-height: 1.55; color: var(--p115-text-primary); }
 </style>
