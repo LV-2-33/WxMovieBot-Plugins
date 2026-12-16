@@ -82,6 +82,12 @@ _RE_FORWARDFILE_TOOL = re.compile(r"\[\[\s*FORWARDFILE\s*[:：]\s*([^\]\s]{1,40}
 _RE_FILEVOICE_TOOL = re.compile(r"\[\[\s*FILEVOICE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_MP3_TOOL = re.compile(r"\[\[\s*(?:VOICEMP3|MP3)\s*[:：]\s*([^#\]\s]{1,40})(?:\s*#\s*(\d{1,25}))?\s*\]\]", re.I)
 _RE_FORWARDMSG_TOOL = re.compile(r"\[\[\s*FORWARDMSG\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*(\d{1,25})\s*\]\]", re.I)
+_RE_DIRECT_FWD = re.compile(
+    r"^\s*(?:(?:请帮我|请帮忙|请帮|帮忙|请|帮我|麻烦你?)\s*)*(?:把\s*)?"
+    r"(?:这条(?:消息|语音|文件)?|这个|它|该消息|该语音|该文件|"
+    r"第一条(?:语音|文件)?|第\s*\d+\s*条(?:语音|文件)?)?\s*"
+    r"(?:原样)?(?:转发|转|发)(?:送)?(?:到|给)\s*"
+    r"([^\s，。！？!?]{1,40})\s*[。！？!?]?\s*$", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 # ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
@@ -1118,6 +1124,28 @@ class WxBridgeModule(_ModuleBase):
                 f"要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]]；"
                 f"如果用户要把这条语音保存/转成 MP3 发到某群，输出 [[VOICEMP3:目标会话]]；"
                 f"不要把 XML 原文放进回复，也不要手写内容。")
+        # 引用消息 + “转发到X” 直接执行（不依赖模型；避免模型空回复/幻觉查群资料）
+        _dm = _RE_DIRECT_FWD.match(content)
+        if _dm and (payload.get("_quoted_file_xml") or payload.get("_quoted_msg_xml")):
+            _dtgt = _dm.group(1).strip().strip("「」『』“”\"\'")
+            _droom = plugin.resolve_room_talker(_dtgt) if _dtgt else ""
+            if _droom:
+                _qf = str(payload.get("_quoted_file") or "").strip()
+                _qfxml = str(payload.get("_quoted_file_xml") or "").strip()
+                _qmsgx = str(payload.get("_quoted_msg_xml") or "").strip()
+                if _qfxml:
+                    plugin._bridge_enqueue(_droom, _qfxml, kind="file")
+                    plugin.enqueue_for_wechat(
+                        talker, f"已提交转发：文件《{_qf or '文件'}》→ {_dtgt}（后台发送）")
+                    logger.info(f"{plugin.plugin_name} 直接转发文件：{talker} → {_droom} "
+                                f"《{_qf}》")
+                    return None
+                if _qmsgx:
+                    plugin._bridge_enqueue(_droom, _qmsgx, kind="forwardmsg")
+                    plugin.enqueue_for_wechat(
+                        talker, f"已提交转发：引用消息 → {_dtgt}（后台发送）")
+                    logger.info(f"{plugin.plugin_name} 直接转发引用消息：{talker} → {_droom}")
+                    return None
         # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
         identity_extra = identity_extra + (
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -1141,7 +1169,7 @@ class WxBridgeModule(_ModuleBase):
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
             "· [[SENDTEXT:目标会话#文本]]  给别的群/私聊发文本（目标可写群id或群名）\n"
             "· [[SENDVOICE:目标会话#路径或URL]]  给指定群发语音\n"
-            "· [[FORWARDMSG:目标会话#源msgId或msgSvrId]]  把指定的历史消息（先用 SQL 查 message 表拿 msgId/msgSvrId，type=34 是语音）原样转发到目标会话；不要求先引用\n"
+            "· [[FORWARDMSG:目标会话#源msgId或msgSvrId]]  把指定的历史消息（先用 SQL 查 message 表拿 msgId/msgSvrId，type=34 是语音）原样转发到目标会话；不要求先引用。目标会话可直接写中文群名/昵称，系统会自动解析，不用先自己查群 id\n"
             "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
             "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
             "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
@@ -2552,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.18"
+    plugin_version = "3.16.19"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
