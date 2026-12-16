@@ -1114,6 +1114,21 @@ class WxBridgeModule(_ModuleBase):
             str(payload.get("senderName") or ""),
             str(payload.get("senderGroupName") or ""),
             str(payload.get("roomName") or ""))
+        # 本条消息 @ 了其他人：必须把 @ 名单交给模型；否则「@Fish桒 他的wxid是什么」
+        # 模型只看到「他的wxid是什么」，会沿用上一轮的人（午夜）答错。
+        _at_text = str(payload.get("atText") or "").strip()
+        if _at_text and is_group:
+            _self_nm = str(payload.get("selfName") or "").strip()
+            _at_tokens = [x.lstrip("@") for x in re.split(r"[\s\u2005]+", _at_text)
+                          if x.startswith("@")]
+            _at_others = [x for x in _at_tokens if x and x != _self_nm]
+            if _at_others:
+                identity_extra += (
+                    f"\n[本条 @ 提及] {_at_text}"
+                    f"\n被 @ 的其他成员：{'、'.join(_at_others)}"
+                    f"\n用户说「他/她/@某人/他的wxid是什么」时，指的就是上面被 @ 的成员；"
+                    f"必须先查该成员的 wxid（用 [[RESOLVE:名字]] 或 SQL/工具），"
+                    f"不要沿用上一轮的人名，也不要凭记忆猜。")
         _qfile = str(payload.get("_quoted_file") or "").strip()
         if _qfile:
             _rec = (plugin._received_files or {}).get(talker) or {}
@@ -2593,7 +2608,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.25"
+    plugin_version = "3.16.26"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
