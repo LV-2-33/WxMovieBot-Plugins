@@ -76,7 +76,7 @@
             <div v-for="group in visibleGroups" :key="group.id" :id="'group-' + group.id" class="p115-section-stack">
               <AppleSettingsGroup :title="group.title" :subtitle="group.subtitle" :icon="group.icon">
                 <template v-for="field in group.fields" :key="field.key">
-                  <AppleSettingsRow :title="field.label" :description="field.desc" :vertical="field.type === 'textarea' || field.type === 'text'" :wide-control="field.type === 'select'">
+                  <AppleSettingsRow :title="field.label" :vertical="field.type === 'textarea' || field.type === 'text'" :wide-control="field.type === 'select'">
                     <v-switch v-if="field.type === 'switch'" v-model="config[field.key]" color="success" density="compact" hide-details inset />
                     <v-select v-else-if="field.type === 'select'" v-model="config[field.key]" :items="field.items" :multiple="field.multiple" :chips="field.chips" :clearable="field.chips" density="compact" variant="outlined" hide-details />
                     <v-textarea v-else-if="field.type === 'textarea'" v-model="config[field.key]" :rows="field.rows || 3" :placeholder="field.placeholder || ''" auto-grow clearable variant="outlined" hide-details />
@@ -221,11 +221,6 @@ const dirtyCount = computed(() => {
 
 function countCategory(cat) {
   return cat.groups.reduce((n, g) => n + (g.fields || []).filter((k) => fields[k]).length, 0)
-}
-function hexToRgba(hex, alpha) {
-  const h = String(hex || '#5bcffa').replace('#', '')
-  const n = parseInt(h.length === 3 ? h.split('').map((x) => x + x).join('') : h, 16)
-  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`
 }
 function jumpToField(hit) {
   searchQuery.value = ''
@@ -527,21 +522,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   flex-shrink: 0;
 }
 
-.p115-nav-icon-box--blue {
-  background: linear-gradient(135deg, #5bcffa 0%, #2eb8f0 100%);
-}
 
-.p115-nav-icon-box--pink {
-  background: linear-gradient(135deg, #f5abb9 0%, #ec849c 100%);
-}
 
-.p115-nav-icon-box--amber {
-  background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
-}
 
-.p115-nav-icon-box--green {
-  background: linear-gradient(135deg, #34c759 0%, #22c55e 100%);
-}
 
 .p115-nav-label {
   flex: 1;

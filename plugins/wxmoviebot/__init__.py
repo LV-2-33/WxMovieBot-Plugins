@@ -48,7 +48,6 @@ import re
 import secrets
 import ssl
 import threading
-import random
 import string
 import sys
 import time
@@ -181,11 +180,6 @@ def _quoted_xml_kind(text: str) -> str:
     return _QUOTED_XML_KIND.get(tag, "消息")
 
 
-def _quoted_xml_is_file(text: str) -> bool:
-    raw = str(text or "")
-    return "<appmsg" in raw and bool(re.search(r"<type>\s*6\s*</type>", raw))
-
-
 _FILE_ACK_RE = re.compile(r"收到[「『]([^」』]{1,120})[」』]文件")
 _RE_APPMSG_SUBTYPE = re.compile(r"<type>\s*(\d+)\s*</type>")
 
@@ -244,8 +238,6 @@ def _clean_share_title(title: str, limit: int = 180) -> str:
     return text
 
 
-_RE_DY_CMD = re.compile(
-    r"^\s*\d+(?:\.\d+)?\s*复制打开抖音[，,、]?\s*(?:看看)?【[^】]*】?\s*")
 _RE_DY_CMD_TAIL = re.compile(
     r"\s*(?:复制此链接|打开Dou音搜索|复制打开抖音|直接观看视频)[^。！!]*?[，,。！!]?\s*$", re.I)
 
@@ -351,6 +343,7 @@ def _share_links_of(text: str) -> List[Tuple[str, str]]:
 from fastapi import Body, Request
 
 from app import schemas
+
 
 # ---- 宿主基类 / 日志：V3 走 app.sdk，旧宿主走 app.plugins / app.log。
 #      这两行是插件能否加载的生死线：写死 app.plugins 在 V3 上直接 ImportError。
@@ -672,8 +665,6 @@ _AI_IDLE_TIMEOUT = 20.0
 #: 结尾像完整句（配合空闲收工：内容已经说完就别丢）
 _AI_SENTENCE_END = "。！？!?…」』”\"'）)】]"
 #: 命中这些词就跳过门控直接进主对话（明显是找片/查库的请求）
-_RE_GATE_FASTPASS = re.compile(
-    r"(片|电影|剧|字幕|4K|2160|1080|下载|订阅|搜索|搜一下|资源|种子|站点|emby|Emby|片源|洗版|磁力|入库)")
 
 #: 把 Agent 工具进度原样发到微信；撤回只由「下一条」触发（新工具进度或最终回答），不按时间
 _TOOL_PROGRESS_MAX = 12
@@ -751,18 +742,15 @@ _REPLY_MEMORY_TTL = 600.0
 _MIRROR_MIN_LEN = 10
 _MIRROR_RATIO = 0.85
 # 每个会话的 AI 轮次串行化：一次只跑一个，回答晚于新消息就丢弃（避免「回复旧消息」）
-_TURN_LOCK_WAIT = 60.0
 _TURN_LOCK_MAX_TALKERS = 300
 # /inbox 同时跑几个 AI 请求（超了就回「忙」，别把宿主线程池占满）
 _INBOX_CONCURRENCY = 4
 _INBOX_BUSY_REPLY = "消息有点多，刚才那条还在处理，缓一下再发。"
 # 最近入站信息只给状态页看，最多每 30 秒落一次盘
-_INCOMING_SAVE_EVERY = 30.0
 # 入站去重：模块网络抖动会重试推送，同一条消息不能触发两次 AI
 _INBOUND_SEEN_TTL = 600.0
 _INBOUND_SEEN_MAX = 2000
 # 群聊策略：smart（默认，AI 自己判断要不要回）/ at（只有被 @ 才回）/ all（全都回）
-_GROUP_POLICIES = ("smart", "at", "all")
 _ACTION_RESULT_RE = re.compile(
     r"(已添加订阅|订阅成功|已订阅|订阅已创建|已加入下载|开始下载|下载任务已添加|"
     r"已入库|整理完成|已整理|已删除订阅|已取消订阅)",
@@ -794,7 +782,6 @@ _BRIDGE_DEFAULTS: Dict[str, Any] = {
     "groupAtOnly": False,
     "aiFirst": True,
 }
-
 
 
 # ---- Emby 账号命令（注册 / 重置 / 绑定 / 一次性密码轮换）
@@ -829,7 +816,6 @@ _EMBY_COMMAND_ALIASES: Dict[str, str] = {
 # ---- 渠道模块专用常量（原来在 wxbridge_module.py）
 SOURCE_TAG = "wxbridge"        # 入站请求必须带这个 source，避免截胡别的渠道
 _MAX_TEXT = 1200               # 一条微信消息最多这么长
-_MAX_LIST_ITEMS = 10           # 媒体/种子列表最多渲染这么多条
 
 
 class WxBridgeModule(_ModuleBase):
@@ -890,15 +876,6 @@ class WxBridgeModule(_ModuleBase):
     def get_name(cls) -> str:
         return cls.CHANNEL_NAME
 
-    def _handle_new_conversation_flag(self, cfg: Dict[str, Any]) -> None:
-        enabled = self._as_bool(cfg.get("new_conversation"), False)
-        done = bool(self.get_data("new_conversation_done"))
-        if enabled and not done:
-            self.start_new_conversation()
-            self.save_data("new_conversation_done", True)
-            logger.info("配置页勾选“新开对话”，已清空上下文并切换 session")
-        elif not enabled and done:
-            self.save_data("new_conversation_done", False)
 
     def stop(self) -> None:
         self._plugin = None
@@ -1114,6 +1091,9 @@ class WxBridgeModule(_ModuleBase):
         # 但还没进「宿主斜杠命令」和「AI」——命中就直接回，宿主不认识 /注册，AI 会抢答成说明。
         is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
         at_hit = plugin.group_at_hit(payload, quote) if is_group else False
+        if is_group and plugin.group_in_cooldown(talker):
+            logger.info(f"群聊冷却中，忽略：talker={talker} content={content[:30]!r}")
+            return None
 
         # ---- 固定回复规则：命中直接回，不调 AI（群里必须先叫我们）
         fixed = plugin.match_fixed_reply(content) if (at_hit or not is_group) else None
@@ -1183,12 +1163,10 @@ class WxBridgeModule(_ModuleBase):
         if is_group and not at_hit:
             logger.info(f"群聊未 @/未引用，丢弃：talker={talker} content={content[:40]!r}")
             return None
+        if not is_admin and not plugin.member_ai_enabled():
+            logger.info(f"普通成员 AI 已关闭，忽略：talker={talker} content={content[:30]!r}")
+            return None
         group_extra = ""
-        plugin.note_recent_chat(
-            talker,
-            str(payload.get("senderGroupName") or payload.get("senderName") or ""),
-            content,
-            bool(payload.get("isSelf")))
         identity_extra = plugin.identity_extra(
             talker, str(payload.get("sender") or ""), is_group,
             str(payload.get("senderName") or ""),
@@ -1377,7 +1355,6 @@ class WxBridgeModule(_ModuleBase):
             plugin.enqueue_for_wechat(talker, text)
 
 
-
     # ------------------------------------------------------------------ 命令菜单
 
     def register_commands(self, commands: Dict[str, dict]) -> None:
@@ -1438,10 +1415,6 @@ class WxBridgeModule(_ModuleBase):
             return plugin.notify_talkers()
         return []
 
-    def _target_of(self, plugin: Any, message: Notification) -> str:
-        """兼容旧调用：单个落点（取第一个）。"""
-        targets = self._targets_of(plugin, message)
-        return targets[0] if targets else ""
 
     def _compose(self, title: Any, text: Any, link: Any) -> str:
         """title + text + link 拼成一条微信文本，洗掉 markdown。"""
@@ -2650,7 +2623,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.37"
+    plugin_version = "3.16.38"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2682,7 +2655,6 @@ class WxMovieBot(_PluginBase):
     _inbox_sem: Any = None
     _recent_replies: Dict[str, List[Any]] = {}
     #: 每个会话最近的聊天片段（给 AI 提供「刚才谁说了什么」）
-    _recent_chat: Dict[str, List[Dict[str, Any]]] = {}
     _mirror_guard: bool = True
     # 每会话轮次：seq 用于判断「回答是否已经过期」，lock 保证同一会话按顺序处理
     _turn_seq: Dict[str, int] = {}
@@ -2695,7 +2667,6 @@ class WxMovieBot(_PluginBase):
     # 进度提示：AI 迟迟不回时，按间隔反复告诉用户「还在查」，避免以为死了
     _progress_on_tool: bool = True    # 真实工具进度行一出现就发（不等兜底）
     _last_incoming: Dict[str, Any] = {}
-    _last_incoming_saved: float = 0.0
     _seen_inbound: Dict[str, float] = {}
     _api_workers: int = 1
     _plugin_config: Dict[str, Any] = {}
@@ -2728,7 +2699,6 @@ class WxMovieBot(_PluginBase):
     _active_quote_xml: Dict[str, str] = {}
     # 语音转码：临时文件 → HTTP 提供给手机模块下载
     _voice_files: Dict[str, Dict[str, Any]] = {}
-    _voice_token: str = ""
     _bridge_public_base: str = ""
     _ffmpeg_encoders: str = ""
     # 通知里是否去掉链接（入库/下载通知常带 ?#/history 这种详情页，微信里没用）
@@ -2850,7 +2820,6 @@ class WxMovieBot(_PluginBase):
             cfg.get("notice_dedupe_seconds"), _NOTICE_DEDUPE_SECONDS)
         self._inbox_sem = threading.Semaphore(_INBOX_CONCURRENCY)
         self._recent_replies = {}
-        self._recent_chat = {}
         self._mirror_guard = self._as_bool(cfg.get("mirror_guard"), True)
         self._turn_seq = {}
         self._turn_locks = {}
@@ -2917,11 +2886,9 @@ class WxMovieBot(_PluginBase):
             self._session_epochs = {}
         self._ai_last_debug = ""
         self._ai_stop_reason = ""
-        self._sse_dbg = 0
         self._ai_tool_events = []
         self._ai_progress_ctx = {}
         self._ai_progress_lock = threading.RLock()
-        self._ai_turns = {}          # 本地历史键表（/新开对话、清空记忆会遍历它）
         self._session_rot = {}
         self._session_turns = {}
         self._session_lock = threading.RLock()
@@ -3003,7 +2970,6 @@ class WxMovieBot(_PluginBase):
             _refusal_mode = "two_stage" if self._ai_refusal_retry else "off"
         self._ai_refusal_mode = _refusal_mode
         self._last_incoming = {}
-        self._last_incoming_saved = 0.0
         self._seen_inbound = {}
         self._bridge = self._load_bridge(cfg)
         # 每次插件加载（首次启动 / 保存配置触发的 reload）都 bump 一次配置版本：
@@ -4105,7 +4071,7 @@ class WxMovieBot(_PluginBase):
             time.sleep(0.8)
 
     def _maybe_send_tool_progress(self, fragment: str) -> None:
-        if not self._progress_tool_to_wechat:
+        if not self._progress_on_tool or not self._progress_tool_to_wechat:
             return
         text = str(fragment or "").strip()
         if not text:
@@ -4123,7 +4089,7 @@ class WxMovieBot(_PluginBase):
             return        # 太密了，等下一次工具事件
         if count >= _TOOL_PROGRESS_MAX:
             return
-        if previous:
+        if previous and self._progress_recall:
             self._recall_progress(previous, talker)      # 下一条来了才撤上一条，不按时间
         message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
         if not message_id:
@@ -4747,47 +4713,6 @@ class WxMovieBot(_PluginBase):
         t = str(text or "").strip().strip("。.!！~ ")
         return t in cls._GREET_ANSWERS
 
-    def is_summary_task(self, content: str) -> bool:
-        """这句话是不是需要拉大量记录的总结类请求（要做很久）。"""
-        text = str(content or "")
-        if self.wants_explicit_sql(text):
-            return False
-        if self.wants_member_records(text) or self.wants_speak_stats(text):
-            return True
-        if self.extract_member_name(text):
-            return True
-        if self.period_summary_days(text):
-            return True
-        if self.days_from_text(text) and any(
-                w in text for w in ("聊天记录", "聊天内容", "消息记录", "记录整理")):
-            return True
-        return False
-
-    def run_summary_bg(self, talker: str, content: str) -> None:
-        """后台跑总结：不占同会话的对话锁，跑完自己发出去。"""
-        try:
-            logger.info(f"{self.plugin_name} 后台总结开始：talker={talker} {content[:40]!r}")
-            ans = self.ask_ai_with_history(talker, content)
-            # 结果要发之前，先撤掉还挂着的那条进度（后台线程不经过 finish_ai_progress）
-            try:
-                self.recall_text_progress(talker)
-            except Exception:  # noqa: BLE001
-                pass
-            if ans:
-                self.enqueue_for_wechat(talker, str(ans))
-                logger.info(f"{self.plugin_name} 后台总结已发出：{len(str(ans))} 字")
-            else:
-                self.enqueue_for_wechat(talker, "这次没整理出来（记录没取到或模型空回复）。")
-        except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 后台总结失败：{error!r}")
-            try:
-                self.recall_text_progress(talker)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.enqueue_for_wechat(talker, f"总结失败了：{error}")
-            except Exception:  # noqa: BLE001
-                pass
 
     _SQL_AGENT_PROMPT = (
         "你是微信群数据的查询助手。你有一个只读 SQL 工具：需要数据时，"
@@ -5060,12 +4985,6 @@ class WxMovieBot(_PluginBase):
             return str(snd[0] or "")
         return ""
 
-    def is_admin_context(self, talker: str) -> bool:
-        """当前这条消息是否管理员（按会话或发送者 wxid 判定）。"""
-        try:
-            return bool(self.is_admin_talker(str(talker or ""), self._admin_sender_of(talker)))
-        except Exception:  # noqa: BLE001
-            return False
 
     def resolve_room_talker(self, target: str) -> str:
         """目标会话：可写 xxx@chatroom / wxid_xxx，也可写群名称或私聊昵称。"""
@@ -5976,18 +5895,6 @@ class WxMovieBot(_PluginBase):
                 return False
         return bool(_RE_TITLE_LIKE.match(raw))
 
-    def note_incoming(self, talker: str, content: str) -> None:
-        """记一笔「刚收到」：内存优先，最多每 30 秒落一次盘（不再每条消息写盘）。"""
-        now = time.time()
-        self._last_incoming = {"talker": talker, "content": (content or "")[:200],
-                               "ts": int(now)}
-        if now - self._last_incoming_saved < _INCOMING_SAVE_EVERY:
-            return
-        self._last_incoming_saved = now
-        try:
-            self.save_data("last_incoming", self._last_incoming)
-        except Exception:  # noqa: BLE001
-            pass
 
     def _talker_epoch(self, talker: str) -> int:
         return 0
@@ -6047,6 +5954,16 @@ class WxMovieBot(_PluginBase):
             logger.info("未找到 _OpenAIStreamingHandlerMixin，跳过 thread_id 补丁")
         return patched
 
+    def _handle_new_conversation_flag(self, cfg: Dict[str, Any]) -> None:
+        enabled = self._as_bool(cfg.get("new_conversation"), False)
+        done = bool(self.get_data("new_conversation_done"))
+        if enabled and not done:
+            self.start_new_conversation()
+            self.save_data("new_conversation_done", True)
+            logger.info("配置页勾选“新开对话”，已清空上下文并切换 session")
+        elif not enabled and done:
+            self.save_data("new_conversation_done", False)
+
     def start_new_conversation(self) -> Dict[str, Any]:
         """清空本地上下文并换一个 session key，让宿主新开一条对话。"""
         self._session_nonce = int(self._session_nonce or 0) + 1
@@ -6054,17 +5971,12 @@ class WxMovieBot(_PluginBase):
             self.save_data("session_nonce", self._session_nonce)
         except Exception:  # noqa: BLE001
             pass
-        for key in list(getattr(self, "_ai_turns", {}) or {}):
-            self._forget_ai_turns(key)
         logger.info(f"AI 已新开对话：nonce={self._session_nonce}")
         return {"nonce": self._session_nonce, "ok": True}
 
     def reset_session(self, talker: str = "", all_talkers: bool = False) -> Dict[str, Any]:
         """清空 AI 上下文（不再维护会话版本号）。"""
-        if all_talkers:
-            for key in list(getattr(self, "_ai_turns", {}) or {}):
-                self._forget_ai_turns(key)
-        elif talker:
+        if talker and not all_talkers:
             self._forget_ai_turns(talker)
         logger.info(f"AI 上下文已清空：talker={talker or '(all)'}")
         return {"talker": talker, "ok": True}
@@ -6565,41 +6477,15 @@ class WxMovieBot(_PluginBase):
         return self.is_mirror(str(payload.get("talker") or ""), quoted, min_len=4)
 
 
-
     def progress_on_tool(self) -> bool:
         return self._progress_on_tool
 
-
-
-
-
-
-    def progress_recall_enabled(self) -> bool:
-        return self._progress_recall
 
     def should_suppress_ai_action(self, text: str) -> bool:
         """AI 回复明显是「订阅/下载成功」这类动作结果，且通知已开启 → 只保留通知。"""
         return bool(self._suppress_ai_action and self._enabled and self._notify_enabled
                     and text and _ACTION_RESULT_RE.search(text))
 
-    def note_recent_chat(self, talker: str, name: str, text: str, is_self: bool = False) -> None:
-        """记一条最近的聊天（供 AI 回答“刚才谁说了什么”）。"""
-        body = str(text or "").strip()
-        if not talker or not body or body.startswith("/"):
-            return
-        try:
-            with self._lock():
-                items = list(self._recent_chat.get(talker) or [])
-                items.append({"name": str(name or "").strip() or "某人",
-                              "text": body[:120],
-                              "send": bool(is_self),
-                              "ts": int(time.time())})
-                self._recent_chat[talker] = items[-20:]
-                if len(self._recent_chat) > 200:
-                    for old_talker in list(self._recent_chat)[:-200]:
-                        self._recent_chat.pop(old_talker, None)
-        except Exception:  # noqa: BLE001
-            return
 
     _HISTORY_HINTS = (
         "总结", "回顾", "整理", "刚才", "刚刚", "上面", "上一条", "前面",
@@ -6608,27 +6494,7 @@ class WxMovieBot(_PluginBase):
     )
 
     @classmethod
-    def wants_chat_history(cls, text: str) -> bool:
-        """判断用户是不是在问「刚才/总结/记录」，只有这种才注入最近聊天。"""
-        body = str(text or "").strip()
-        if not body:
-            return False
-        return any(word in body for word in cls._HISTORY_HINTS)
 
-    def recent_chat_extra(self, talker: str, limit: int = 6) -> str:
-        """把最近几条聊天拼成提示词片段；没有就返回空串。"""
-        try:
-            items = list((self._recent_chat.get(talker) or []))[-limit:]
-        except Exception:  # noqa: BLE001
-            return ""
-        if not items:
-            return ""
-        lines = ["[最近的聊天]"]
-        for it in items:
-            who = "机器人" if it.get("send") else (it.get("name") or "某人")
-            lines.append(f"{who}：{it.get('text')}")
-        lines.append("上面是最近几条原话，可以据此回答“刚才谁说了什么”，不要逐条复述。")
-        return "\n".join(lines)
 
     def identity_extra(self, talker: str, sender: str, is_group: bool,
                        sender_name: str = "", group_name: str = "",
@@ -6678,6 +6544,9 @@ class WxMovieBot(_PluginBase):
         "/清空所有记忆", "/清除所有记忆", "/清空全部记忆", "/清除全部记忆",
         "/清空所有对话", "/清除所有对话",
     )
+
+    def member_ai_enabled(self) -> bool:
+        return bool(getattr(self, "_member_ai", True))
 
     def is_ignored_sender(self, sender: str) -> bool:
         who = str(sender or "").strip()
@@ -7070,7 +6939,6 @@ class WxMovieBot(_PluginBase):
         return True
 
 
-
     def progress(self, talker: str, text: str, min_gap: float = 5.0,
                  max_per_turn: int = 6) -> None:
         """按「实际进展」发一条进度消息（服务端发，模块只负责投递）。"""
@@ -7112,8 +6980,6 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 进度 → {talker}：{body[:40]}")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 进度发送失败：{error!r}")
-
-
 
 
     def save_fixed_replies(self, raw: str) -> int:
@@ -7731,6 +7597,8 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/share_test", "endpoint": self.api_wxbridge_share_test,
              "methods": ["GET"], "auth": "apikey",
              "summary": "分享口令解析自检（不入队、不发微信）"},
+            {"path": "/wxbridge/voice_get", "endpoint": self.api_wxbridge_voice_get,
+             "methods": ["GET"], "auth": "apikey", "summary": "下载转码后的语音文件（SILK/AMR）"},
             {"path": "/wxbridge/debug", "endpoint": self.api_wxbridge_debug,
              "methods": ["GET"], "auth": "apikey", "summary": "诊断：宿主认不认我们的模块"},
         ]

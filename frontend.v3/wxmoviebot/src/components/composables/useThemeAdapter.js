@@ -74,19 +74,8 @@ export function useThemeAdapter() {
 
   const themeMode = computed(() => (isDark.value ? 'dark' : 'light'));
 
-  const dialogContentClass = computed(() => {
-    const classes = ['p115-dialog-overlay'];
-    classes.push(isDark.value ? 'p115-mode-dark' : 'p115-mode-light');
-    if (isTransparent.value) {
-      classes.push('p115-mode-transparent');
-    }
-    return classes.join(' ');
-  });
-
   return {
-    isDark,
     isTransparent,
     themeMode,
-    dialogContentClass,
   };
 }
