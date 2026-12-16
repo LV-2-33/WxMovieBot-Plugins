@@ -135,7 +135,7 @@ const fieldGroups = computed(() => {
   const out = []
   for (const cat of categories) {
     for (const g of cat.groups) {
-      const fs = (g.fields || []).filter((k) => fields[k])
+      const fs = (g.fields || []).filter((k) => fields[k]).map((k) => ({ key: k, ...fields[k] }))
       if (!fs.length) continue
       out.push({ id: `${cat.key}:${g.key}`, catKey: cat.key, catLabel: cat.label, title: g.key, subtitle: cat.label, icon: cat.icon, fields: fs })
     }
@@ -148,8 +148,8 @@ const visibleGroups = computed(() => {
   if (q) {
     const fg = []
     for (const g of fieldGroups.value) {
-      const fs = g.fields.filter((k) => {
-        const f = fields[k]
+      const fs = g.fields.filter((f) => {
+        const k = f.key
         return k.toLowerCase().includes(q) || String(f.label || '').toLowerCase().includes(q)
       })
       if (fs.length) fg.push({ ...g, fields: fs, subtitle: `${g.catLabel} · ${g.title}` })
@@ -164,8 +164,8 @@ const searchResults = computed(() => {
   if (!q) return []
   const hits = []
   for (const g of fieldGroups.value) {
-    for (const k of g.fields) {
-      const f = fields[k]
+    for (const f of g.fields) {
+      const k = f.key
       if (k.toLowerCase().includes(q) || String(f.label || '').toLowerCase().includes(q)) {
         hits.push({ key: k, label: f.label, group: g.title, categoryLabel: g.catLabel, catKey: g.catKey })
       }
