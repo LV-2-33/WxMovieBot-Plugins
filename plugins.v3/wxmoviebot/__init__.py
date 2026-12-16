@@ -72,7 +72,7 @@ _RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]
 _RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
 _RE_ANY_TOOL = re.compile(
     r"\[\[\s*(?:HISTORY|SQL|STATS|RESOLVE|ROOMNAMES|MEMBER|GROUP|VIDEO|IMAGE|VOICE|"
-    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF|FORWARDFILE|FILEVOICE|VOICEMP3|MP3)\b", re.I)
+    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF|FORWARDFILE|FILEVOICE|VOICEMP3|MP3|FORWARDMSG)\b", re.I)
 _RE_SENDTEXT_TOOL = re.compile(r"\[\[\s*SENDTEXT\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,2000}?)\s*\]\]", re.I | re.S)
 _RE_SENDVOICE_TOOL = re.compile(r"\[\[\s*SENDVOICE\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_FORWARDQ_TOOL = re.compile(r"\[\[\s*FORWARDQUOTE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
@@ -80,7 +80,8 @@ _RE_HISTORYOF_TOOL = re.compile(r"\[\[\s*HISTORYOF\s*[:：]\s*([^#\]\s]{1,40})\s
 _RE_SUMMARYOF_TOOL = re.compile(r"\[\[\s*SUMMARYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
 _RE_FORWARDFILE_TOOL = re.compile(r"\[\[\s*FORWARDFILE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_FILEVOICE_TOOL = re.compile(r"\[\[\s*FILEVOICE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
-_RE_MP3_TOOL = re.compile(r"\[\[\s*(?:VOICEMP3|MP3)\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
+_RE_MP3_TOOL = re.compile(r"\[\[\s*(?:VOICEMP3|MP3)\s*[:：]\s*([^#\]\s]{1,40})(?:\s*#\s*(\d{1,25}))?\s*\]\]", re.I)
+_RE_FORWARDMSG_TOOL = re.compile(r"\[\[\s*FORWARDMSG\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*(\d{1,25})\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 # ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
@@ -1127,7 +1128,8 @@ class WxBridgeModule(_ModuleBase):
             "rcontact(username,nickname,conRemark,alias)、"
             "chatroom(chatroomname,memberlist,displayname,membercount)；"
             "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
-            "type: 1文字 3图片 34语音 43视频 49卡片/文件；直接查表，别查 sqlite_master\n"
+            "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
+            "直接查表，别查 sqlite_master\n"
             "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
             "· [[RESOLVE:名字]]   群昵称 → wxid\n"
             "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
@@ -1138,6 +1140,7 @@ class WxBridgeModule(_ModuleBase):
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
             "· [[SENDTEXT:目标会话#文本]]  给别的群/私聊发文本（目标可写群id或群名）\n"
             "· [[SENDVOICE:目标会话#路径或URL]]  给指定群发语音\n"
+            "· [[FORWARDMSG:目标会话#源msgId或msgSvrId]]  把指定的历史消息（先用 SQL 查 message 表拿 msgId/msgSvrId，type=34 是语音）原样转发到目标会话；不要求先引用\n"
             "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
             "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
             "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
@@ -2548,7 +2551,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.16"
+    plugin_version = "3.16.17"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3943,7 +3946,18 @@ class WxMovieBot(_PluginBase):
             pass
 
     def _recall_progress(self, cmd_id: str, talker: str = "") -> None:
-        """撤回工具进度：失败重试一次，并把结果落日志（之前只打 cmdId，看不出成败）。"""
+        """撤回工具进度：优先按会话撤回「最后一条 🛠」（模块校验非 🛠 会跳过，不会误撤回答）。
+
+        不靠 cmdId→msgId 反查：相同进度文案连续出现时，反查可能拿到上一条已撤回的旧 msgId
+        （表现为「不可撤回」且新 🛠 留在聊天里）。
+        """
+        if talker:
+            try:
+                self._bridge_enqueue(talker, "", kind="recall", msg_id=0)
+                logger.info(f"{self.plugin_name} 进度撤回(末条)：talker={talker}")
+                return
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 进度撤回(末条)失败：{error!r}")
         if not cmd_id:
             return
         for attempt in (1, 2):
@@ -3980,12 +3994,7 @@ class WxMovieBot(_PluginBase):
             return
         if previous:
             self._recall_progress(previous, talker)      # 下一条来了才撤上一条，不按时间
-        # 进度文案唯一化：同一轮/多轮常出现相同的「🛠 （查询了 1 次数据）」，
-        # 模块按正文找回 msgId 时会拿到上一条已撤回的旧 msgId，导致新进度撤不掉。
-        _pseq = int(getattr(self, "_progress_seq", 0) or 0) + 1
-        self._progress_seq = _pseq
-        _ptext = "🛠 " + text[:80] + ("\u200b" * ((_pseq % 32) + 1))
-        message_id = self.enqueue_for_wechat(talker, _ptext)
+        message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
         if not message_id:
             return
         with self._progress_lock():
@@ -4882,6 +4891,16 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 语音准备失败，按原样发送：{error!r}")
             return raw
 
+    @staticmethod
+    def _synthetic_quote_xml(src_id: str) -> str:
+        """按 msgId 或 msgSvrId 构造最小引用 XML，交给模块 forwardAnyViaOfficialFlow。"""
+        sid = str(src_id or "").strip()
+        if not sid.isdigit():
+            return ""
+        return ("<msg><appmsg><title>fwd</title><type>57</type><refermsg><type>0</type>"
+                f"<svrid>{sid}</svrid><fromusr></fromusr><content></content>"
+                "</refermsg></appmsg></msg>")
+
     def _file_source_for(self, talker: str):
         """当前该用的文件：(name, xml)。优先引用的文件消息，其次最近收到的文件。"""
         rec = dict((getattr(self, "_received_files", {}) or {}).get(talker) or {})
@@ -5150,6 +5169,20 @@ class WxMovieBot(_PluginBase):
                                         f"{qbody[:40]!r}")
                     handled = True
             if not handled:
+                m = _RE_FORWARDMSG_TOOL.search(text)
+                if m and used.get("forwardmsg", 0) < 3:
+                    used["forwardmsg"] = used.get("forwardmsg", 0) + 1
+                    tgt, src_id = m.group(1).strip(), m.group(2).strip()
+                    room = self.resolve_room_talker(tgt)
+                    if not room:
+                        _append("FORWARDMSG", f"找不到目标会话：{tgt}")
+                    else:
+                        _qxml = self._synthetic_quote_xml(src_id)
+                        self._bridge_enqueue(room, _qxml, kind="forwardmsg")
+                        _append("FORWARDMSG", f"已把源消息 {src_id} 后台转发到 {room}")
+                        logger.info(f"{self.plugin_name} 工具 FORWARDMSG：源 {src_id} → {room}")
+                    handled = True
+            if not handled:
                 m = _RE_HISTORYOF_TOOL.search(text)
                 if m and used.get("historyof", 0) < 2:
                     used["historyof"] = used.get("historyof", 0) + 1
@@ -5197,16 +5230,19 @@ class WxMovieBot(_PluginBase):
                 if m and used.get("voicemp3", 0) < 2:
                     used["voicemp3"] = used.get("voicemp3", 0) + 1
                     tgt = m.group(1).strip()
+                    _src_id = (m.group(2) or "").strip() if m.lastindex and m.lastindex >= 2 else ""
                     _qxml = str((getattr(self, "_active_quote_xml", {}) or {}).get(talker) or "")
+                    if _src_id:
+                        _qxml = self._synthetic_quote_xml(_src_id)
                     if not _qxml:
-                        _append("VOICEMP3", "请先引用一条语音消息再让我转 MP3")
+                        _append("VOICEMP3", "请先引用一条语音消息，或给出语音消息的 msgId/msgSvrId")
                     else:
                         room = self.resolve_room_talker(tgt)
                         if not room:
                             _append("VOICEMP3", f"找不到目标会话：{tgt}")
                         else:
                             self._bridge_enqueue(room, _qxml, kind="voicemp3")
-                            _append("VOICEMP3", f"已把引用的语音转成 MP3 并发到 {room}（后台处理）")
+                            _append("VOICEMP3", f"已把语音转成 MP3 并发到 {room}（后台处理）")
                             logger.info(f"{self.plugin_name} 工具 VOICEMP3：{talker} → {room}")
                     handled = True
             if not handled:
@@ -5273,7 +5309,8 @@ class WxMovieBot(_PluginBase):
                        _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                        _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
                        _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
-                       _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL):
+                       _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL,
+                       _RE_FORWARDMSG_TOOL):
                 cleaned = rx.sub("", cleaned)
             answer = cleaned.strip() or None
         return answer
@@ -5286,7 +5323,8 @@ class WxMovieBot(_PluginBase):
                    _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                    _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
                    _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
-                   _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL):
+                   _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL,
+                   _RE_FORWARDMSG_TOOL):
             cleaned = rx.sub("", cleaned)
         return cleaned.strip() or None
 
