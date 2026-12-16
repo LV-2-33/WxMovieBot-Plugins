@@ -1122,7 +1122,12 @@ class WxBridgeModule(_ModuleBase):
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
             "不需要就别输出任何标记）：\n"
             "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
-            "· [[SQL:SELECT …]]  只读聚合查询（单条，≤200 行）\n"
+            "· [[SQL:SELECT …]]  只读查询（单条，≤200 行）。库表："
+            "message(msgId,type,isSend,createTime,talker,content)、"
+            "rcontact(username,nickname,conRemark,alias)、"
+            "chatroom(chatroomname,memberlist,displayname,membercount)；"
+            "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
+            "type: 1文字 3图片 34语音 43视频 49卡片/文件；直接查表，别查 sqlite_master\n"
             "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
             "· [[RESOLVE:名字]]   群昵称 → wxid\n"
             "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
@@ -2543,7 +2548,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.15"
+    plugin_version = "3.16.16"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3975,7 +3980,12 @@ class WxMovieBot(_PluginBase):
             return
         if previous:
             self._recall_progress(previous, talker)      # 下一条来了才撤上一条，不按时间
-        message_id = self.enqueue_for_wechat(talker, "🛠 " + text[:80])
+        # 进度文案唯一化：同一轮/多轮常出现相同的「🛠 （查询了 1 次数据）」，
+        # 模块按正文找回 msgId 时会拿到上一条已撤回的旧 msgId，导致新进度撤不掉。
+        _pseq = int(getattr(self, "_progress_seq", 0) or 0) + 1
+        self._progress_seq = _pseq
+        _ptext = "🛠 " + text[:80] + ("\u200b" * ((_pseq % 32) + 1))
+        message_id = self.enqueue_for_wechat(talker, _ptext)
         if not message_id:
             return
         with self._progress_lock():
@@ -5239,6 +5249,19 @@ class WxMovieBot(_PluginBase):
                     handled = True
             if not handled:
                 break
+        if not self._to_answer_text(answer) and not self._to_answer_text(pending):
+            # 工具轮次用完（或模型一直只回工具标记）→ 强制基于已拿到的工具结果直接回答
+            try:
+                forced = self.ask_ai(
+                    talker, content,
+                    extra_system=(system + "\n[系统] 工具轮次已用完，请基于以上工具结果"
+                                           "直接回答用户；不要再输出任何 [[...]] 工具标记。"),
+                    **kwargs)
+                if self._to_answer_text(forced):
+                    answer = forced
+                    pending = ""
+            except Exception:  # noqa: BLE001
+                pass
         if answer and not pending:
             answer = self._to_answer_text(answer)
         elif pending:
