@@ -2650,7 +2650,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.30"
+    plugin_version = "3.16.31"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7662,6 +7662,10 @@ class WxMovieBot(_PluginBase):
     def get_api(self) -> List[Dict[str, Any]]:
         """WxBridge 用的 HTTP 契约（这一层保持不变，模块侧才重写了）。"""
         return [
+            {"path": "/get_config", "endpoint": self.api_ui_get_config,
+             "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页读取配置"},
+            {"path": "/save_config", "endpoint": self.api_ui_save_config,
+             "methods": ["POST"], "auth": "bear", "summary": "Vue 配置页保存配置"},
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
@@ -8480,7 +8484,7 @@ class WxMovieBot(_PluginBase):
             ]
         return options
 
-    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+    def _legacy_get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         return [
             {
                 "component": "VForm",
@@ -9255,6 +9259,55 @@ class WxMovieBot(_PluginBase):
             "share_quote": True,
             "share_parse_groups": "",
         }
+
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """MoviePilot V3 Vue 组件配置页（参考 Apple HIG 设计语言）。"""
+        return "vue", "dist/assets"
+
+    def get_form(self):
+        """Vue 模式下返回 None + 初始配置数据。"""
+        return None, self._legacy_get_form()[1]
+
+    async def api_ui_get_config(self) -> Dict[str, Any]:
+        """Vue 配置页读取当前配置（默认值 + 已保存值）。"""
+        try:
+            _, defaults = self._legacy_get_form()
+            cfg = dict(defaults)
+            cfg.update(self._plugin_config or {})
+            return cfg
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 读取配置失败：{error!r}")
+            return {}
+
+    async def api_ui_save_config(self, request: Request) -> Dict[str, Any]:
+        """Vue 配置页保存配置并重载插件。"""
+        try:
+            data = await request.json()
+        except Exception as error:  # noqa: BLE001
+            return {"code": 1, "msg": f"无效 JSON：{error!r}"}
+        if not isinstance(data, dict):
+            return {"code": 1, "msg": "配置格式无效"}
+        try:
+            _, defaults = self._legacy_get_form()
+            merged = dict(defaults)
+            for k, v in data.items():
+                if k in defaults:
+                    merged[k] = v
+            ok = True
+            if hasattr(self, "update_config"):
+                ok = self.update_config(merged)
+            self._plugin_config = dict(merged)
+            try:
+                self.init_plugin(config=merged)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} Vue 保存后 init_plugin 警告：{error!r}")
+            logger.info(f"{self.plugin_name} Vue 配置页保存配置：keys={len(merged)} ok={ok}")
+            return {"code": 0 if ok is not False else 1,
+                    "msg": "保存成功" if ok is not False else "保存失败", "success": ok is not False}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} Vue 保存配置失败：{error!r}")
+            return {"code": 1, "msg": f"保存失败：{error!r}"}
 
     def get_page(self) -> List[dict]:
         """状态页：模块有没有真的在跑，一眼可见。"""
