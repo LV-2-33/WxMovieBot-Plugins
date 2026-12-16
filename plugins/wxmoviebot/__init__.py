@@ -2650,7 +2650,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.35"
+    plugin_version = "3.16.36"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7666,6 +7666,10 @@ class WxMovieBot(_PluginBase):
              "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页读取配置"},
             {"path": "/save_config", "endpoint": self.api_ui_save_config,
              "methods": ["POST"], "auth": "bear", "summary": "Vue 配置页保存配置"},
+            {"path": "/ignore_list", "endpoint": self.api_ui_ignore_list,
+             "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页读取已忽略发送者"},
+            {"path": "/ignore_remove", "endpoint": self.api_ui_ignore_remove,
+             "methods": ["POST"], "auth": "bear", "summary": "Vue 配置页移除已忽略发送者"},
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
@@ -9308,6 +9312,90 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} Vue 保存配置失败：{error!r}")
             return {"code": 1, "msg": f"保存失败：{error!r}"}
+
+    @staticmethod
+    def _ui_parse_ignore_raw(raw: Any) -> List[str]:
+        if isinstance(raw, (list, tuple, set)):
+            items = [str(x) for x in raw]
+        else:
+            items = re.split(r"[\s,，;；]+", str(raw or ""))
+        out: List[str] = []
+        for x in items:
+            x = str(x or "").strip()
+            if x and (x.lower().startswith("wxid_") or x == "filehelper") and x not in out:
+                out.append(x)
+        return out
+
+    async def api_ui_ignore_list(self) -> Dict[str, Any]:
+        """Vue 配置页：列出已忽略发送者（配置项 + 运行时数据）。"""
+        try:
+            cfg_set = set(self._ui_parse_ignore_raw((self._plugin_config or {}).get("ignore_wxids")))
+            saved_set = set(self._ui_parse_ignore_raw(self.get_data("ignore_wxids")))
+            names = getattr(self, "_ignore_names", {}) or {}
+            all_ids = sorted(set(getattr(self, "_ignore_wxids", set()) or set()) | cfg_set | saved_set)
+            items = []
+            for wxid in all_ids:
+                src = []
+                if wxid in cfg_set:
+                    src.append("配置项")
+                if wxid in saved_set:
+                    src.append("命令")
+                if wxid not in cfg_set and wxid not in saved_set:
+                    src.append("当前生效")
+                item = {
+                    "wxid": wxid,
+                    "name": str(names.get(wxid) or ""),
+                    "source": " + ".join(src),
+                }
+                items.append(item)
+            return {"items": items, "total": len(items)}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 读取忽略名单失败：{error!r}")
+            return {"items": [], "total": 0, "error": str(error)}
+
+    async def api_ui_ignore_remove(self, request: Request) -> Dict[str, Any]:
+        """Vue 配置页：从配置项与运行时忽略名单同时移除一个 wxid。"""
+        try:
+            data = await request.json()
+        except Exception as error:  # noqa: BLE001
+            return {"code": 1, "success": False, "msg": f"无效 JSON：{error!r}"}
+        if not isinstance(data, dict):
+            return {"code": 1, "success": False, "msg": "参数格式无效"}
+        wxid = str(data.get("wxid") or "").strip()
+        if not wxid:
+            return {"code": 1, "success": False, "msg": "缺少 wxid"}
+        try:
+            # 1) 内存运行时名单
+            runtime = set(getattr(self, "_ignore_wxids", set()) or set())
+            runtime.discard(wxid)
+            self._ignore_wxids = runtime
+            names = dict(getattr(self, "_ignore_names", {}) or {})
+            names.pop(wxid, None)
+            self._ignore_names = names
+            # 2) 群命令保存的数据
+            saved = [x for x in self._ui_parse_ignore_raw(self.get_data("ignore_wxids")) if x != wxid]
+            self.save_data("ignore_wxids", saved)
+            self.save_data("ignore_names", names)
+            # 3) 配置项 ignore_wxids（保留其他 wxid）
+            _, defaults = self._legacy_get_form()
+            merged = dict(defaults)
+            merged.update(self._plugin_config or {})
+            remaining = [x for x in self._ui_parse_ignore_raw(merged.get("ignore_wxids")) if x != wxid]
+            merged["ignore_wxids"] = ", ".join(remaining)
+            ok = True
+            if hasattr(self, "update_config"):
+                ok = self.update_config(merged)
+            self._plugin_config = dict(merged)
+            try:
+                self.init_plugin(config=merged)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 移除忽略发送者后 init_plugin 警告：{error!r}")
+            logger.info(f"{self.plugin_name} Vue 配置页移除忽略发送者：{wxid} ok={ok}")
+            return {"code": 0 if ok is not False else 1, "success": ok is not False,
+                    "msg": "已移除忽略发送者" if ok is not False else "配置保存失败"}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 移除忽略发送者失败：{error!r}")
+            return {"code": 1, "success": False, "msg": f"移除失败：{error!r}"}
 
     def get_page(self) -> List[dict]:
         """状态页：模块有没有真的在跑，一眼可见。"""

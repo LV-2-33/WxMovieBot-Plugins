@@ -85,6 +85,36 @@
                 </template>
               </AppleSettingsGroup>
             </div>
+            <div v-if="mainCategory === 'permission' && !searchQuery.trim()" class="p115-section-stack mt-4">
+              <AppleSettingsGroup title="已忽略的发送者" subtitle="配置项与 /忽略 命令加入的 wxid；移除会同时清理配置项和运行时名单" icon="mdi-account-cancel-outline">
+                <template #action>
+                  <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="ignoreLoading" @click="loadIgnoreList">
+                    <v-icon size="14" icon="mdi-refresh" /><span>刷新</span>
+                  </button>
+                </template>
+                <div class="p115-ignore-wrap">
+                  <div v-if="ignoreLoading" class="p115-ignore-empty">正在读取忽略名单…</div>
+                  <div v-else-if="!ignoreList.length" class="p115-ignore-empty">还没有忽略任何发送者。可在上方「忽略发送者 wxid」填写后保存，或在微信里发 /忽略 昵称 / wxid。</div>
+                  <div v-else class="p115-ignore-table-wrap">
+                    <table class="p115-ignore-table">
+                      <thead>
+                        <tr><th>wxid</th><th>备注 / 昵称</th><th>来源</th><th class="p115-ignore-actions-col">操作</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="item in ignoreList" :key="item.wxid">
+                          <td><code class="p115-ignore-wxid">{{ item.wxid }}</code></td>
+                          <td>{{ item.name || '—' }}</td>
+                          <td><span class="p115-badge p115-badge--blue">{{ item.source || '忽略名单' }}</span></td>
+                          <td class="p115-ignore-actions-col">
+                            <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm p115-ignore-remove" @click="removeIgnored(item.wxid)">移除</button>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </AppleSettingsGroup>
+            </div>
           </div>
         </main>
       </div>
@@ -135,6 +165,8 @@ const searchInputRef = ref(null)
 const config = reactive({})
 const loaded = ref({})
 const message = reactive({ text: '', type: 'info' })
+const ignoreList = ref([])
+const ignoreLoading = ref(false)
 
 const fieldGroups = computed(() => {
   const out = []
@@ -207,6 +239,42 @@ function resetToLoaded() {
   for (const k of Object.keys(config)) delete config[k]
   Object.assign(config, JSON.parse(JSON.stringify(loaded.value)))
 }
+async function loadIgnoreList() {
+  if (!props.api || typeof props.api.get !== 'function') { ignoreList.value = []; return }
+  ignoreLoading.value = true
+  try {
+    const data = await props.api.get(`plugin/${PLUGIN_ID}/ignore_list`)
+    const items = Array.isArray(data) ? data : (data?.items || [])
+    ignoreList.value = Array.isArray(items) ? items : []
+  } catch (e) {
+    console.warn('load ignore list failed', e)
+    ignoreList.value = []
+  } finally {
+    ignoreLoading.value = false
+  }
+}
+async function removeIgnored(wxid) {
+  if (!wxid) return
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(`确认移除已忽略发送者 ${wxid}？`)) return
+  }
+  try {
+    if (!props.api || typeof props.api.post !== 'function') throw new Error('保存接口不可用')
+    const res = await props.api.post(`plugin/${PLUGIN_ID}/ignore_remove`, { wxid })
+    if (res && res.code !== undefined && res.code !== 0) throw new Error(res.msg || '移除失败')
+    // 同步上方 ignore_wxids 字段与已保存快照，避免出现未保存提示
+    const remain = String(config.ignore_wxids || '').split(/[\s,，;；]+/).filter((x) => x && x !== wxid)
+    config.ignore_wxids = remain.join(', ')
+    loaded.value.ignore_wxids = config.ignore_wxids
+    await loadIgnoreList()
+    message.text = `已移除忽略发送者：${wxid}`
+    message.type = 'success'
+    setTimeout(() => { if (message.text === `已移除忽略发送者：${wxid}`) message.text = '' }, 4000)
+  } catch (e) {
+    message.text = `移除失败：${e?.message || e}`
+    message.type = 'error'
+  }
+}
 async function loadConfig() {
   loading.value = true
   let data = null
@@ -228,6 +296,7 @@ async function loadConfig() {
   Object.assign(config, merged)
   loaded.value = JSON.parse(JSON.stringify(merged))
   loading.value = false
+  loadIgnoreList()
 }
 async function saveConfig() {
   saveLoading.value = true
@@ -243,6 +312,7 @@ async function saveConfig() {
     if (!saved) emit('save', payload)
     else emit('save', payload)
     loaded.value = JSON.parse(JSON.stringify(payload))
+    loadIgnoreList()
     message.text = '配置已保存，插件正在重载（手机模块参数会在下次轮询生效）。'
     message.type = 'success'
     setTimeout(() => { if (message.text) message.text = '' }, 5000)
@@ -585,4 +655,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 .p115-search-results { max-height: 50vh; overflow: auto; }
 .p115-search-hit { width: 100%; }
 .p115-settings-section .p115-bezel-core { overflow: visible; }
+
+/* 已忽略发送者表格 */
+.p115-ignore-wrap { padding: 2px 12px 12px; min-width: 0; }
+.p115-ignore-empty { padding: 18px 8px; font-size: 0.8rem; color: var(--p115-text-secondary); line-height: 1.6; }
+.p115-ignore-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--p115-border-hairline); border-radius: 11px; }
+.p115-ignore-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.p115-ignore-table th { text-align: left; font-size: 0.72rem; font-weight: 620; color: var(--p115-text-tertiary); padding: 9px 12px; border-bottom: 1px solid var(--p115-border-hairline); background: var(--p115-bg-inset); white-space: nowrap; }
+.p115-ignore-table td { padding: 9px 12px; border-bottom: 1px solid var(--p115-border-hairline); vertical-align: middle; color: var(--p115-text-primary); }
+.p115-ignore-table tbody tr:last-child td { border-bottom: none; }
+.p115-ignore-table tbody tr:hover { background: var(--p115-bg-hover); }
+.p115-ignore-wxid { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; color: var(--p115-text-primary); white-space: nowrap; }
+.p115-ignore-actions-col { text-align: right !important; white-space: nowrap; }
+.p115-ignore-remove { color: #d34a4a !important; }
 </style>
