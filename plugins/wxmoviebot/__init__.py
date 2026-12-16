@@ -2543,7 +2543,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.14"
+    plugin_version = "3.16.15"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3807,7 +3807,9 @@ class WxMovieBot(_PluginBase):
             self._ai_error = f"web-parse: {error}"
             return None
         elapsed = time.monotonic() - started
-        text = self._plain_text(self.strip_agent_status(raw), _AI_TEXT_LIMIT)
+        # 注意：web 通道的 Agent 会把工具标记（[[HISTORY:50]]/[[SQL:…]]）当回答正文输出，
+        # 这里必须保留，交给 answer_with_tools 去执行；不能按最终文案那样剥掉工具标记。
+        text = self._plain_text(self.strip_agent_status(raw, keep_tools=True), _AI_TEXT_LIMIT)
         if not text:
             self._ai_error = f"web-empty({elapsed:.1f}s)"
             logger.warning(f"{self.plugin_name} 网页 Agent 没有正文（{elapsed:.1f}s）")
@@ -3828,16 +3830,21 @@ class WxMovieBot(_PluginBase):
         return _AI_FAILED_REPLY
 
     @staticmethod
-    def strip_agent_status(text: str) -> str:
-        """剥掉 Agent 的进度行和未闭合的进度尾巴，避免把「（执行了」这种半截话发给微信。"""
+    def strip_agent_status(text: str, keep_tools: bool = False) -> str:
+        """剥掉 Agent 的进度行和未闭合的进度尾巴，避免把「（执行了」这种半截话发给微信。
+
+        keep_tools=True：保留 [[HISTORY:N]]/[[SQL:…]] 等工具标记（web 通道要在
+        answer_with_tools 里执行工具，不能在收集阶段就丢掉）。
+        """
         raw = str(text or "")
         raw = _RE_AGENT_STATUS_LINE.sub("", raw)
         raw = _RE_AGENT_STATUS_TAIL.sub("", raw)
         raw = _RE_PREAMBLE.sub("", raw)
-        # 模型偶尔把工具标记当正文写出来（[[HISTORY:30]]），一律剥掉
-        raw = _RE_HISTORY.sub("", raw)
-        raw = re.sub(r"[\[［]{2}\s*HISTORY\s*[:：].*?[\]］]{2}", "", raw, flags=re.I)
-        raw = _RE_SQL.sub("", raw)
+        if not keep_tools:
+            # 模型偶尔把工具标记当正文写出来（[[HISTORY:30]]），出站前剥掉
+            raw = _RE_HISTORY.sub("", raw)
+            raw = re.sub(r"[\[［]{2}\s*HISTORY\s*[:：].*?[\]］]{2}", "", raw, flags=re.I)
+            raw = _RE_SQL.sub("", raw)
         # 连续空行压成一行
         raw = re.sub(r"\n{3,}", "\n\n", raw)
         return raw.strip()
