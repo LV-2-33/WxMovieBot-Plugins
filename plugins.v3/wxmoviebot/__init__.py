@@ -2580,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.20"
+    plugin_version = "3.16.21"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4062,7 +4062,14 @@ class WxMovieBot(_PluginBase):
     def extract_member_name(cls, text: str) -> str:
         """从「查一下午夜的聊天记录」里抽出人名「午夜」。"""
         body = str(text or "")
-        if not any(w in body for w in ("聊天记录", "发言", "消息记录", "消息")):
+        # 「能不能别发消息 / 不要发消息」是让机器人闭嘴，不是查某人的消息记录
+        if re.search(r"(别|不要|不用|停止|少|别再|别老|不要老|能不能别|可不可以别)"
+                     r"[^，。,.]{0,4}(发|说|回|刷|打扰|吵|出声)", body) \
+                and not any(w in body for w in ("发言", "聊天记录", "发言记录", "说过什么")):
+            return ""
+        if not any(w in body for w in ("聊天记录", "发言", "消息记录")) \
+                and not re.search(r"(查|看|统计|总结|汇总|整理|列出|分析|翻)"
+                                  r"[^，。,.]{0,10}消息", body):
             return ""
         tail = re.search(r"(聊天记录|发言|消息记录|消息)", body)
         head = body[:tail.start()] if tail else body
@@ -5393,9 +5400,26 @@ class WxMovieBot(_PluginBase):
             cleaned = rx.sub("", cleaned)
         return cleaned.strip() or None
 
+    @staticmethod
+    def is_stop_spam_request(text: str) -> bool:
+        """用户在让机器人少发/别发消息（不是查记录/转发任务）。"""
+        body = str(text or "").strip()
+        if not body or len(body) > 30:
+            return False
+        if any(w in body for w in ("转发", "发到", "发给", "转语音", "语音", "文件",
+                                   "mp3", "MP3", "视频", "图片", "总结", "统计",
+                                   "记录", "发言", "订阅", "下载", "搜索")):
+            return False
+        return bool(re.search(
+            r"(能不能|可不可以|可以|能|请|麻烦)?\s*(别|不要|不用|停止|少|别再|别老|不要老)"
+            r"[^，。,.]{0,4}(发|说|回|刷|打扰|吵|出声)|闭嘴|安静点|安静一点|少说话", body))
+
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
         """问 AI；如果它输出 [[HISTORY:N]]，就真的去微信里取记录再问一次。"""
+        if self.is_stop_spam_request(content):
+            logger.info(f"{self.plugin_name} 少发消息请求，直接简短应答：{str(content)[:40]!r}")
+            return "好的，我少说话。"
         if self.wants_explicit_sql(content):
             logger.info(f"{self.plugin_name} 明确要求 SQL：交给 AI 自己写查询")
             return self.run_sql_agent(talker, content, extra_system=extra_system, **kwargs)
