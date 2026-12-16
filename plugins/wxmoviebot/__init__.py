@@ -1114,11 +1114,11 @@ class WxBridgeModule(_ModuleBase):
             "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
             "· [[SENDTEXT:目标会话#文本]]  管理员：给别的群/私聊发文本（目标可写群id或群名）\n"
             "· [[SENDVOICE:目标会话#路径或URL]]  管理员：给指定群发语音\n"
-            "· [[FORWARDQUOTE:目标会话]]  管理员：把本条引用的微信消息原样转发到目标会话"
+            "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
             "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
             "· [[HISTORYOF:目标会话#N]]  管理员：拉目标群最近 N 条记录\n"
             "· [[SUMMARYOF:目标会话#天数]]  管理员：总结目标群最近 N 天聊天\n"
-            "· [[FORWARDFILE:目标会话]]  管理员：把（引用的）最近收到的文件原样转发到目标会话\n"
+            "· [[FORWARDFILE:目标会话]]  把（引用的）最近收到的文件原样转发到目标会话\n"
             "· [[FILEVOICE:目标会话]]  管理员：把（引用的）最近收到的文件转成微信语音发到目标会话\n"
             "最终回答里不要保留这些标记。")
         seq = plugin.begin_turn(talker)
@@ -2523,7 +2523,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.10"
+    plugin_version = "3.16.11"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5077,9 +5077,7 @@ class WxMovieBot(_PluginBase):
                     qbody = str(q.get("content") or q.get("title") or "").strip()
                     _qfi = _appmsg_file_info(qbody) if "<appmsg" in qbody else None
                     _qkind = _quoted_xml_kind(qbody)
-                    if not self.is_admin_context(talker):
-                        _append("FORWARDQUOTE", "只有管理员能转发引用消息（忽略）")
-                    elif _qfi and qbody:
+                    if _qfi and qbody:
                         room = self.resolve_room_talker(tgt)
                         if not room:
                             _append("FORWARDQUOTE", f"找不到目标会话：{tgt}")
@@ -5162,9 +5160,7 @@ class WxMovieBot(_PluginBase):
                     used["forwardfile"] = used.get("forwardfile", 0) + 1
                     tgt = m.group(1).strip()
                     fname, xml = self._file_source_for(talker)
-                    if not self.is_admin_context(talker):
-                        _append("FORWARDFILE", "只有管理员能转发文件（忽略）")
-                    elif not xml:
+                    if not xml:
                         _append("FORWARDFILE", "没有可转发的文件（先给机器人发一份文件）")
                     else:
                         room = self.resolve_room_talker(tgt)
