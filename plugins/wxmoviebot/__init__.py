@@ -2660,7 +2660,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.45"
+    plugin_version = "3.16.46"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7917,8 +7917,12 @@ class WxMovieBot(_PluginBase):
         logger.info(f"{self.plugin_name} SQL 回报：{sql[:60]}")
         return {"success": True}
 
-    async def api_wxbridge_sql(self, q: str = "", wait: int = 10) -> Dict[str, Any]:
-        """只读 SQL：SELECT/WITH 单条语句，最多 200 行。"""
+    def api_wxbridge_sql(self, q: str = "", wait: int = 10) -> Dict[str, Any]:
+        """只读 SQL：SELECT/WITH 单条语句，最多 200 行。
+
+        同步 def：rest 路由放到线程池执行，避免 run_sql_sync 的 sleep 阻塞事件循环
+        （否则同一 worker 的长轮询无法及时把 SQL 命令发给模块，接口永远等到 pending）。
+        """
         sql = str(q or "").strip()
         if not sql:
             return {"success": False, "message": "缺少 q（SELECT ...）"}
