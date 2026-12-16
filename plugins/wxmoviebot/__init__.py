@@ -1129,7 +1129,8 @@ class WxBridgeModule(_ModuleBase):
             "chatroom(chatroomname,memberlist,displayname,membercount)；"
             "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
             "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
-            "直接查表，别查 sqlite_master\n"
+            "直接查表，别查 sqlite_master；content 若以 <msg>/<appmsg> 开头（引用回复/卡片），"
+            "只读取其中 <title> 的正文或摘要，绝对不要把 XML 原样输出给用户\n"
             "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
             "· [[RESOLVE:名字]]   群昵称 → wxid\n"
             "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
@@ -2551,7 +2552,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.17"
+    plugin_version = "3.16.18"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6620,7 +6621,7 @@ class WxMovieBot(_PluginBase):
             return 0
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
-            state = self._bridge_state()
+            state = self._poll_fresh_state()
             for item in state.get("selfMsgs") or []:
                 if isinstance(item, dict) and item.get("cmdId") == cmd_id:
                     try:
@@ -7492,7 +7493,7 @@ class WxMovieBot(_PluginBase):
         import hashlib as _h
 
         key = _h.sha1(text.encode("utf-8")).hexdigest()
-        before = int(((self._bridge_state().get("sqlResults") or {})
+        before = int(((self._poll_fresh_state().get("sqlResults") or {})
                       .get(key, {}) or {}).get("ts") or 0)
         try:
             payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
@@ -7503,7 +7504,7 @@ class WxMovieBot(_PluginBase):
         deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
         while time.monotonic() < deadline:
             time.sleep(0.3)
-            hit = (self._bridge_state().get("sqlResults") or {}).get(key)
+            hit = (self._poll_fresh_state().get("sqlResults") or {}).get(key)
             if hit and int(hit.get("ts") or 0) > before:
                 return hit
         return {}
