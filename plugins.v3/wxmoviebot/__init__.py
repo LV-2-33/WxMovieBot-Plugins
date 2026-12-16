@@ -2580,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.21"
+    plugin_version = "3.16.22"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5402,17 +5402,30 @@ class WxMovieBot(_PluginBase):
 
     @staticmethod
     def is_stop_spam_request(text: str) -> bool:
-        """用户在让机器人少发/别发消息（不是查记录/转发任务）。"""
+        """用户在让机器人少发/别发消息（整句匹配，避免「能不能别发是谁」误判）。"""
         body = str(text or "").strip()
+        body = re.sub(r"^@[^\s\u2005]+[\s\u2005]*", "", body).strip()
         if not body or len(body) > 30:
             return False
-        if any(w in body for w in ("转发", "发到", "发给", "转语音", "语音", "文件",
+        # 句中带疑问/追问词 → 是在问别的事，不是让机器人闭嘴
+        if re.search(r"(谁|是谁|什么|啥|怎么|为什么|为啥|哪|多少|几个|吗|？|\?)", body):
+            return False
+        if any(w in body for w in ("转发", "发到", "发给", "转语音", "文件",
                                    "mp3", "MP3", "视频", "图片", "总结", "统计",
                                    "记录", "发言", "订阅", "下载", "搜索")):
             return False
-        return bool(re.search(
-            r"(能不能|可不可以|可以|能|请|麻烦)?\s*(别|不要|不用|停止|少|别再|别老|不要老)"
-            r"[^，。,.]{0,4}(发|说|回|刷|打扰|吵|出声)|闭嘴|安静点|安静一点|少说话", body))
+        # 整句只能是「请求别发/少说/安静」本身，后面不能再接别的内容
+        if re.fullmatch(
+                r"(?:你|你们|机器人|请|麻烦|求求|能不能|可不可以|可以|能|行不行|好不好)*"
+                r"\s*(?:别|不要|不用|停止|少|别再|别老|不要老|别总|不要总|尽量别|尽量少)"
+                r"\s*(?:再|老是|总是|一直|老是给我|给我)?\s*"
+                r"(?:发|回|说|刷|打扰|吵|出声)?\s*(?:点|一点|一些)?\s*"
+                r"(?:消息|信息|话|语音|文字|表情|图片|视频|通知|刷屏|废话|两句)?\s*"
+                r"(?:了|啦|呀|吧|嘛|给我|好不好|行不行|可以吗|行吗|谢谢)*"
+                r"[。.!！~～\s]*", body):
+            return True
+        return bool(re.fullmatch(
+            r"(?:请|麻烦)?(?:闭嘴|安静点|安静一点|安静一下|少说话|别刷屏)[。.!！~～\s]*", body))
 
     def ask_ai_with_history(self, talker: str, content: str, extra_system: str = "",
                             max_rounds: int = 1, **kwargs: Any) -> Optional[str]:
