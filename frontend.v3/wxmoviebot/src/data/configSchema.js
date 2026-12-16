@@ -672,20 +672,40 @@ export const fields = {
     "label": "通知类型（不选 = 全部）",
     "items": [
       {
-        "title": "Subscribe",
-        "value": "Subscribe"
-      },
-      {
-        "title": "Download",
+        "title": "资源下载",
         "value": "Download"
       },
       {
-        "title": "Organize",
+        "title": "整理入库",
         "value": "Organize"
       },
       {
-        "title": "Plugin",
+        "title": "订阅",
+        "value": "Subscribe"
+      },
+      {
+        "title": "站点消息",
+        "value": "SiteMessage"
+      },
+      {
+        "title": "媒体服务器",
+        "value": "MediaServer"
+      },
+      {
+        "title": "手动处理",
+        "value": "Manual"
+      },
+      {
+        "title": "插件消息",
         "value": "Plugin"
+      },
+      {
+        "title": "智能体",
+        "value": "Agent"
+      },
+      {
+        "title": "其它",
+        "value": "Other"
       }
     ],
     "multiple": true,
@@ -720,20 +740,40 @@ export const fields = {
     "label": "管理员通知类型（不选 = 全部）",
     "items": [
       {
-        "title": "Subscribe",
-        "value": "Subscribe"
-      },
-      {
-        "title": "Download",
+        "title": "资源下载",
         "value": "Download"
       },
       {
-        "title": "Organize",
+        "title": "整理入库",
         "value": "Organize"
       },
       {
-        "title": "Plugin",
+        "title": "订阅",
+        "value": "Subscribe"
+      },
+      {
+        "title": "站点消息",
+        "value": "SiteMessage"
+      },
+      {
+        "title": "媒体服务器",
+        "value": "MediaServer"
+      },
+      {
+        "title": "手动处理",
+        "value": "Manual"
+      },
+      {
+        "title": "插件消息",
         "value": "Plugin"
+      },
+      {
+        "title": "智能体",
+        "value": "Agent"
+      },
+      {
+        "title": "其它",
+        "value": "Other"
       }
     ],
     "multiple": true,
