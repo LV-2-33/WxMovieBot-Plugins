@@ -57,6 +57,10 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
+# 群 id（xxx@chatroom）与群名问题识别，用于给 AI 预查询群名上下文
+_RE_CHATROOM_ID = re.compile(r"[A-Za-z0-9_-]{3,}@chatroom", re.I)
+_RE_ROOM_NAME_ASK = re.compile(
+    r"(?:哪个群|什么群|啥群|群名|群名称|群昵称|群叫什么|这个群叫|叫什么群)")
 
 # 系统提示类噪声：撤回、拍一拍、入群、改群名——不进 AI 上下文
 _RE_NOISE = re.compile(
@@ -1210,6 +1214,9 @@ class WxBridgeModule(_ModuleBase):
             str(payload.get("senderName") or ""),
             str(payload.get("senderGroupName") or ""),
             _room_name)
+        _group_ctx = plugin.group_lookup_context(content, payload)
+        if _group_ctx:
+            identity_extra = identity_extra + "\n" + _group_ctx
         # 本条消息 @ 了其他人：必须把 @ 名单交给模型；否则「@Fish桒 他的wxid是什么」
         # 模型只看到「他的wxid是什么」，会沿用上一轮的人（午夜）答错。
         _at_text = str(payload.get("atText") or "").strip()
@@ -2653,7 +2660,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.44"
+    plugin_version = "3.16.45"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6557,6 +6564,68 @@ class WxMovieBot(_PluginBase):
         cache = getattr(self, "_room_names", None) or {}
         return str(cache.get(str(talker or "")) or "")
 
+
+    def group_lookup_context(self, content: str, payload: Any = None) -> str:
+        """群名问题：插件先用模块只读 SQL 查好群名，作为上下文交给 AI（仍由 AI 回答）。"""
+        try:
+            text = str(content or "")
+            data = payload if isinstance(payload, dict) else {}
+            talker = str(data.get("talker") or "")
+            ids = []
+            for gid in _RE_CHATROOM_ID.findall(text):
+                if gid.lower() not in [x.lower() for x in ids]:
+                    ids.append(gid)
+            if talker.lower().endswith("@chatroom") and talker not in ids:
+                ids.append(talker)
+            if not ids or not _RE_ROOM_NAME_ASK.search(text):
+                return ""
+            lines = []
+            for raw_id in ids[:3]:
+                gid = str(raw_id).strip()
+                name = ""
+                if gid.lower() == talker.lower():
+                    name = self.cached_room_name(talker) or self._clean_room_name(data.get("roomName"))
+                if not name:
+                    name = self._lookup_room_name_sql(gid, wait=25)
+                if name:
+                    lines.append(f"{gid} → 群名：{name}")
+                else:
+                    lines.append(f"{gid} → 暂未查到群名（SQL 无结果/超时）")
+            if not lines:
+                return ""
+            return "[群信息查询结果]\n" + "\n".join(lines) + "\n（这是插件通过模块 SQL 实际查到的结果；请据此回答，不要声称无法访问微信数据库。）"
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 群名上下文查询失败：{error!r}")
+            return ""
+
+    def _lookup_room_name_sql(self, room_id: str, wait: int = 25) -> str:
+        """通过模块只读 SQL 查群名：chatroom.displayname/chatroomnick → rcontact.nickname/conRemark。"""
+        room_id = str(room_id or "").strip()
+        if not room_id.lower().endswith("@chatroom"):
+            return ""
+        safe = room_id.replace("'", "''")
+        queries = (
+            "SELECT chatroomname, displayname, chatroomnick FROM chatroom "
+            f"WHERE chatroomname='{safe}' LIMIT 1",
+            "SELECT username, nickname, conRemark FROM rcontact "
+            f"WHERE username='{safe}' LIMIT 1",
+        )
+        for sql in queries:
+            try:
+                res = self.run_sql_sync(sql, max(1, int(wait or 25)))
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 群名 SQL 查询失败：{error!r}")
+                continue
+            rows = ((((res or {}).get("result") or {}).get("rows")) or [])
+            for row in rows:
+                if not isinstance(row, (list, tuple)):
+                    continue
+                for cell in row:
+                    value = self._clean_room_name(cell)
+                    if value and self.remember_room_name(room_id, value):
+                        logger.info(f"{self.plugin_name} 群名 SQL 命中：{room_id} → {value}")
+                        return value
+        return ""
 
     def identity_extra(self, talker: str, sender: str, is_group: bool,
                        sender_name: str = "", group_name: str = "",
