@@ -2660,7 +2660,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.46"
+    plugin_version = "3.16.47"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6530,9 +6530,6 @@ class WxMovieBot(_PluginBase):
         "说了什么", "聊了什么", "聊的什么", "谁说的", "聊天记录", "群聊记录",
         "记录一下", "补一下", "复述",
     )
-
-    @classmethod
-
 
     @staticmethod
     def _clean_room_name(raw: Any) -> str:
