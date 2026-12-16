@@ -597,9 +597,13 @@ _AI_TOOL_PROMPT = (
     "· [[SQL:SELECT …]]  只读查询（单条，≤200 行）。库表："
     "message(msgId,type,isSend,createTime,talker,content)、"
     "rcontact(username,nickname,conRemark,alias)、"
-    "chatroom(chatroomname,memberlist,displayname,membercount)；"
+    "chatroom(chatroomname,memberlist,displayname,chatroomnick,membercount)；"
     "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
     "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
+    "查群名：当前群 id 见「[当前会话身份]」的「会话 id」；先查 "
+    "SELECT displayname, chatroomnick FROM chatroom WHERE chatroomname='群id'，"
+    "为空再查 SELECT nickname, conRemark FROM rcontact WHERE username='群id'；"
+    "取第一个非空且不是 wxid_ / 32位hex / xxx@chatroom 的值；"
     "直接查表，别查 sqlite_master；content 若以 <msg>/<appmsg> 开头（引用回复/卡片），"
     "只读取其中 <title> 的正文或摘要，绝对不要把 XML 原样输出给用户\n"
     "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
@@ -2649,7 +2653,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.43"
+    plugin_version = "3.16.44"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4742,9 +4746,17 @@ class WxMovieBot(_PluginBase):
         " —— talker 是会话 id（群为 xxx@chatroom）；createTime 是毫秒；"
         "群消息 content 形如 'wxid_发送者:\\n正文'，发送者可用"
         " substr(content,1,instr(content,':')-1) 提取\n"
-        "· rcontact(username, nickname, conRemark, alias) —— wxid 与昵称\n"
-        "· chatroom(chatroomname, memberlist, displayname, membercount)"
-        " —— memberlist 是分号分隔的 wxid（可能不全，membercount 是真实人数）\n"
+        "· rcontact(username, nickname, conRemark, alias) —— wxid 与昵称；"
+        "群名也可能存在 rcontact.nickname / conRemark（username 为 xxx@chatroom）\n"
+        "· chatroom(chatroomname, memberlist, displayname, chatroomnick, membercount)"
+        " —— displayname / chatroomnick 是群名称（群显示名）；memberlist 是分号分隔的 wxid"
+        "（可能不全，membercount 是真实人数）\n"
+        "查群名 / 通过群 id 查群名：\n"
+        "· 当前群 id 见 [当前会话身份] 的「会话 id」（形如 xxx@chatroom）；用户给出群 id 就直接用于 WHERE。\n"
+        "· 先查：SELECT displayname, chatroomnick FROM chatroom WHERE chatroomname='群id' LIMIT 1\n"
+        "· 若为空再查：SELECT nickname, conRemark FROM rcontact WHERE username='群id' LIMIT 1\n"
+        "· 取第一个非空、不是 wxid_ 开头、不是 32 位 hex、不是 xxx@chatroom 的值作为群名；"
+        "都为空就如实说没查到，不要编造。\n"
         "\n全量原文你拿不到（SQL 只有 200 行）。要看某个人/整群的完整发言，改用这两个工具：\n"
         "· [[MEMBER:名字或wxid#天数]] —— 插件会按 2000 条一批读完再压缩，把要点给你\n"
         "· [[GROUP:#天数]] —— 整群同理（天数 0/省略=全部）\n"
@@ -4754,7 +4766,7 @@ class WxMovieBot(_PluginBase):
     def run_sql_agent(self, talker: str, content: str, rounds: int = 4,
                       extra_system: str = "", **kwargs: Any) -> Optional[str]:
         """让 AI 自己写 SQL 查库：多轮 [[SQL:…]] → 结果回填 → 最终回答。"""
-        base_prompt = self._prompt_cfg("ai_prompt_sql_agent", base_prompt)
+        base_prompt = self._prompt_cfg("ai_prompt_sql_agent", self._SQL_AGENT_PROMPT)
         system = (base_prompt + ("\n" + extra_system if extra_system else ""))
         results: List[str] = []
         sql_rounds = 0
