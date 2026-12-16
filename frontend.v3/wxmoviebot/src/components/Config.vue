@@ -53,7 +53,7 @@
                 <v-icon size="16" :icon="cat.icon" />
               </span>
               <span class="p115-nav-label">{{ cat.label }}</span>
-              <span class="p115-nav-badge p115-tabular">{{ countCategory(cat) }}</span>
+              <span class="p115-nav-badge p115-tabular" :class="{ 'p115-nav-badge--live': cat.key === 'chat_console' }">{{ cat.key === 'chat_console' ? '实时' : countCategory(cat) }}</span>
             </button>
           </nav>
           <div class="p115-mobile-catbar">
@@ -61,7 +61,7 @@
           </div>
         </aside>
 
-        <main ref="contentPaneRef" class="p115-config-stage">
+        <main ref="contentPaneRef" class="p115-config-stage" :class="{ 'p115-config-stage--chat': isChatConsole }">
           <div v-if="message.text" class="p115-callout mb-4" :class="`p115-callout--${message.type === 'success' ? 'success' : message.type === 'error' ? 'error' : message.type === 'warning' ? 'warn' : 'info'}`">
             <v-icon size="18" :color="message.type === 'error' ? 'error' : message.type === 'success' ? 'success' : 'info'"
                     :icon="message.type === 'success' ? 'mdi-check-circle-outline' : 'mdi-information-outline'" class="mt-0.5 flex-shrink-0" />
@@ -69,8 +69,9 @@
             <button type="button" class="p115-btn p115-btn--ghost p115-btn--icon" @click="message.text = ''"><v-icon size="16" icon="mdi-close" /></button>
           </div>
           <v-skeleton-loader v-if="loading" type="article, actions" class="bg-transparent" />
-          <div v-else class="p115-stage-inner">
-            <div v-if="visibleGroups.length === 0" class="p115-settings-section">
+          <div v-else class="p115-stage-inner" :class="{ 'p115-stage-inner--chat': isChatConsole }">
+            <ChatConsole v-if="isChatConsole" :api="api" />
+            <div v-if="!isChatConsole && visibleGroups.length === 0" class="p115-settings-section">
               <div class="p115-bezel"><div class="p115-bezel-core p115-settings-padded">没有匹配的配置项</div></div>
             </div>
             <div v-for="group in visibleGroups" :key="group.id" :id="'group-' + group.id" class="p115-section-stack">
@@ -139,6 +140,20 @@
                         </tbody>
                       </table>
                     </div>
+                    <div class="p115-qa-subtitle">关键词语音自动回复（fixed_voice_replies）</div>
+                    <div v-if="!fixedQa.voiceCustom.length" class="p115-qa-empty">还没有语音规则。可在上方「关键词语音自动回复」按「关键词 => 语音路径/URL」或「re:正则 => …」添加。</div>
+                    <div v-else class="p115-qa-table-wrap">
+                      <table class="p115-qa-table">
+                        <thead><tr><th>匹配方式</th><th>关键词 / 正则</th><th>语音路径 / URL</th></tr></thead>
+                        <tbody>
+                          <tr v-for="(rule, idx) in fixedQa.voiceCustom" :key="idx">
+                            <td><span class="p115-badge" :class="rule.type === 'regex' ? 'p115-badge--amber' : 'p115-badge--blue'">{{ rule.type === 'regex' ? '正则' : '包含' }}</span></td>
+                            <td><code class="p115-qa-code">{{ rule.keyword }}</code></td>
+                            <td><pre class="p115-qa-pre">{{ rule.reply }}</pre></td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                     <div class="p115-qa-subtitle">内置固定问答 / 确定性命令</div>
                     <div class="p115-qa-table-wrap">
                       <table class="p115-qa-table">
@@ -187,6 +202,7 @@ import { useThemeAdapter } from './composables/useThemeAdapter.js'
 import AppleSettingsGroup from './ui/AppleSettingsGroup.vue'
 import AppleSettingsRow from './ui/AppleSettingsRow.vue'
 import AppleSegmentedControl from './ui/AppleSegmentedControl.vue'
+import ChatConsole from './ChatConsole.vue'
 import '../styles/apple-theme.css'
 
 const props = defineProps({
@@ -208,8 +224,9 @@ const loaded = ref({})
 const message = reactive({ text: '', type: 'info' })
 const ignoreList = ref([])
 const ignoreLoading = ref(false)
-const fixedQa = ref({ custom: [], builtin: [] })
+const fixedQa = ref({ custom: [], voiceCustom: [], builtin: [] })
 const fixedQaLoading = ref(false)
+const isChatConsole = computed(() => mainCategory.value === 'chat_console' && !searchQuery.value.trim())
 
 const fieldGroups = computed(() => {
   const out = []
@@ -292,17 +309,18 @@ async function loadIgnoreList() {
   }
 }
 async function loadFixedQa() {
-  if (!props.api || typeof props.api.get !== 'function') { fixedQa.value = { custom: [], builtin: [] }; return }
+  if (!props.api || typeof props.api.get !== 'function') { fixedQa.value = { custom: [], voiceCustom: [], builtin: [] }; return }
   fixedQaLoading.value = true
   try {
     const data = await props.api.get(`plugin/${PLUGIN_ID}/fixed_qa`)
     fixedQa.value = {
       custom: Array.isArray(data?.custom) ? data.custom : [],
+      voiceCustom: Array.isArray(data?.voice_custom) ? data.voice_custom : [],
       builtin: Array.isArray(data?.builtin) ? data.builtin : [],
     }
   } catch (e) {
     console.warn('load fixed qa failed', e)
-    fixedQa.value = { custom: [], builtin: [] }
+    fixedQa.value = { custom: [], voiceCustom: [], builtin: [] }
   } finally {
     fixedQaLoading.value = false
   }
@@ -604,6 +622,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   color: var(--p115-blue-ink);
 }
 
+.p115-nav-badge--live {
+  background: rgba(52, 199, 89, 0.16);
+  color: var(--p115-green-ink, #15803d);
+}
+
 .p115-mobile-catbar {
   display: none;
 }
@@ -726,4 +749,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 .p115-qa-name { white-space: nowrap; font-weight: 560; }
 .p115-qa-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.76rem; white-space: pre-wrap; word-break: break-word; }
 .p115-qa-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--p115-font-sans); font-size: 0.78rem; line-height: 1.55; color: var(--p115-text-primary); }
+
+/* 聊天控制台：填满右侧内容区，由组件内部自行滚动 */
+.p115-config-stage.p115-config-stage--chat {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 14px 18px 16px;
+}
+
+.p115-stage-inner.p115-stage-inner--chat {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+@media (max-width: 960px) {
+  .p115-config-stage.p115-config-stage--chat {
+    padding: 8px 10px 12px;
+  }
+}
 </style>

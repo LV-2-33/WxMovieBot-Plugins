@@ -156,6 +156,7 @@ export const categories = [
         "key": "固定回复与分享解析",
         "fields": [
           "fixed_replies",
+          "fixed_voice_replies",
           "share_parse",
           "share_parse_cover",
           "share_quote",
@@ -172,6 +173,13 @@ export const categories = [
         ]
       }
     ]
+  },
+  {
+    "key": "chat_console",
+    "label": "聊天",
+    "icon": "mdi-wechat",
+    "color": "#22c55e",
+    "groups": []
   },
   {
     "key": "permission",
@@ -363,6 +371,11 @@ export const fields = {
     "type": "textarea",
     "label": "固定回复（一行一条：关键词 => 回复）",
     "rows": 8
+  },
+  "fixed_voice_replies": {
+    "type": "textarea",
+    "label": "关键词语音自动回复（一行一条：关键词 => 语音本地路径/URL；re:正则 => ...）",
+    "rows": 5
   },
   "progress_on_tool": {
     "type": "switch",
@@ -917,6 +930,7 @@ export const defaults = {
   "ai_log_payload": false,
   "group_cooldown": 8,
   "fixed_replies": "",
+  "fixed_voice_replies": "",
   "progress_on_tool": true,
   "progress_recall": true,
   "progress_tool_to_wechat": true,

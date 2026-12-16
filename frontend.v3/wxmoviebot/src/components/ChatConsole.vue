@@ -1,0 +1,2675 @@
+<template>
+  <div class="wxchat" :class="{ 'wxchat--has-room': !!activeRoomId }">
+    <transition name="wxchat-toast">
+      <div v-if="toast.show" class="wxchat-toast" :class="`wxchat-toast--${toast.type}`" role="status">
+        <v-icon size="15" :icon="toast.type === 'error' ? 'mdi-alert-circle-outline' : 'mdi-check-circle-outline'" />
+        <span>{{ toast.text }}</span>
+      </div>
+    </transition>
+
+    <!-- 左侧：会话列表 -->
+    <section class="wxchat-rooms" aria-label="会话列表">
+      <header class="wxchat-rooms-head">
+        <div class="wxchat-brand">
+          <span class="wxchat-brand-icon"><v-icon icon="mdi-wechat" size="20" /></span>
+          <div class="wxchat-brand-text">
+            <div class="wxchat-brand-title">聊天控制台</div>
+            <div class="wxchat-brand-sub">微信会话 · 后台收发</div>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="p115-btn p115-btn--subtle p115-btn--sm p115-btn--icon"
+          title="刷新会话列表"
+          :disabled="roomsLoading"
+          @click="refreshAll"
+        >
+          <v-icon size="16" icon="mdi-refresh" :class="{ 'wxchat-spin': roomsLoading }" />
+        </button>
+      </header>
+
+      <div class="wxchat-search">
+        <v-icon size="15" icon="mdi-magnify" class="wxchat-search-icon" />
+        <input v-model="roomQuery" type="text" class="wxchat-search-input" placeholder="搜索会话名称 / ID / 最后消息" />
+        <button v-if="roomQuery" type="button" class="wxchat-search-clear" title="清空搜索" @click="roomQuery = ''">
+          <v-icon size="14" icon="mdi-close-circle" />
+        </button>
+      </div>
+
+      <div v-if="!hasApiGet" class="wxchat-inline-error">
+        <v-icon size="15" icon="mdi-alert-circle-outline" class="wxchat-inline-error-icon" />
+        <span>当前环境未注入 api.get，无法读取会话与消息。请从 MoviePilot 插件页面打开。</span>
+      </div>
+      <div v-else-if="roomsError" class="wxchat-inline-error">
+        <v-icon size="15" icon="mdi-alert-circle-outline" class="wxchat-inline-error-icon" />
+        <span class="wxchat-inline-error-text">{{ roomsError }}</span>
+        <button type="button" class="wxchat-mini-btn" :disabled="roomsLoading" @click="loadRooms()">重试</button>
+      </div>
+
+      <div class="wxchat-room-list">
+        <div v-if="roomsLoading && !rooms.length" class="wxchat-list-state">
+          <v-icon size="22" icon="mdi-loading" class="wxchat-spin" />
+          <div>正在读取会话列表…</div>
+        </div>
+        <div v-else-if="!rooms.length" class="wxchat-list-state">
+          <v-icon size="30" icon="mdi-chat-outline" />
+          <div class="wxchat-empty-title">暂无会话</div>
+          <div v-if="roomsNotice">{{ roomsNotice }}</div>
+          <div>会话列表可能暂时不可用，可在下方输入 wxid / 群 ID 直接打开。</div>
+        </div>
+        <div v-else-if="!filteredRooms.length" class="wxchat-list-state">
+          <v-icon size="26" icon="mdi-magnify" />
+          <div>没有匹配「{{ roomQuery.trim() }}」的会话</div>
+        </div>
+        <button
+          v-for="room in filteredRooms"
+          :key="room.id"
+          type="button"
+          class="wxchat-room"
+          :class="{ 'wxchat-room--active': room.id === activeRoomId }"
+          :title="room.id"
+          @click="selectRoom(room)"
+        >
+          <span class="wxchat-avatar" :style="avatarStyle(room.name, room.id)">{{ initialOf(room.name || room.id) }}</span>
+          <span class="wxchat-room-main">
+            <span class="wxchat-room-top">
+              <span class="wxchat-room-name">{{ room.name || room.id }}</span>
+              <span v-if="room.isGroup" class="wxchat-tag">群</span>
+              <span class="wxchat-room-time">{{ room.lastTimeLabel }}</span>
+            </span>
+            <span class="wxchat-room-bottom">
+              <span class="wxchat-room-preview">{{ room.lastPreview || '暂无消息' }}</span>
+            </span>
+          </span>
+        </button>
+      </div>
+
+      <footer class="wxchat-open">
+        <div class="wxchat-open-label">输入会话 ID 打开</div>
+        <div class="wxchat-open-row">
+          <input
+            v-model="talkerInput"
+            type="text"
+            placeholder="wxid_xxx 或 123@chatroom"
+            aria-label="输入会话 ID"
+            @keydown.enter.prevent="openTalkerById"
+          />
+          <button
+            type="button"
+            class="p115-btn p115-btn--primary p115-btn--sm"
+            :disabled="!talkerInput.trim()"
+            @click="openTalkerById"
+          >打开</button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 右侧：聊天区 -->
+    <section class="wxchat-chat" aria-label="聊天窗口">
+      <template v-if="activeRoom">
+        <header class="wxchat-chat-head">
+          <button
+            type="button"
+            class="p115-btn p115-btn--ghost p115-btn--sm p115-btn--icon wxchat-back-btn"
+            title="返回会话列表"
+            aria-label="返回会话列表"
+            @click="backToRooms"
+          >
+            <v-icon size="18" icon="mdi-arrow-left" />
+          </button>
+          <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(activeRoom.name, activeRoom.id)">
+            {{ initialOf(activeRoom.name || activeRoom.id) }}
+          </span>
+          <div class="wxchat-chat-title-wrap">
+            <div class="wxchat-chat-title">
+              <span class="wxchat-chat-name">{{ activeRoom.name || activeRoom.id }}</span>
+              <span class="wxchat-tag" :class="{ 'wxchat-tag--group': isGroupRoom(activeRoom) }">{{ isGroupRoom(activeRoom) ? '群聊' : '私聊' }}</span>
+            </div>
+            <div class="wxchat-chat-sub">{{ activeRoom.id }} · {{ messages.length }} 条消息</div>
+          </div>
+          <div class="wxchat-chat-actions">
+            <button
+              type="button"
+              class="p115-btn p115-btn--subtle p115-btn--sm"
+              title="刷新当前会话消息"
+              :disabled="messagesLoading"
+              @click="loadMessages()"
+            >
+              <v-icon size="15" icon="mdi-refresh" :class="{ 'wxchat-spin': messagesLoading }" />
+              <span class="wxchat-btn-label">刷新</span>
+            </button>
+          </div>
+        </header>
+
+        <div ref="messageListRef" class="wxchat-messages" @scroll.passive="onMessagesScroll">
+          <div v-if="messagesLoading && !messages.length" class="wxchat-list-state wxchat-list-state--messages">
+            <v-icon size="24" icon="mdi-loading" class="wxchat-spin" />
+            <div>正在读取聊天记录…</div>
+          </div>
+          <div v-else-if="messagesError && !messages.length" class="wxchat-messages-empty">
+            <div class="wxchat-inline-error wxchat-inline-error--wide">
+              <v-icon size="16" icon="mdi-alert-circle-outline" class="wxchat-inline-error-icon" />
+              <span class="wxchat-inline-error-text">{{ messagesError }}</span>
+              <button type="button" class="wxchat-mini-btn" @click="loadMessages()">重试</button>
+            </div>
+          </div>
+          <div v-else-if="!messages.length" class="wxchat-messages-empty">
+            <v-icon size="34" icon="mdi-message-text-outline" />
+            <div class="wxchat-empty-title">还没有聊天记录</div>
+            <div>在下方选择消息类型并输入内容即可发送；也可以点击右上角刷新。</div>
+          </div>
+          <template v-else>
+            <div v-if="messagesError" class="wxchat-inline-error wxchat-inline-error--wide wxchat-refresh-error">
+              <v-icon size="15" icon="mdi-alert-circle-outline" class="wxchat-inline-error-icon" />
+              <span class="wxchat-inline-error-text">{{ messagesError }}</span>
+              <button type="button" class="wxchat-mini-btn" @click="loadMessages()">重试</button>
+            </div>
+            <template v-for="item in renderedMessages" :key="item.uid">
+              <div v-if="item.showDivider" class="wxchat-time-divider"><span>{{ item.dividerLabel }}</span></div>
+
+              <div v-if="item.kind === 'system'" class="wxchat-system">
+                <span class="wxchat-type-badge wxchat-type-badge--system">系统</span>
+                <span class="wxchat-system-text">{{ item.readable || '[系统消息]' }}</span>
+              </div>
+
+              <div v-else class="wxchat-msg" :class="item.isSend ? 'wxchat-msg--self' : 'wxchat-msg--other'">
+                <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(item.senderLabel, item.sender)">
+                  {{ initialOf(item.senderLabel) }}
+                </span>
+                <div class="wxchat-msg-main">
+                  <div class="wxchat-msg-meta">
+                    <span class="wxchat-sender">{{ item.senderLabel }}</span>
+                    <span class="wxchat-type-badge">{{ item.typeLabel }}</span>
+                    <span v-if="item.timeLabel" class="wxchat-msg-time">{{ item.timeLabel }}</span>
+                    <button
+                      v-if="canRecallMessage(item)"
+                      type="button"
+                      class="wxchat-recall"
+                      :disabled="recallingUid === item.uid"
+                      :title="`撤回消息 ${item.msgId}`"
+                      @click="recallMessage(item)"
+                    >
+                      <v-icon size="12" :icon="recallingUid === item.uid ? 'mdi-loading' : 'mdi-undo-variant'" :class="{ 'wxchat-spin': recallingUid === item.uid }" />
+                      <span>撤回</span>
+                    </button>
+                  </div>
+
+                  <div class="wxchat-bubble" :class="[`wxchat-bubble--${item.kind}`, { 'wxchat-bubble--own': item.isSend }]">
+                    <!-- 图片 / 视频预览 -->
+                    <template v-if="(item.kind === 'image' || item.kind === 'video') && item.previewUrl && !failedImages.has(item.uid)">
+                      <button
+                        type="button"
+                        class="wxchat-img-wrap"
+                        :title="item.kind === 'video' ? '点击查看视频封面' : '点击查看大图'"
+                        @click="openLightbox(item.previewUrl)"
+                      >
+                        <img
+                          :src="item.previewUrl"
+                          :alt="item.typeLabel"
+                          class="wxchat-img"
+                          loading="lazy"
+                          @load="onMediaLoad"
+                          @error="markImageFailed(item.uid)"
+                        />
+                        <span v-if="item.kind === 'video'" class="wxchat-video-badge">
+                          <v-icon size="15" icon="mdi-play" /> 视频
+                        </span>
+                      </button>
+                    </template>
+                    <div v-else-if="item.kind === 'image' || item.kind === 'video'" class="wxchat-media-placeholder">
+                      <v-icon size="22" :icon="item.kind === 'video' ? 'mdi-video-outline' : 'mdi-image-outline'" class="wxchat-media-placeholder-icon" />
+                      <div class="wxchat-media-placeholder-text">
+                        <div class="wxchat-media-placeholder-title">{{ item.typeLabel }}（暂无可用预览）</div>
+                        <div class="wxchat-media-path">{{ item.mediaText || '消息里没有可显示的地址或路径' }}</div>
+                      </div>
+                    </div>
+
+                    <!-- 语音 -->
+                    <div v-else-if="item.kind === 'voice'" class="wxchat-voice">
+                      <span class="wxchat-voice-icon"><v-icon size="17" icon="mdi-volume-high" /></span>
+                      <span class="wxchat-voice-dur">{{ item.duration ? item.duration + '″' : '语音' }}</span>
+                      <span v-if="item.readable" class="wxchat-voice-text">{{ item.readable }}</span>
+                    </div>
+
+                    <!-- 文件 -->
+                    <div v-else-if="item.kind === 'file'" class="wxchat-file">
+                      <span class="wxchat-file-icon"><v-icon size="20" icon="mdi-file-outline" /></span>
+                      <div class="wxchat-file-body">
+                        <div class="wxchat-file-title">{{ item.title || item.readable || '文件' }}</div>
+                        <div v-if="item.subtitle" class="wxchat-file-sub">{{ item.subtitle }}</div>
+                        <div v-if="item.mediaText && item.mediaText !== item.title" class="wxchat-media-path">{{ item.mediaText }}</div>
+                      </div>
+                    </div>
+
+                    <!-- 引用 / 链接 / 卡片 -->
+                    <div v-else-if="item.kind === 'quote' || item.kind === 'link' || item.kind === 'card'" class="wxchat-card">
+                      <template v-if="item.kind === 'quote'">
+                        <div class="wxchat-card-title">{{ item.title || item.readable || '引用' }}</div>
+                        <div v-if="item.quoted" class="wxchat-quote-ref">
+                          <span class="wxchat-quote-mark">引用</span>
+                          <span class="wxchat-quote-text">{{ item.quoted }}</span>
+                        </div>
+                      </template>
+                      <template v-else>
+                        <div class="wxchat-card-title">{{ item.title || item.typeLabel }}</div>
+                        <div v-if="item.quoted" class="wxchat-quote-ref">
+                          <span class="wxchat-quote-mark">引用</span>
+                          <span class="wxchat-quote-text">{{ item.quoted }}</span>
+                        </div>
+                        <div v-if="item.subtitle" class="wxchat-card-sub">{{ item.subtitle }}</div>
+                        <div v-if="item.mediaText" class="wxchat-card-url">{{ item.mediaText }}</div>
+                      </template>
+                    </div>
+
+                    <!-- 文本 / 表情 / 其他 -->
+                    <div v-else class="wxchat-text">{{ item.readable || '[空消息]' }}</div>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </template>
+
+          <button
+            v-if="!atBottom && messages.length"
+            type="button"
+            class="wxchat-to-bottom"
+            title="回到最新消息"
+            @click="scrollToBottom(true)"
+          >
+            <v-icon size="14" icon="mdi-arrow-down" /><span>回到底部</span>
+          </button>
+        </div>
+
+        <footer class="wxchat-composer">
+          <div v-if="!hasApiPost" class="wxchat-composer-error">
+            <v-icon size="14" icon="mdi-alert-circle-outline" />当前环境未注入 api.post，无法发送或撤回消息。
+          </div>
+          <div v-else-if="sendError" class="wxchat-composer-error">
+            <v-icon size="14" icon="mdi-alert-circle-outline" /><span>{{ sendError }}</span>
+          </div>
+          <div class="wxchat-composer-row">
+            <select v-model="sendKind" class="wxchat-select" :disabled="sending" title="消息类型" aria-label="消息类型">
+              <option v-for="opt in SEND_KINDS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <textarea
+              v-model="sendContent"
+              class="wxchat-composer-input"
+              :placeholder="composerMeta.placeholder"
+              :disabled="sending"
+              rows="2"
+              spellcheck="false"
+              @keydown="onComposerKeydown"
+            />
+            <button
+              type="button"
+              class="p115-btn p115-btn--primary wxchat-send-btn"
+              :disabled="!canSend"
+              :title="sendButtonTitle"
+              @click="sendMessage"
+            >
+              <v-icon v-if="!sending" size="16" icon="mdi-send" />
+              <v-icon v-else size="16" icon="mdi-loading" class="wxchat-spin" />
+              <span>{{ sending ? '发送中…' : '发送' }}</span>
+            </button>
+          </div>
+          <div class="wxchat-composer-hint">
+            <span>{{ composerMeta.hint }}</span>
+            <span class="wxchat-composer-key">Enter 发送 · Shift+Enter 换行</span>
+          </div>
+        </footer>
+      </template>
+
+      <div v-else class="wxchat-placeholder">
+        <div class="wxchat-placeholder-icon"><v-icon size="32" icon="mdi-chat-processing-outline" /></div>
+        <div class="wxchat-empty-title">选择一个会话开始聊天</div>
+        <div>在左侧会话列表选择会话，或输入 wxid / 群 ID 打开。发送与撤回操作会经由微信模块真实执行。</div>
+      </div>
+    </section>
+
+    <!-- 图片大图预览 -->
+    <div v-if="lightboxUrl" class="wxchat-lightbox" title="点击关闭" @click="lightboxUrl = ''">
+      <button type="button" class="wxchat-lightbox-close" title="关闭预览" @click.stop="lightboxUrl = ''">
+        <v-icon size="20" icon="mdi-close" />
+      </button>
+      <img :src="lightboxUrl" alt="图片预览" class="wxchat-lightbox-img" @click.stop />
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+
+const props = defineProps({
+  api: { type: [Object, Function], default: null },
+  pluginId: { type: String, default: 'WxMovieBot' },
+})
+const emit = defineEmits(['send', 'recall'])
+
+const PLUGIN_ID = computed(() => props.pluginId || 'WxMovieBot')
+const hasApiGet = computed(() => !!(props.api && typeof props.api.get === 'function'))
+const hasApiPost = computed(() => !!(props.api && typeof props.api.post === 'function'))
+
+/* ------------------------------------------------------------------ */
+/* 基础状态                                                             */
+/* ------------------------------------------------------------------ */
+const rooms = ref([])
+const roomsLoading = ref(false)
+const roomsError = ref('')
+const roomsNotice = ref('')
+const roomQuery = ref('')
+
+const activeRoomId = ref('')
+const activeRoomSnapshot = ref(null)
+const talkerInput = ref('')
+
+const messages = ref([])
+const messagesLoading = ref(false)
+const messagesError = ref('')
+const failedImages = reactive(new Set())
+const recallingUid = ref('')
+let msgSeq = 0
+
+const messageListRef = ref(null)
+const atBottom = ref(true)
+
+const sendKind = ref('text')
+const sendContent = ref('')
+const sending = ref(false)
+const sendError = ref('')
+
+const lightboxUrl = ref('')
+
+const toast = reactive({ show: false, text: '', type: 'info' })
+let toastTimer = null
+
+const SEND_KINDS = [
+  {
+    value: 'text', label: '文本',
+    placeholder: '输入要发送的文本，支持多行…',
+    hint: '文本会原样通过微信发送到当前会话。',
+  },
+  {
+    value: 'image', label: '图片',
+    placeholder: '图片 URL 或手机本地路径，例如 https://…/a.jpg 或 /sdcard/DCIM/a.jpg',
+    hint: '服务端入队 kind=image，模块读取/下载后发送图片。',
+  },
+  {
+    value: 'voice', label: '语音',
+    placeholder: '语音音频 URL 或手机本地路径（服务端会先转码为微信语音）',
+    hint: '服务端先转码为 SILK 语音条再发送。',
+  },
+  {
+    value: 'video', label: '视频',
+    placeholder: '视频 URL 或手机本地路径（建议 mp4 直链）',
+    hint: '服务端入队 kind=video，模块读取/下载后发送视频。',
+  },
+  {
+    value: 'file', label: '文件',
+    placeholder: '文件本地路径 / http(s) URL，或微信文件卡片 XML（如 /sdcard/Download/a.pdf）',
+    hint: '服务端入队 kind=file：本地路径/URL 由模块构造文件消息发送；也兼容旧文件卡片 XML。',
+  },
+  {
+    value: 'filevoice', label: '文件转语音',
+    placeholder: '文件卡片 XML、音频本地路径/URL，或源文件消息 msgId',
+    hint: '服务端入队 kind=filevoice：把文件/音频转为微信语音发送到当前会话。',
+  },
+  {
+    value: 'voicemp3', label: '语音转MP3',
+    placeholder: '源语音消息的 msgId / msgSvrId（数字），或语音消息 XML',
+    hint: '按 msgId/XML 找到源语音并转为 MP3 文件发送。',
+  },
+  {
+    value: 'forwardquote', label: '转发引用',
+    placeholder: '被引用消息的 msgId / msgSvrId（数字），或消息 XML',
+    hint: '按 msgId/XML 取源消息引用并原样转发到当前会话。',
+  },
+  {
+    value: 'forwardmsg', label: '转发消息',
+    placeholder: '源消息的 msgId / msgSvrId（数字），或消息 XML',
+    hint: '把指定历史消息原样转发到当前会话；不要求先引用。',
+  },
+]
+
+const composerMeta = computed(() => SEND_KINDS.find((k) => k.value === sendKind.value) || SEND_KINDS[0])
+
+/* ------------------------------------------------------------------ */
+/* 工具函数                                                             */
+/* ------------------------------------------------------------------ */
+function errMessage(e) {
+  if (!e) return '未知错误'
+  if (typeof e === 'string') return e
+  return e.message || e.msg || e.response?.data?.message || String(e)
+}
+
+function showToast(text, type = 'info') {
+  if (toastTimer) clearTimeout(toastTimer)
+  toast.text = text
+  toast.type = type
+  toast.show = true
+  toastTimer = setTimeout(() => { toast.show = false }, type === 'error' ? 4200 : 2600)
+}
+
+function checkStatus(res) {
+  if (res && typeof res === 'object' && !Array.isArray(res)) {
+    if (res.success === false) throw new Error(res.message || res.msg || '操作失败')
+    if (res.code !== undefined && res.code !== null && res.code !== 0 && res.code !== 200) {
+      throw new Error(res.msg || res.message || `请求失败（code ${res.code}）`)
+    }
+  }
+  return res
+}
+
+function unwrapData(res) {
+  const checked = checkStatus(res)
+  if (checked && typeof checked === 'object' && !Array.isArray(checked)) {
+    if ('data' in checked && checked.data !== null && checked.data !== undefined
+      && !('rooms' in checked) && !('messages' in checked)) {
+      return checked.data
+    }
+  }
+  return checked
+}
+
+async function apiGet(path) {
+  if (!hasApiGet.value) throw new Error('当前环境未注入 api.get')
+  return await props.api.get(path)
+}
+
+async function apiPost(path, body) {
+  if (!hasApiPost.value) throw new Error('当前环境未注入 api.post')
+  return await props.api.post(path, body)
+}
+
+function clipText(s, max = 400) {
+  const str = String(s ?? '')
+  return str.length > max ? str.slice(0, max) + '…' : str
+}
+
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n)
+}
+
+function parseTimestamp(v) {
+  if (v === null || v === undefined || v === '') return 0
+  let n
+  if (typeof v === 'number') {
+    n = v
+  } else {
+    const s = String(v).trim()
+    if (!s) return 0
+    if (/^\d+(\.\d+)?$/.test(s)) n = Number(s)
+    else {
+      const t = Date.parse(s)
+      return Number.isNaN(t) ? 0 : t
+    }
+  }
+  if (!Number.isFinite(n) || n <= 0) return 0
+  // 秒级时间戳转毫秒
+  if (n < 1e11) n = n * 1000
+  return Math.round(n)
+}
+
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+}
+
+function formatDateTime(ts) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86400000)
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (diffDays === 0) return `今天 ${hm}`
+  if (diffDays === 1) return `昨天 ${hm}`
+  if (d.getFullYear() === now.getFullYear()) return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`
+}
+
+function formatClock(ts) {
+  if (!ts) return ''
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  if (startOfDay(now) === startOfDay(d)) return hm
+  if (d.getFullYear() === now.getFullYear()) return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+}
+
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+function formatRoomTime(raw, ts) {
+  if (ts) {
+    const d = new Date(ts)
+    const now = new Date()
+    const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86400000)
+    if (diffDays === 0) return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+    if (diffDays === 1) return '昨天'
+    if (diffDays > 1 && diffDays < 7) return WEEKDAYS[d.getDay()]
+    if (d.getFullYear() === now.getFullYear()) return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  }
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  return s.length > 16 ? s.slice(0, 16) : s
+}
+
+function lookXml(s) {
+  return /^\s*</.test(String(s || '')) && /<(msg|appmsg|sysmsg|img|voicemsg|videomsg|emoji)\b/i.test(String(s || ''))
+}
+
+function decodeXml(raw) {
+  return String(raw ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+}
+
+function cleanXmlText(raw) {
+  let s = decodeXml(raw)
+  s = s
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim()
+  return s
+}
+
+function matchTag(content, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i')
+  const m = String(content || '').match(re)
+  return m ? m[1] : ''
+}
+
+function attrValue(content, attr) {
+  const re = new RegExp(`\\b${attr}\\s*=\\s*"([^"]*)"`, 'i')
+  const m = String(content || '').match(re)
+  return m ? decodeXml(m[1]).trim() : ''
+}
+
+function firstAttr(content, attrs) {
+  for (const a of attrs) {
+    const v = attrValue(content, a)
+    if (v) return v
+  }
+  return ''
+}
+
+function isPreviewableImageUrl(u) {
+  if (!u) return false
+  if (/^(https?:\/\/|data:image\/|blob:|\/\/)/i.test(u)) return true
+  if (u.startsWith('/') && !/^\/(storage|sdcard|data|mnt|var\/mobile)\b/i.test(u)) return true
+  return false
+}
+
+function summarizeReferContent(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  if (!lookXml(s)) return cleanXmlText(s)
+  if (/<img[\s>]/i.test(s)) return '[图片]'
+  if (/<voicemsg[\s>]/i.test(s)) return '[语音]'
+  if (/<videomsg[\s>]/i.test(s)) return '[视频]'
+  if (/<emoji[\s>]/i.test(s)) return '[表情]'
+  if (/<appmsg[\s>]/i.test(s)) {
+    const t = Number(cleanXmlText(matchTag(s, 'type')) || 0)
+    const ti = cleanXmlText(matchTag(s, 'title'))
+    if (t === 6) return ti ? `[文件] ${ti}` : '[文件]'
+    if (ti) return ti
+    if (t === 57) return '[引用]'
+    if (t === 5) return '[链接]'
+    return '[卡片消息]'
+  }
+  return cleanXmlText(matchTag(s, 'content') || matchTag(s, 'title') || matchTag(s, 'replacemsg') || s)
+}
+
+/* ------------------------------------------------------------------ */
+/* 消息类型判定 / 可读内容构建                                           */
+/* ------------------------------------------------------------------ */
+const KIND_LABELS = {
+  text: '文本',
+  image: '图片',
+  voice: '语音',
+  video: '视频',
+  file: '文件',
+  quote: '引用',
+  link: '链接',
+  card: '卡片',
+  emoji: '表情',
+  system: '系统',
+}
+
+const KIND_ALIASES = {
+  text: 'text', string: 'text', txt: 'text', '1': 'text', '文本': 'text', '文字': 'text',
+  image: 'image', img: 'image', picture: 'image', pic: 'image', '3': 'image', '图片': 'image',
+  voice: 'voice', audio: 'voice', '34': 'voice', '语音': 'voice',
+  video: 'video', '43': 'video', '视频': 'video',
+  file: 'file', '6': 'file', '文件': 'file',
+  quote: 'quote', refer: 'quote', reply: 'quote', '57': 'quote', '引用': 'quote',
+  link: 'link', url: 'link', '5': 'link', '链接': 'link',
+  card: 'card', appmsg: 'card', share: 'card', '卡片': 'card',
+  emoji: 'emoji', sticker: 'emoji', '47': 'emoji', '表情': 'emoji',
+  system: 'system', sys: 'system', '10000': 'system', '10002': 'system', '系统': 'system',
+  mini: 'card', miniprogram: 'card', '小程序': 'card', music: 'link', '音乐': 'link',
+  videochannel: 'card', '视频号': 'card', '聊天记录': 'card', '转发': 'card',
+  forward: 'card', forwardmsg: 'card', chatrecord: 'card', redpacket: 'card',
+  transfer: 'card', location: 'card', contact: 'card', '位置': 'card', '名片': 'card',
+  '红包': 'card', '转账': 'card',
+}
+
+function normalizeKindHint(v) {
+  if (v === null || v === undefined) return ''
+  const s = String(v).trim().toLowerCase()
+  if (!s) return ''
+  if (KIND_ALIASES[s]) return KIND_ALIASES[s]
+  if (s.includes('voice') || s.includes('audio')) return 'voice'
+  if (s.includes('video')) return 'video'
+  if (s.includes('image') || s.includes('img') || s.includes('pic')) return 'image'
+  if (s.includes('file')) return 'file'
+  if (s.includes('quote') || s.includes('refer')) return 'quote'
+  if (s.includes('link')) return 'link'
+  if (s.includes('sys')) return 'system'
+  if (s.includes('emoji') || s.includes('sticker')) return 'emoji'
+  if (s.includes('text')) return 'text'
+  if (s.includes('card') || s.includes('appmsg')) return 'card'
+  return ''
+}
+
+function detectAppmsgKind(content, typeNameHint = '') {
+  const t = Number(cleanXmlText(matchTag(content, 'type')) || 0)
+  if (t === 57) return ['quote', '引用']
+  if (t === 6) return ['file', '文件']
+  if (t === 5) return ['link', '链接']
+  if (t === 3) return ['link', '音乐']
+  if (t === 19) return ['card', '聊天记录']
+  if (t === 33 || t === 36) return ['card', '小程序']
+  if (t === 51 || t === 40 || t === 63) return ['card', '视频号']
+  if (t === 2000) return ['card', '转账']
+  if (t === 2001) return ['card', '红包']
+  return ['card', typeNameHint || '卡片/分享']
+}
+
+function detectKind(m) {
+  const hint = normalizeKindHint(m.kindHint)
+  if (hint) {
+    if (hint === 'card' && /<appmsg[\s>]/i.test(m.content || '')) {
+      return detectAppmsgKind(m.content, m.typeNameHint || '卡片/分享')
+    }
+    return [hint, m.typeNameHint || KIND_LABELS[hint] || hint]
+  }
+
+  const t = String(m.type ?? '').trim().toLowerCase()
+  if (t) {
+    if (/^\d+$/.test(t)) {
+      const n = Number(t)
+      if (n === 1) return ['text', '文本']
+      if (n === 3) return ['image', '图片']
+      if (n === 34) return ['voice', '语音']
+      if (n === 43) return ['video', '视频']
+      if (n === 47) return ['emoji', '表情']
+      if (n === 48) return ['card', '位置']
+      if (n === 42) return ['card', '名片']
+      if (n === 49) return detectAppmsgKind(m.content, m.typeNameHint)
+      if (n === 10000 || n === 10002) return ['system', '系统']
+    } else {
+      const h = normalizeKindHint(t)
+      if (h) return [h, m.typeNameHint || KIND_LABELS[h] || h]
+    }
+  }
+
+  const content = m.content || ''
+  if (/<appmsg[\s>]/i.test(content)) return detectAppmsgKind(content, m.typeNameHint)
+  if (/<sysmsg[\s>]/i.test(content)) return ['system', '系统']
+  if (/<img[\s>]/i.test(content)) return ['image', '图片']
+  if (/<voicemsg[\s>]/i.test(content)) return ['voice', '语音']
+  if (/<videomsg[\s>]/i.test(content)) return ['video', '视频']
+  if (/<emoji[\s>]/i.test(content)) return ['emoji', '表情']
+  if (m.typeNameHint) return ['other', m.typeNameHint]
+  return ['text', '文本']
+}
+
+function describeMessage(m) {
+  const [kind, typeLabel] = detectKind(m)
+  const content = m.content || ''
+  const backendText = (m.backendText || '').trim()
+  const xml = lookXml(content)
+  const plain = !xml ? content.trim() : ''
+  const xmlTitle = xml ? cleanXmlText(matchTag(content, 'title')) : ''
+  const xmlDes = xml ? cleanXmlText(matchTag(content, 'des')) : ''
+  let xmlUrl = xml ? cleanXmlText(matchTag(content, 'url')) : ''
+  if (!xmlUrl && xml) xmlUrl = firstAttr(content, ['url', 'cdnurl'])
+
+  let readable = ''
+  let title = ''
+  let subtitle = ''
+  let quoted = ''
+  let mediaText = ''
+  let previewUrl = ''
+  let duration = ''
+
+  // 引用内容（appmsg/refermsg）
+  if (xml) {
+    const referRaw = matchTag(content, 'refermsg')
+    if (referRaw) {
+      const refName = cleanXmlText(matchTag(referRaw, 'displayname')) || cleanXmlText(matchTag(referRaw, 'fromusr'))
+      const refBody = summarizeReferContent(matchTag(referRaw, 'content')) || cleanXmlText(matchTag(referRaw, 'title'))
+      if (refName && refBody) quoted = clipText(`${refName}：${refBody}`, 360)
+      else quoted = clipText(refBody || refName, 360)
+    }
+  }
+
+  if (kind === 'system') {
+    readable = backendText
+      || (xml ? cleanXmlText(matchTag(content, 'replacemsg') || matchTag(content, 'content')) : '')
+      || (xml ? cleanXmlText(content) : content)
+      || '[系统消息]'
+  } else if (kind === 'image') {
+    const attrSrc = xml
+      ? firstAttr(content, ['cdnbigimgurl', 'url', 'cdnmidimgurl', 'src', 'cdnthumburl', 'thumburl'])
+      : ''
+    const candidates = [
+      m.image,
+      m.url && isPreviewableImageUrl(m.url) ? m.url : '',
+      attrSrc,
+      isPreviewableImageUrl(plain) ? plain : '',
+      isPreviewableImageUrl(backendText) ? backendText : '',
+    ]
+    const preview = candidates.find((u) => isPreviewableImageUrl(u)) || ''
+    previewUrl = preview
+    mediaText = clipText(m.image || attrSrc || (m.url && isPreviewableImageUrl(m.url) ? m.url : '') || plain || backendText || '')
+    readable = clipText(plain || backendText || attrSrc || m.image || '')
+  } else if (kind === 'video') {
+    const attrSrc = xml
+      ? firstAttr(content, ['cdnthumburl', 'thumburl', 'cdnbigimgurl', 'url', 'cdnmidimgurl', 'src'])
+      : ''
+    const candidates = [
+      m.image,
+      m.url && isPreviewableImageUrl(m.url) ? m.url : '',
+      attrSrc,
+      isPreviewableImageUrl(plain) ? plain : '',
+      isPreviewableImageUrl(backendText) ? backendText : '',
+    ]
+    previewUrl = candidates.find((u) => isPreviewableImageUrl(u)) || ''
+    mediaText = clipText(m.image || attrSrc || (m.url && isPreviewableImageUrl(m.url) ? m.url : '') || plain || backendText || '')
+    readable = clipText(plain || backendText || xmlTitle || mediaText)
+  } else if (kind === 'voice') {
+    const lenRaw = xml
+      ? (attrValue(content, 'voicelength') || cleanXmlText(matchTag(content, 'voicelength')) || attrValue(content, 'length') || cleanXmlText(matchTag(content, 'length')))
+      : ''
+    const lenNum = Number(lenRaw)
+    if (Number.isFinite(lenNum) && lenNum > 0) {
+      duration = lenNum >= 1000 ? Math.max(1, Math.round(lenNum / 1000)) : Math.max(1, Math.round(lenNum))
+    }
+    const attrSrc = xml ? firstAttr(content, ['url', 'cdnurl', 'src']) : ''
+    mediaText = clipText(m.url || attrSrc || plain || '')
+    readable = clipText(backendText || mediaText || xmlTitle || xmlDes || '')
+  } else if (kind === 'file') {
+    title = clipText(xmlTitle || (xml ? '' : plain) || backendText || '文件', 180)
+    subtitle = clipText(xmlDes || '', 180)
+    mediaText = clipText(xmlUrl || m.url || '')
+    readable = title
+  } else if (kind === 'quote') {
+    title = clipText(xmlTitle || backendText || '', 400)
+    subtitle = clipText(xmlDes || '', 200)
+    mediaText = clipText(xmlUrl || m.url || '', 300)
+    readable = title || '[引用消息]'
+  } else if (kind === 'link') {
+    title = clipText(xmlTitle || backendText || '链接', 200)
+    subtitle = clipText(xmlDes || '', 200)
+    mediaText = clipText(xmlUrl || m.url || '', 300)
+    readable = title
+  } else if (kind === 'card') {
+    title = clipText(xmlTitle || backendText || typeLabel, 200)
+    subtitle = clipText(xmlDes || '', 200)
+    mediaText = clipText(xmlUrl || m.url || '', 300)
+    readable = title
+  } else if (kind === 'emoji') {
+    readable = backendText || plain || xmlTitle || (xml ? cleanXmlText(content) : '') || '[表情]'
+  } else if (kind === 'text' || kind === 'other') {
+    readable = backendText || plain || (xml ? (xmlTitle || xmlDes || cleanXmlText(content)) : '') || (kind === 'other' ? `[${typeLabel}]` : '')
+  } else {
+    readable = backendText || plain || (xml ? (xmlTitle || xmlDes || cleanXmlText(content)) : '')
+  }
+
+  return {
+    kind,
+    typeLabel,
+    readable: clipText(readable, 4000),
+    title,
+    subtitle,
+    quoted,
+    mediaText,
+    previewUrl,
+    duration,
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 会话归一化                                                           */
+/* ------------------------------------------------------------------ */
+function previewText(raw) {
+  if (raw === null || raw === undefined) return ''
+  let s = String(raw).trim()
+  if (!s) return ''
+  if (lookXml(s)) {
+    const [kind] = detectKind({ type: '', kindHint: '', typeNameHint: '', content: s })
+    const title = cleanXmlText(matchTag(s, 'title') || matchTag(s, 'des') || matchTag(s, 'replacemsg') || matchTag(s, 'content'))
+    if (title) return clipText(title, 140)
+    if (kind === 'image') return '[图片]'
+    if (kind === 'voice') return '[语音]'
+    if (kind === 'video') return '[视频]'
+    if (kind === 'emoji') return '[表情]'
+    if (kind === 'file') return '[文件]'
+    if (kind === 'quote') return '[引用]'
+    if (kind === 'link') return '[链接]'
+    if (kind === 'system') return '[系统消息]'
+    return '[卡片消息]'
+  }
+  return clipText(s.replace(/\s+/g, ' ').trim(), 140)
+}
+
+function isGroupRoom(room) {
+  if (!room) return false
+  const t = String(room.type ?? '').trim().toLowerCase()
+  return t === '2' || t === 'group' || t === 'chatroom' || room.isGroup === true || /@chatroom$/i.test(String(room.id || ''))
+}
+
+function normalizeRoom(raw, idx) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id ?? raw.username ?? raw.talker ?? raw.wxid ?? raw.roomId ?? raw.chatroom ?? '').trim()
+  if (!id) return null
+  const name = String(raw.name ?? raw.nickname ?? raw.remark ?? raw.displayName ?? raw.title ?? id).trim() || id
+  const rawType = raw.type ?? raw.roomType ?? ''
+  const lastTimeRaw = raw.lastTime ?? raw.last_time ?? raw.time ?? raw.timestamp ?? raw.lastMsgTime ?? ''
+  const lastTs = parseTimestamp(lastTimeRaw)
+  const rawPreview = raw.lastPreview ?? raw.last_preview ?? raw.preview ?? raw.lastMessage ?? raw.summary ?? raw.content ?? ''
+  return {
+    id,
+    name,
+    type: rawType === '' ? (isGroupRoom({ id, type: '' }) ? '2' : '1') : rawType,
+    isGroup: isGroupRoom({ id, type: rawType }),
+    lastTime: lastTimeRaw,
+    lastTs,
+    lastTimeLabel: formatRoomTime(lastTimeRaw, lastTs),
+    lastPreview: previewText(rawPreview),
+    _idx: idx,
+  }
+}
+
+function normalizeMessage(raw, idx) {
+  const m = (raw && typeof raw === 'object') ? raw : { content: raw === null || raw === undefined ? '' : String(raw) }
+  const rawMsgId = m.msgId ?? m.msgid ?? m.msg_id ?? m.msgSvrId ?? m.svrId ?? m.id ?? m.localId ?? ''
+  const msgId = rawMsgId === null || rawMsgId === undefined ? '' : rawMsgId
+  const isSendRaw = m.isSend ?? m.is_send ?? m.send ?? 0
+  const isSend = isSendRaw === true || isSendRaw === 1 || isSendRaw === '1' || isSendRaw === 'true'
+  const ts = parseTimestamp(m.createTime ?? m.create_time ?? m.time ?? m.timestamp ?? m.createTimeMs ?? 0)
+
+  let content = m.content !== null && m.content !== undefined
+    ? String(m.content)
+    : (m.text !== null && m.text !== undefined ? String(m.text) : '')
+  let sender = m.sender !== null && m.sender !== undefined
+    ? String(m.sender)
+    : (m.from !== null && m.from !== undefined ? String(m.from) : (m.senderId !== null && m.senderId !== undefined ? String(m.senderId) : ''))
+  let senderName = m.senderName !== null && m.senderName !== undefined
+    ? String(m.senderName)
+    : (m.sender_name !== null && m.sender_name !== undefined
+      ? String(m.sender_name)
+      : (m.nickname !== null && m.nickname !== undefined ? String(m.nickname) : (m.name !== null && m.name !== undefined ? String(m.name) : '')))
+
+  // 兼容群聊 content 形如 "wxid_xxx:\n正文" 的情况
+  if (content) {
+    const prefix = /^(wxid_[A-Za-z0-9_.-]+):\r?\n/.exec(content)
+    if (prefix && (!sender || sender === prefix[1])) {
+      sender = prefix[1]
+      content = content.slice(prefix[0].length)
+    }
+  }
+
+  const imageRaw = m.image ?? m.imageUrl ?? m.img ?? m.thumb ?? ''
+  const image = typeof imageRaw === 'string' ? imageRaw.trim() : ''
+  const urlRaw = m.url ?? ''
+  const url = typeof urlRaw === 'string' ? urlRaw.trim() : ''
+  const backendText = m.text !== null && m.text !== undefined ? String(m.text) : ''
+
+  return {
+    uid: `wxchat-msg-${idx}-${String(msgId || 'x')}`,
+    _order: idx,
+    msgId,
+    hasMsgId: msgId !== '' && msgId !== null && msgId !== undefined,
+    type: (m.type !== undefined && m.type !== null && m.type !== '') ? m.type : (m.baseType ?? m.msgType ?? ''),
+    baseType: m.baseType ?? '',
+    kindHint: m.kind ?? '',
+    typeNameHint: m.typeName ?? '',
+    isSend,
+    ts,
+    content,
+    backendText,
+    sender,
+    senderName,
+    image,
+    url,
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 计算属性                                                             */
+/* ------------------------------------------------------------------ */
+const activeRoom = computed(() => {
+  if (!activeRoomId.value) return null
+  const found = rooms.value.find((r) => r.id === activeRoomId.value)
+  if (found) return found
+  if (activeRoomSnapshot.value && activeRoomSnapshot.value.id === activeRoomId.value) return activeRoomSnapshot.value
+  return {
+    id: activeRoomId.value,
+    name: activeRoomId.value,
+    type: isGroupRoom({ id: activeRoomId.value, type: '' }) ? '2' : '1',
+    isGroup: isGroupRoom({ id: activeRoomId.value, type: '' }),
+    lastPreview: '',
+    lastTimeLabel: '',
+  }
+})
+
+const filteredRooms = computed(() => {
+  const q = roomQuery.value.trim().toLowerCase()
+  if (!q) return rooms.value
+  return rooms.value.filter((r) => {
+    const hay = `${r.name} ${r.id} ${r.lastPreview}`.toLowerCase()
+    return hay.includes(q)
+  })
+})
+
+const renderedMessages = computed(() => {
+  let prevTs = 0
+  let prevDay = ''
+  return messages.value.map((m, idx) => {
+    const view = describeMessage(m)
+    const ts = m.ts
+    const day = ts ? new Date(ts).toDateString() : ''
+    let showDivider = false
+    let dividerLabel = ''
+    if (idx === 0) {
+      showDivider = true
+      dividerLabel = ts ? formatDateTime(ts) : '时间未知'
+    } else if (ts && (!prevTs || ts - prevTs >= 5 * 60 * 1000 || day !== prevDay)) {
+      showDivider = true
+      dividerLabel = formatDateTime(ts)
+    }
+    if (ts) {
+      prevTs = ts
+      prevDay = day
+    }
+    const senderLabel = m.isSend ? (m.senderName || '我') : (m.senderName || m.sender || '对方')
+    return {
+      ...m,
+      ...view,
+      senderLabel,
+      timeLabel: ts ? formatClock(ts) : '',
+      showDivider,
+      dividerLabel,
+    }
+  })
+})
+
+const canSend = computed(() => {
+  if (!activeRoomId.value || sending.value || !hasApiPost.value) return false
+  return sendContent.value.trim().length > 0
+})
+
+const sendButtonTitle = computed(() => {
+  if (!hasApiPost.value) return '当前环境未注入 api.post'
+  if (!activeRoomId.value) return '请先选择会话'
+  if (!sendContent.value.trim()) return '请输入要发送的内容'
+  return `以「${composerMeta.value.label}」类型发送到当前会话`
+})
+
+/* ------------------------------------------------------------------ */
+/* 头像                                                                 */
+/* ------------------------------------------------------------------ */
+const AVATAR_PALETTE = [
+  ['#5bcffa', '#2eb8f0'],
+  ['#f5abb9', '#ec849c'],
+  ['#34c759', '#1f9d47'],
+  ['#ff9f0a', '#e08600'],
+  ['#8e8cf2', '#6a67e5'],
+  ['#14b8a6', '#0d9488'],
+  ['#f472b6', '#db2777'],
+  ['#60a5fa', '#2563eb'],
+]
+
+function hashString(s) {
+  let h = 0
+  const str = String(s || '')
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0
+  return h
+}
+
+function avatarStyle(name, id) {
+  const c = AVATAR_PALETTE[hashString(String(name || id || 'wx')) % AVATAR_PALETTE.length]
+  return { background: `linear-gradient(135deg, ${c[0]} 0%, ${c[1]} 100%)` }
+}
+
+function initialOf(name) {
+  const s = String(name || '').trim()
+  if (!s) return '?'
+  if (/^wxid_/i.test(s)) return '微'
+  if (/@chatroom$/i.test(s)) return '群'
+  return Array.from(s)[0].toUpperCase()
+}
+
+/* ------------------------------------------------------------------ */
+/* 会话 / 消息加载                                                      */
+/* ------------------------------------------------------------------ */
+async function loadRooms(silent = false) {
+  if (!hasApiGet.value) {
+    roomsError.value = '当前环境未注入 api.get，无法读取会话列表'
+    return
+  }
+  if (!silent) roomsLoading.value = true
+  roomsError.value = ''
+  roomsNotice.value = ''
+  try {
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_rooms`)
+    const payload = unwrapData(res)
+    let list = []
+    if (Array.isArray(payload)) list = payload
+    else if (payload && Array.isArray(payload.rooms)) list = payload.rooms
+    else if (payload && Array.isArray(payload.data)) list = payload.data
+    else if (payload && payload.data && Array.isArray(payload.data.rooms)) list = payload.data.rooms
+    else if (res && Array.isArray(res.rooms)) list = res.rooms
+    const normalized = list.map((r, i) => normalizeRoom(r, i)).filter(Boolean)
+    normalized.sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0) || a._idx - b._idx)
+    rooms.value = normalized
+    if (!normalized.length) {
+      const notice = payload?.message || res?.message || ''
+      roomsNotice.value = notice ? String(notice) : ''
+    }
+  } catch (e) {
+    roomsError.value = `会话列表加载失败：${errMessage(e)}`
+  } finally {
+    if (!silent) roomsLoading.value = false
+  }
+}
+
+async function loadMessages(options = {}) {
+  const { silent = false, forceBottom = false } = options
+  const roomId = activeRoomId.value
+  if (!roomId) return
+  if (!hasApiGet.value) {
+    messagesError.value = '当前环境未注入 api.get，无法读取聊天记录'
+    messages.value = []
+    return
+  }
+  const seq = ++msgSeq
+  if (!silent || !messages.value.length) messagesLoading.value = true
+  messagesError.value = ''
+  if (forceBottom) atBottom.value = true
+  try {
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_messages?room=${encodeURIComponent(roomId)}&limit=100`)
+    if (seq !== msgSeq || activeRoomId.value !== roomId) return
+    const payload = unwrapData(res)
+    let list = []
+    if (Array.isArray(payload)) list = payload
+    else if (payload && Array.isArray(payload.messages)) list = payload.messages
+    else if (payload && Array.isArray(payload.data)) list = payload.data
+    else if (payload && payload.data && Array.isArray(payload.data.messages)) list = payload.data.messages
+    else if (res && Array.isArray(res.messages)) list = res.messages
+
+    const normalized = list.map((raw, i) => normalizeMessage(raw, i))
+    // 后端按 createTime 倒序返回（最新在前）；UI 按时间升序展示（旧 → 新）
+    normalized.sort((a, b) => {
+      if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts
+      if (a.ts && !b.ts) return -1
+      if (!a.ts && b.ts) return 1
+      return a._order - b._order
+    })
+    messages.value = normalized
+    await nextTick()
+    if (seq === msgSeq && activeRoomId.value === roomId && (forceBottom || atBottom.value)) {
+      await scrollToBottom(false)
+    }
+  } catch (e) {
+    if (seq !== msgSeq) return
+    messagesError.value = `聊天记录加载失败：${errMessage(e)}`
+  } finally {
+    if (seq === msgSeq) messagesLoading.value = false
+  }
+}
+
+async function refreshAll() {
+  await loadRooms()
+  if (activeRoomId.value) await loadMessages({ silent: false })
+}
+
+/* ------------------------------------------------------------------ */
+/* 会话选择                                                             */
+/* ------------------------------------------------------------------ */
+watch(activeRoomId, (id) => {
+  msgSeq++
+  failedImages.clear()
+  messages.value = []
+  messagesError.value = ''
+  messagesLoading.value = false
+  sendError.value = ''
+  lightboxUrl.value = ''
+  atBottom.value = true
+  if (id) loadMessages({ forceBottom: true })
+})
+
+function selectRoom(room) {
+  if (!room || !room.id) return
+  activeRoomSnapshot.value = room
+  if (activeRoomId.value === room.id) {
+    loadMessages({ silent: false })
+  } else {
+    activeRoomId.value = room.id
+  }
+}
+
+function openTalkerById() {
+  const id = talkerInput.value.trim()
+  if (!id) return
+  talkerInput.value = ''
+  const existing = rooms.value.find((r) => r.id === id)
+  const snapshot = existing || {
+    id,
+    name: id,
+    type: isGroupRoom({ id, type: '' }) ? '2' : '1',
+    isGroup: isGroupRoom({ id, type: '' }),
+  }
+  activeRoomSnapshot.value = snapshot
+  if (activeRoomId.value === id) {
+    loadMessages({ silent: false })
+  } else {
+    activeRoomId.value = id
+  }
+}
+
+function backToRooms() {
+  activeRoomId.value = ''
+  activeRoomSnapshot.value = null
+}
+
+/* ------------------------------------------------------------------ */
+/* 滚动                                                                 */
+/* ------------------------------------------------------------------ */
+function onMessagesScroll() {
+  const el = messageListRef.value
+  if (!el) return
+  atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+}
+
+async function scrollToBottom(smooth = false) {
+  await nextTick()
+  const el = messageListRef.value
+  if (!el) return
+  if (smooth && typeof el.scrollTo === 'function') {
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  } else {
+    el.scrollTop = el.scrollHeight
+  }
+  atBottom.value = true
+}
+
+function onMediaLoad() {
+  if (atBottom.value) scrollToBottom(false)
+}
+
+function markImageFailed(uid) {
+  failedImages.add(uid)
+}
+
+function openLightbox(url) {
+  if (url) lightboxUrl.value = url
+}
+
+/* ------------------------------------------------------------------ */
+/* 发送                                                                 */
+/* ------------------------------------------------------------------ */
+function normalizeMsgIdValue(raw) {
+  const s = String(raw ?? '').trim()
+  if (/^\d+$/.test(s)) {
+    if (s.length <= 15) {
+      const n = Number(s)
+      if (Number.isSafeInteger(n)) return n
+    }
+    return s
+  }
+  return s
+}
+
+function buildSendPayload() {
+  const kind = sendKind.value
+  const val = sendContent.value.trim()
+  const payload = { talker: activeRoomId.value, kind }
+  if (!val) return payload
+  payload.content = val
+  if (kind === 'image') payload.image = val
+  if (/^(https?:\/\/|file:\/\/)/i.test(val)) payload.url = val
+  if (kind === 'forwardquote') {
+    if (/^\d+$/.test(val)) payload.msgId = normalizeMsgIdValue(val)
+    else payload.quote = val
+  }
+  if (kind === 'forwardmsg' || kind === 'voicemp3') {
+    if (/^\d+$/.test(val)) payload.msgId = normalizeMsgIdValue(val)
+  }
+  return payload
+}
+
+async function sendMessage() {
+  if (sending.value) return
+  const roomId = activeRoomId.value
+  if (!roomId) {
+    sendError.value = '请先选择或打开一个会话'
+    return
+  }
+  if (!hasApiPost.value) {
+    sendError.value = '当前环境未注入 api.post，无法发送消息'
+    return
+  }
+  const val = sendContent.value.trim()
+  if (!val) {
+    sendError.value = '请输入要发送的内容'
+    return
+  }
+  sending.value = true
+  sendError.value = ''
+  try {
+    const payload = buildSendPayload()
+    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
+    checkStatus(res)
+    emit('send', payload)
+    sendContent.value = ''
+    showToast('消息已发送', 'success')
+    await loadMessages({ silent: true })
+    loadRooms(true)
+  } catch (e) {
+    sendError.value = `发送失败：${errMessage(e)}`
+    showToast(sendError.value, 'error')
+  } finally {
+    sending.value = false
+  }
+}
+
+function onComposerKeydown(e) {
+  if (e.key !== 'Enter' || e.isComposing) return
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault()
+    if (canSend.value) sendMessage()
+    return
+  }
+  if (!e.shiftKey && !e.altKey) {
+    e.preventDefault()
+    if (canSend.value) sendMessage()
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 撤回                                                                 */
+/* ------------------------------------------------------------------ */
+function canRecallMessage(item) {
+  if (!item || !item.hasMsgId || !item.isSend) return false
+  // 微信仅允许撤回本人 2 分钟内消息；超时/对方消息不给无意义按钮
+  if (item.ts && Date.now() - Number(item.ts) > 115000) return false
+  return true
+}
+
+async function recallMessage(item) {
+  if (!item || !canRecallMessage(item) || recallingUid.value) return
+  const roomId = activeRoomId.value
+  if (!roomId) return
+  if (!hasApiPost.value) {
+    showToast('当前环境未注入 api.post，无法撤回消息', 'error')
+    return
+  }
+  recallingUid.value = item.uid
+  try {
+    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_recall`, {
+      talker: roomId,
+      msgId: item.msgId,
+    })
+    checkStatus(res)
+    emit('recall', { talker: roomId, msgId: item.msgId })
+    showToast('撤回指令已提交（仅本人 2 分钟内消息可撤回）', 'success')
+    await loadMessages({ silent: true })
+    loadRooms(true)
+  } catch (e) {
+    showToast(`撤回失败：${errMessage(e)}`, 'error')
+  } finally {
+    recallingUid.value = ''
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 生命周期                                                             */
+/* ------------------------------------------------------------------ */
+onMounted(() => {
+  loadRooms()
+})
+
+onBeforeUnmount(() => {
+  if (toastTimer) clearTimeout(toastTimer)
+  msgSeq++
+})
+
+defineExpose({ refreshAll, loadRooms, loadMessages })
+</script>
+
+<style scoped>
+.wxchat {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  border-radius: var(--p115-r-card, 14px);
+  background: var(--p115-bg-card);
+  border: 1px solid var(--p115-border-hairline);
+  box-shadow: var(--p115-shadow-card);
+  overflow: hidden;
+  font-family: var(--p115-font-sans);
+  color: var(--p115-text-primary);
+  box-sizing: border-box;
+}
+
+.wxchat *,
+.wxchat *::before,
+.wxchat *::after {
+  box-sizing: border-box;
+}
+
+/* ---------------- Toast ---------------- */
+.wxchat-toast {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(86%, 460px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 560;
+  line-height: 1.35;
+  color: var(--p115-text-primary);
+  background: var(--p115-bg-card);
+  border: 1px solid var(--p115-border-accent);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.wxchat-toast--success {
+  border-color: rgba(52, 199, 89, 0.45);
+  color: var(--p115-green-ink, #15803d);
+}
+
+.wxchat-toast--error {
+  border-color: rgba(255, 59, 48, 0.42);
+  color: var(--p115-red-ink, #dc2626);
+}
+
+.wxchat-toast-enter-active,
+.wxchat-toast-leave-active {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.wxchat-toast-enter-from,
+.wxchat-toast-leave-to {
+  opacity: 0;
+  transform: translate(-50%, -8px);
+}
+
+/* ---------------- 左侧会话栏 ---------------- */
+.wxchat-rooms {
+  width: 292px;
+  flex: 0 0 292px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--p115-bg-sidebar);
+  border-right: 1px solid var(--p115-border-hairline);
+}
+
+.wxchat-rooms-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 8px;
+}
+
+.wxchat-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.wxchat-brand-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  background: linear-gradient(135deg, #34c759 0%, #7fe36a 100%);
+  box-shadow: 0 4px 12px rgba(52, 199, 89, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+.wxchat-brand-text {
+  min-width: 0;
+}
+
+.wxchat-brand-title {
+  font-size: 0.88rem;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+.wxchat-brand-sub {
+  font-size: 0.67rem;
+  color: var(--p115-text-tertiary);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wxchat-search {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  height: 34px;
+  margin: 0 10px 8px;
+  padding: 0 8px 0 9px;
+  border-radius: 10px;
+  background: var(--p115-bg-inset);
+  border: 1px solid var(--p115-border-hairline);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.wxchat-search:focus-within {
+  border-color: var(--p115-blue);
+  box-shadow: 0 0 0 3px rgba(91, 207, 250, 0.2);
+}
+
+.wxchat-search-icon {
+  color: var(--p115-text-tertiary);
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+
+.wxchat-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-sans);
+  font-size: 0.78rem;
+}
+
+.wxchat-search-input::placeholder {
+  color: var(--p115-text-tertiary);
+}
+
+.wxchat-search-clear {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--p115-text-tertiary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+}
+
+.wxchat-inline-error {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 10px 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--p115-red-ink, #dc2626);
+  background: rgba(255, 59, 48, 0.08);
+  border: 1px solid rgba(255, 59, 48, 0.24);
+}
+
+.wxchat-inline-error--wide {
+  margin: 10px 14px;
+}
+
+.wxchat-refresh-error {
+  flex-shrink: 0;
+}
+
+.wxchat-inline-error-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.wxchat-inline-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.wxchat-mini-btn {
+  appearance: none;
+  flex-shrink: 0;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-family: var(--p115-font-sans);
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.5;
+}
+
+.wxchat-mini-btn:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.1);
+}
+
+.wxchat-mini-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wxchat-room-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+}
+
+.wxchat-list-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 34px 16px;
+  text-align: center;
+  font-size: 0.75rem;
+  line-height: 1.6;
+  color: var(--p115-text-secondary);
+}
+
+.wxchat-empty-title {
+  font-size: 0.85rem;
+  font-weight: 650;
+  color: var(--p115-text-primary);
+}
+
+.wxchat-room {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.1s var(--p115-press, ease);
+}
+
+.wxchat-room:hover {
+  background: var(--p115-bg-hover);
+}
+
+.wxchat-room:active {
+  transform: scale(0.985);
+}
+
+.wxchat-room--active {
+  background: rgba(52, 199, 89, 0.14);
+  border-color: rgba(52, 199, 89, 0.32);
+}
+
+.wxchat-room--active:hover {
+  background: rgba(52, 199, 89, 0.18);
+}
+
+.wxchat-avatar {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  font-size: 0.9rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  user-select: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+.wxchat-avatar--sm {
+  width: 32px;
+  height: 32px;
+  font-size: 0.78rem;
+}
+
+.wxchat-room-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wxchat-room-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.wxchat-room-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wxchat-room-time {
+  flex-shrink: 0;
+  font-size: 0.65rem;
+  color: var(--p115-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.wxchat-room-bottom {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.wxchat-room-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.73rem;
+  color: var(--p115-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wxchat-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1;
+  background: rgba(91, 207, 250, 0.16);
+  color: var(--p115-blue-ink, #0369a1);
+}
+
+.wxchat-tag--group {
+  background: rgba(52, 199, 89, 0.16);
+  color: var(--p115-green-ink, #15803d);
+}
+
+.wxchat-open {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px 10px;
+  border-top: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-floating);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.wxchat-open-label {
+  font-size: 0.67rem;
+  color: var(--p115-text-tertiary);
+  padding-left: 2px;
+}
+
+.wxchat-open-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wxchat-open-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-inset);
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-mono);
+  font-size: 0.74rem;
+  padding: 0 9px;
+  outline: none;
+}
+
+.wxchat-open-row input:focus {
+  border-color: var(--p115-blue);
+  box-shadow: 0 0 0 3px rgba(91, 207, 250, 0.2);
+}
+
+.wxchat-open-row input::placeholder {
+  color: var(--p115-text-tertiary);
+}
+
+/* ---------------- 右侧聊天区 ---------------- */
+.wxchat-chat {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--p115-bg-sheet, var(--p115-bg-card));
+}
+
+.wxchat-chat-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 14px;
+  min-width: 0;
+  border-bottom: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-floating);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.wxchat-back-btn {
+  flex-shrink: 0;
+}
+
+.wxchat-chat-title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wxchat-chat-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+
+.wxchat-chat-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wxchat-chat-sub {
+  margin-top: 1px;
+  font-size: 0.67rem;
+  color: var(--p115-text-tertiary);
+  font-family: var(--p115-font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wxchat-chat-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wxchat-messages {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 16px 18px;
+  background:
+    radial-gradient(1200px 400px at 20% 0%, rgba(91, 207, 250, 0.06), transparent 70%),
+    radial-gradient(900px 360px at 100% 100%, rgba(52, 199, 89, 0.05), transparent 70%);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.wxchat-messages-empty {
+  height: 100%;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 22px;
+  text-align: center;
+  font-size: 0.77rem;
+  line-height: 1.65;
+  color: var(--p115-text-secondary);
+}
+
+.wxchat-list-state--messages {
+  min-height: 180px;
+}
+
+.wxchat-time-divider {
+  display: flex;
+  justify-content: center;
+  margin: 14px 0 6px;
+}
+
+.wxchat-time-divider span {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  color: var(--p115-text-tertiary);
+  background: var(--p115-bg-card);
+  border: 1px solid var(--p115-border-hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.wxchat-system {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 90%;
+  margin: 10px auto;
+  text-align: center;
+}
+
+.wxchat-system-text {
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--p115-text-secondary);
+  background: var(--p115-bg-inset);
+  border: 1px solid var(--p115-border-hairline);
+}
+
+.wxchat-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0;
+  min-width: 0;
+}
+
+.wxchat-msg--self {
+  flex-direction: row-reverse;
+}
+
+.wxchat-msg-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: min(76%, 640px);
+}
+
+.wxchat-msg--other .wxchat-msg-main {
+  align-items: flex-start;
+}
+
+.wxchat-msg--self .wxchat-msg-main {
+  align-items: flex-end;
+}
+
+.wxchat-msg-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 4px;
+  font-size: 0.68rem;
+  color: var(--p115-text-tertiary);
+  line-height: 1.3;
+}
+
+.wxchat-msg--self .wxchat-msg-meta {
+  flex-direction: row-reverse;
+}
+
+.wxchat-sender {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+  color: var(--p115-text-secondary);
+}
+
+.wxchat-type-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  background: rgba(91, 207, 250, 0.15);
+  color: var(--p115-blue-ink, #0369a1);
+}
+
+.wxchat-type-badge--system {
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--p115-amber-ink, #b45309);
+}
+
+.wxchat-msg-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wxchat-recall {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-card);
+  color: var(--p115-red-ink, #dc2626);
+  font-family: var(--p115-font-sans);
+  font-size: 0.64rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.wxchat-msg:hover .wxchat-recall,
+.wxchat-msg:focus-within .wxchat-recall,
+.wxchat-recall:focus-visible {
+  opacity: 1;
+}
+
+.wxchat-recall:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.1);
+  border-color: rgba(255, 59, 48, 0.3);
+}
+
+.wxchat-recall:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (hover: none) {
+  .wxchat-recall {
+    opacity: 0.82;
+  }
+}
+
+.wxchat-bubble {
+  position: relative;
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 14px;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--p115-text-primary);
+  background: var(--p115-bg-card);
+  border: 1px solid var(--p115-border-hairline);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.wxchat-msg--other .wxchat-bubble {
+  border-top-left-radius: 4px;
+}
+
+.wxchat-msg--self .wxchat-bubble {
+  border-top-right-radius: 4px;
+}
+
+.wxchat-bubble--own {
+  background: linear-gradient(180deg, #99eb70 0%, #88dd5f 100%);
+  border-color: rgba(52, 140, 36, 0.22);
+  color: #0b2f12;
+  box-shadow: 0 2px 8px rgba(52, 199, 89, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.wxchat-bubble--image,
+.wxchat-bubble--video {
+  padding: 5px;
+}
+
+.wxchat-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.55;
+}
+
+.wxchat-img-wrap {
+  position: relative;
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  border-radius: 10px;
+  overflow: hidden;
+  line-height: 0;
+  cursor: zoom-in;
+  max-width: 100%;
+}
+
+.wxchat-img {
+  display: block;
+  max-width: min(260px, 100%);
+  max-height: 260px;
+  width: auto;
+  height: auto;
+  object-fit: cover;
+  border-radius: 10px;
+  background: var(--p115-bg-inset);
+}
+
+.wxchat-video-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.62);
+  color: #ffffff;
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.wxchat-media-placeholder {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 3px;
+  max-width: 340px;
+  min-width: 0;
+}
+
+.wxchat-media-placeholder-icon {
+  flex-shrink: 0;
+  color: var(--p115-text-secondary);
+  margin-top: 2px;
+}
+
+.wxchat-media-placeholder-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wxchat-media-placeholder-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.wxchat-media-path {
+  font-family: var(--p115-font-mono);
+  font-size: 0.7rem;
+  line-height: 1.5;
+  color: var(--p115-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 96px;
+  overflow: auto;
+}
+
+.wxchat-bubble--own .wxchat-media-path,
+.wxchat-bubble--own .wxchat-file-sub,
+.wxchat-bubble--own .wxchat-card-sub,
+.wxchat-bubble--own .wxchat-card-url,
+.wxchat-bubble--own .wxchat-voice-text,
+.wxchat-bubble--own .wxchat-media-placeholder-icon,
+.wxchat-bubble--own .wxchat-media-placeholder-title {
+  color: rgba(11, 47, 18, 0.74);
+}
+
+.wxchat-voice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wxchat-voice-icon {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(91, 207, 250, 0.18);
+  color: var(--p115-blue-ink, #0369a1);
+}
+
+.wxchat-bubble--own .wxchat-voice-icon {
+  background: rgba(11, 47, 18, 0.12);
+  color: #0b2f12;
+}
+
+.wxchat-voice-dur {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.wxchat-voice-text {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--p115-text-secondary);
+  word-break: break-all;
+}
+
+.wxchat-file {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  max-width: 340px;
+}
+
+.wxchat-file-icon {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(91, 207, 250, 0.16);
+  color: var(--p115-blue-ink, #0369a1);
+}
+
+.wxchat-bubble--own .wxchat-file-icon {
+  background: rgba(11, 47, 18, 0.1);
+  color: #123f1e;
+}
+
+.wxchat-file-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wxchat-file-title {
+  font-weight: 620;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.wxchat-file-sub {
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--p115-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.wxchat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 360px;
+}
+
+.wxchat-card-title {
+  font-weight: 620;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.wxchat-card-sub {
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--p115-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.wxchat-card-url {
+  font-family: var(--p115-font-mono);
+  font-size: 0.7rem;
+  line-height: 1.45;
+  color: var(--p115-text-secondary);
+  word-break: break-all;
+  max-height: 64px;
+  overflow: auto;
+}
+
+.wxchat-quote-ref {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--p115-bg-inset);
+  border: 1px solid var(--p115-border-hairline);
+  font-size: 0.74rem;
+  line-height: 1.5;
+  max-height: 110px;
+  overflow: auto;
+}
+
+.wxchat-bubble--own .wxchat-quote-ref {
+  background: rgba(11, 47, 18, 0.09);
+  border-color: rgba(11, 47, 18, 0.12);
+}
+
+.wxchat-quote-mark {
+  flex-shrink: 0;
+  padding: 0 5px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  font-size: 0.62rem;
+  font-weight: 600;
+  background: rgba(255, 159, 10, 0.18);
+  color: var(--p115-amber-ink, #b45309);
+}
+
+.wxchat-quote-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--p115-text-secondary);
+}
+
+.wxchat-bubble--own .wxchat-quote-text,
+.wxchat-bubble--own .wxchat-quote-ref {
+  color: rgba(11, 47, 18, 0.76);
+}
+
+.wxchat-to-bottom {
+  position: sticky;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-top: 6px;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--p115-border-accent);
+  background: var(--p115-bg-card);
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-sans);
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
+
+.wxchat-to-bottom:hover {
+  background: var(--p115-bg-hover);
+}
+
+/* ---------------- 输入区 ---------------- */
+.wxchat-composer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px calc(9px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-floating);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.wxchat-composer-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--p115-red-ink, #dc2626);
+  background: rgba(255, 59, 48, 0.08);
+  border: 1px solid rgba(255, 59, 48, 0.22);
+  word-break: break-word;
+}
+
+.wxchat-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wxchat-select {
+  flex: 0 0 auto;
+  width: 116px;
+  height: 38px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-inset);
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-sans);
+  font-size: 0.78rem;
+  outline: none;
+  cursor: pointer;
+}
+
+.wxchat-select option {
+  background: var(--p115-bg-card);
+  color: var(--p115-text-primary);
+}
+
+.wxchat-composer-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 38px;
+  max-height: 130px;
+  resize: vertical;
+  padding: 8px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-inset);
+  color: var(--p115-text-primary);
+  font-family: var(--p115-font-sans);
+  font-size: 0.83rem;
+  line-height: 1.5;
+  outline: none;
+}
+
+.wxchat-composer-input:focus,
+.wxchat-select:focus {
+  border-color: var(--p115-blue);
+  box-shadow: 0 0 0 3px rgba(91, 207, 250, 0.2);
+}
+
+.wxchat-composer-input::placeholder {
+  color: var(--p115-text-tertiary);
+}
+
+.wxchat-composer-input:disabled,
+.wxchat-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.wxchat-send-btn {
+  flex-shrink: 0;
+  min-width: 88px;
+  height: 38px;
+  min-height: 38px;
+}
+
+.wxchat-composer-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.66rem;
+  line-height: 1.45;
+  color: var(--p115-text-tertiary);
+}
+
+.wxchat-composer-key {
+  flex-shrink: 0;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+/* ---------------- 未选择会话占位 ---------------- */
+.wxchat-placeholder {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 32px;
+  text-align: center;
+  font-size: 0.79rem;
+  line-height: 1.65;
+  color: var(--p115-text-secondary);
+}
+
+.wxchat-placeholder-icon {
+  width: 64px;
+  height: 64px;
+  margin-bottom: 6px;
+  border-radius: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--p115-green-ink, #15803d);
+  background: linear-gradient(135deg, rgba(52, 199, 89, 0.16), rgba(91, 207, 250, 0.16));
+  border: 1px solid var(--p115-border-hairline);
+}
+
+/* ---------------- 大图预览 ---------------- */
+.wxchat-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 26px;
+  background: rgba(8, 12, 20, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  cursor: zoom-out;
+}
+
+.wxchat-lightbox-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.55);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.wxchat-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 12px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  object-fit: contain;
+}
+
+/* ---------------- 动画 ---------------- */
+@keyframes wxchat-spin-kf {
+  to { transform: rotate(360deg); }
+}
+
+.wxchat-spin {
+  animation: wxchat-spin-kf 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wxchat-spin {
+    animation-duration: 2.4s;
+  }
+  .wxchat-room,
+  .wxchat-recall,
+  .wxchat-toast-enter-active,
+  .wxchat-toast-leave-active {
+    transition: none;
+  }
+}
+
+/* ---------------- 响应式 ---------------- */
+@media (max-width: 960px) {
+  .wxchat-rooms {
+    width: 250px;
+    flex-basis: 250px;
+  }
+  .wxchat-messages {
+    padding: 8px 12px 16px;
+  }
+}
+
+@media (max-width: 760px) {
+  .wxchat-rooms {
+    width: 100%;
+    flex: 1 1 auto;
+    border-right: none;
+  }
+
+  .wxchat--has-room .wxchat-rooms {
+    display: none;
+  }
+
+  .wxchat:not(.wxchat--has-room) .wxchat-chat {
+    display: none;
+  }
+
+  .wxchat-chat-head {
+    padding: 8px 10px;
+    gap: 7px;
+  }
+
+  .wxchat-back-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .wxchat-msg-main {
+    max-width: 82%;
+  }
+
+  .wxchat-messages {
+    padding: 6px 10px 14px;
+  }
+
+  .wxchat-composer {
+    padding: 8px 9px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .wxchat-composer-row {
+    flex-wrap: wrap;
+  }
+
+  .wxchat-select {
+    width: 100%;
+    height: 34px;
+    order: 1;
+  }
+
+  .wxchat-composer-input {
+    order: 2;
+    flex: 1 1 140px;
+  }
+
+  .wxchat-send-btn {
+    order: 3;
+    min-width: 78px;
+    height: 36px;
+    min-height: 36px;
+  }
+
+  .wxchat-composer-key {
+    display: none;
+  }
+
+  .wxchat-btn-label {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .wxchat-sender {
+    max-width: 110px;
+  }
+  .wxchat-msg-main {
+    max-width: 84%;
+  }
+  .wxchat-bubble {
+    font-size: 0.82rem;
+    padding: 7px 10px;
+  }
+  .wxchat-avatar--sm {
+    width: 30px;
+    height: 30px;
+    font-size: 0.74rem;
+  }
+}
+</style>

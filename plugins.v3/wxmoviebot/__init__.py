@@ -209,6 +209,220 @@ def _appmsg_file_info(content: str) -> Optional[Dict[str, str]]:
     return {"name": name or "文件", "size": size}
 
 
+# ---- 聊天控制台：消息类型识别、可读文本补充、会话列表 SQL ----
+_CHAT_MSG_TYPE_NAMES = {
+    1: "text", 3: "image", 34: "voice", 37: "contact", 42: "card",
+    43: "video", 47: "emoji", 48: "location", 49: "appmsg", 50: "call",
+    51: "status", 62: "video", 10000: "system",
+}
+_CHAT_KIND_LABELS = {
+    "text": "文本", "image": "图片", "voice": "语音", "video": "视频",
+    "file": "文件", "quote": "引用", "link": "链接", "emoji": "表情",
+    "card": "名片", "location": "位置", "system": "系统消息", "call": "通话",
+    "contact": "名片", "chatrecord": "聊天记录", "miniprogram": "小程序",
+    "transfer": "转账", "redpacket": "红包", "appmsg": "卡片消息",
+    "music": "音乐", "live": "直播", "forwardmsg": "转发消息",
+}
+_RE_CHAT_SENDER_PREFIX = re.compile(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]\s*", re.S)
+_RE_CHAT_GROUP_NAME_PREFIX = re.compile(r"^\s*([^\s：:\n]{1,24})：\s*(\S.*)$", re.S)
+_RE_CHAT_PERCENT_PREFIX = re.compile(r"^\s*%s\s*[:：]\s*", re.I)
+_RE_CHAT_TAG = re.compile(r"<[^>]*>", re.S)
+_RE_CHAT_XML_START = re.compile(
+    r"<\?xml[^>]*\?>\s*|<(?:msg|appmsg|voicemsg|img|emoji|videomsg|location|map)\b",
+    re.I)
+
+
+def _chat_base_type(msg_type: Any) -> int:
+    """微信消息 type：高位可能带标志（如 822083633 = 49|标志位），低字节是基础类型。"""
+    try:
+        n = int(str(msg_type).strip())
+    except (TypeError, ValueError):
+        return 0
+    if n > 255:
+        n &= 0xFF
+    return n
+
+
+def _chat_as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y")
+    return bool(value)
+
+
+def _chat_xml_between(xml: str, tag: str) -> str:
+    m = re.search(rf"<{re.escape(tag)}\b[^>]*>(.*?)</{re.escape(tag)}>",
+                  str(xml or ""), re.I | re.S)
+    return m.group(1) if m else ""
+
+
+def _chat_xml_snippet(raw: Any) -> str:
+    """从 content 里取出微信 XML 原文（可能带 ``wxid:`` 前缀或被截断）。"""
+    text = str(raw or "")
+    if not text:
+        return ""
+    m = _RE_CHAT_XML_START.search(text)
+    if not m:
+        return ""
+    snippet = text[m.start():].strip()
+    if snippet.lower().startswith("<?xml"):
+        k = snippet.find("<")
+        k2 = snippet.find("<", k + 1)
+        if k2 > 0 and snippet[k:k + 5].lower() == "<?xml":
+            snippet = snippet[k2:]
+    return snippet
+
+
+def _chat_quoted_clean(raw: Any) -> str:
+    """引用块内容：解实体、XML 抽标题/类型占位、压空白、限长（对齐模块 normalizeContent）。"""
+    text = html.unescape(str(raw or "")).strip()
+    text = _strip_quoted_sender_prefix(text)
+    if _chat_xml_snippet(text):
+        title = html.unescape(_chat_xml_between(text, "title")).strip()
+        if title:
+            text = title
+        else:
+            app_type = _chat_xml_between(text, "type").strip()
+            text = {
+                "3": "[图片]", "6": "[文件]", "8": "[表情/贴图]",
+                "19": "[聊天记录]", "33": "[小程序]", "36": "[小程序]",
+                "57": "[引用消息]",
+            }.get(app_type, "[卡片消息]")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:40] + ("…" if len(text) > 40 else "")
+
+
+def _chat_kind_of(content: Any, msg_type: Any = 0) -> str:
+    """返回消息种类（text/image/voice/video/file/quote/link/...）。"""
+    raw = str(content or "").strip()
+    base = _chat_base_type(msg_type)
+    xml = _chat_xml_snippet(raw)
+    if xml:
+        low = xml.lower()
+        if "<refermsg>" in low:
+            return "quote"
+        if "<img" in low:
+            return "image"
+        if "<emoji" in low:
+            return "emoji"
+        if "<videomsg" in low:
+            return "video"
+        if "<voicemsg" in low:
+            return "voice"
+        if "<location" in low or "<map" in low:
+            return "location"
+        app_type = _chat_xml_between(xml, "type").strip()
+        app_kinds = {
+            "3": "music", "4": "video", "5": "link", "6": "file", "8": "emoji",
+            "19": "chatrecord", "33": "miniprogram", "36": "miniprogram",
+            "57": "quote", "2000": "transfer", "2001": "redpacket",
+        }
+        if app_type in app_kinds:
+            return app_kinds[app_type]
+        return "appmsg" if base == 49 or "<appmsg" in low else "text"
+    if base == 1:
+        return "text"
+    if base == 49:
+        # 模块 history 已经归一化成可读文本，这里按占位前缀反推类型
+        for prefix, kind in (
+                ("[文件]", "file"), ("[引用", "quote"), ("[链接]", "link"),
+                ("[小程序", "miniprogram"), ("[聊天记录", "chatrecord"),
+                ("[转账", "transfer"), ("[红包", "redpacket"), ("[表情", "emoji"),
+                ("[图片]", "image"), ("[语音]", "voice"), ("[视频]", "video")):
+            if raw.startswith(prefix) or (prefix == "[引用" and "（引用：" in raw):
+                return kind
+        if "（引用：" in raw:
+            return "quote"
+        return "appmsg"
+    return _CHAT_MSG_TYPE_NAMES.get(base, f"type_{base}" if base else "unknown")
+
+
+def _chat_readable_text(content: Any, msg_type: Any = 0) -> str:
+    """把非文本/XML 内容转成可读文本；文本原样压空白返回。"""
+    raw = str(content or "").strip()
+    base = _chat_base_type(msg_type)
+    by_type = {
+        3: "[图片]", 34: "[语音]", 43: "[视频]", 62: "[视频]",
+        47: "[表情]", 42: "[名片]", 48: "[位置]",
+    }
+    if base == 10000:
+        sys_text = html.unescape(raw.replace("&nbsp;", " ")).replace("&nbsp;", " ")
+        sys_text = re.sub(r"\s+", " ", _RE_CHAT_TAG.sub(" ", sys_text)).strip()
+        return sys_text or "[系统消息]"
+    if not raw:
+        return by_type.get(base, "[非文本消息]" if base else "")
+    xml = _chat_xml_snippet(raw)
+    if not xml and "&lt;" in raw:
+        decoded = html.unescape(raw)
+        xml = _chat_xml_snippet(decoded)
+        if xml:
+            raw = decoded
+    if xml:
+        low = xml.lower()
+        if "<refermsg>" in low:
+            ref = _chat_xml_between(xml, "refermsg")
+            ref_content = _chat_xml_between(ref, "content")
+            title = html.unescape(_chat_xml_between(xml, "title")).strip()
+            quoted = _chat_quoted_clean(ref_content)
+            head = title or "[引用消息]"
+            return head + (f"（引用：{quoted}）" if quoted else "")
+        if "<img" in low:
+            return "[图片]"
+        if "<emoji" in low:
+            return "[表情]"
+        if "<videomsg" in low:
+            return "[视频]"
+        if "<voicemsg" in low:
+            return "[语音]"
+        if "<location" in low or "<map" in low:
+            return "[位置]"
+        app_type = _chat_xml_between(xml, "type").strip()
+        title = html.unescape(_chat_xml_between(xml, "title")).strip()
+        if app_type == "6":
+            info = _appmsg_file_info(xml) or {}
+            name = info.get("name") or title or "文件"
+            size = str(info.get("size") or "")
+            return "[文件] " + name + (f" ({size}B)" if size else "")
+        if title:
+            label = {
+                "5": "[链接] ", "33": "[小程序] ", "36": "[小程序] ",
+                "19": "[聊天记录] ", "57": "[引用] ", "2000": "[转账] ",
+                "2001": "[红包] ", "8": "[表情] ", "4": "[视频] ",
+            }.get(app_type, "")
+            if app_type == "57" and "（引用：" not in title:
+                quoted = _chat_quoted_clean(_chat_xml_between(xml, "content"))
+                if quoted:
+                    title += f"（引用：{quoted}）"
+            return label + title
+        des = html.unescape(_chat_xml_between(xml, "des")).strip()
+        if des:
+            return des[:300]
+        plain = re.sub(r"\s+", " ", html.unescape(_RE_CHAT_TAG.sub(" ", xml))).strip()
+        return plain[:200] or by_type.get(base, "[非文本消息]")
+    if "<a " in raw or "<br" in raw or "&lt;" in raw:
+        plain = html.unescape(raw).replace("&nbsp;", " ")
+        raw = _RE_CHAT_TAG.sub(" ", plain)
+    raw = _RE_CHAT_PERCENT_PREFIX.sub("", raw)
+    raw = _RE_CHAT_SENDER_PREFIX.sub("", raw)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    return raw or by_type.get(base, "[非文本消息]")
+
+
+_CHAT_ROOM_SQL_TEMPLATE = (
+    "SELECT c.username AS id, "
+    "COALESCE(NULLIF(r.conRemark,''), NULLIF(r.nickname,''), NULLIF(ch.chatroomnick,''), "
+    "NULLIF(ch.displayname,''), c.username) AS name, "
+    "CASE WHEN c.username LIKE '%@chatroom' THEN 'group' ELSE 'private' END AS type, "
+    "c.conversationTime AS lastTime, "
+    "COALESCE(NULLIF(c.digest,''), c.content, '') AS lastPreview, "
+    "c.unReadCount AS unread, c.msgCount AS msgCount, c.isSend AS isSend, "
+    "c.msgType AS msgType "
+    "FROM rconversation c LEFT JOIN rcontact r ON r.username = c.username "
+    "LEFT JOIN chatroom ch ON ch.chatroomname = c.username "
+    "WHERE c.username IS NOT NULL AND c.username != '' AND c.conversationTime > 0 "
+    "ORDER BY c.conversationTime DESC LIMIT {limit}"
+)
+
+
 _RE_TITLE_TAG = re.compile(r"[#＃]\s*[^#＃\s]+")   # 抖音的「# 话题」中间常带一个空格
 _RE_TITLE_AT = re.compile(r"@[^\s@]+")
 
@@ -1140,6 +1354,15 @@ class WxBridgeModule(_ModuleBase):
             logger.info(f"固定回复命中：{content[:40]!r} -> {fixed[:40]!r}")
             self._reply(talker, fixed)
             return None
+
+        # ---- 关键词语音固定回复：文字规则优先，未命中才匹配语音规则；
+        # 群里同样要求 @ 或引用机器人；转码/入队放后台线程，异常只记日志不拖垮入站。
+        if at_hit or not is_group:
+            try:
+                if plugin.trigger_fixed_voice_reply(talker, content):
+                    return None
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{plugin.plugin_name} 语音固定回复触发失败：{error!r}")
 
         # ---- 管理类意图：非管理员拦截
         is_admin = plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
@@ -2661,7 +2884,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.48"
+    plugin_version = "3.17.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2803,6 +3026,12 @@ class WxMovieBot(_PluginBase):
     def init_plugin(self, config: dict | None = None) -> None:
         self._plugin_config = dict(config or {})
         cfg = self._plugin_config
+        try:
+            self._bridge_public_base = str(
+                self.get_data("bridge_public_base")
+                or getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+        except Exception:  # noqa: BLE001
+            pass
 
         self._enabled = self._as_bool(cfg.get("enabled"), False)
         # AI
@@ -2997,6 +3226,19 @@ class WxMovieBot(_PluginBase):
         )
         self._fixed_rules = self._parse_fixed_rules(self._fixed_replies_raw)
         self._fixed_last = ""
+        # 关键词语音回复规则（fixed_voice_replies）：格式与 fixed_replies 一致，
+        # 「关键词 => 音频本地路径/URL」或「re:正则 => ...」；命中后异步转码并发出语音。
+        fixed_voice_value = cfg.get("fixed_voice_replies")
+        if isinstance(fixed_voice_value, (list, tuple)):
+            fixed_voice_value = "\n".join(
+                str(item) for item in fixed_voice_value if str(item).strip())
+        self._fixed_voice_replies_raw = str(
+            fixed_voice_value
+            or self.get_data("fixed_voice_replies")
+            or ""
+        )
+        self._fixed_voice_rules = self._parse_fixed_rules(self._fixed_voice_replies_raw)
+        self._fixed_voice_last = ""
         try:
             _gc = cfg.get("group_cooldown")
             self._group_cooldown = max(0, min(120, int(_gc if _gc is not None else 8)))
@@ -4870,6 +5112,11 @@ class WxMovieBot(_PluginBase):
     def _voice_serve(self, path: str) -> str:
         """把转码好的语音登记成 HTTP 链接，手机模块下载后再按 SILK/AMR 发送。"""
         base = str(getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+        if not base:
+            try:
+                base = str(self.get_data("bridge_public_base") or "").rstrip("/")
+            except Exception:  # noqa: BLE001
+                base = ""
         if not base or not os.path.isfile(path):
             return ""
         now = time.time()
@@ -7036,6 +7283,80 @@ class WxMovieBot(_PluginBase):
                 return reply
         return None
 
+    def match_fixed_voice_reply(self, content: str) -> Optional[str]:
+        """命中关键词语音规则就返回语音路径/URL，否则 None。
+
+        规则来自 fixed_voice_replies，格式与 fixed_replies 完全一致：
+        「关键词 => 语音路径或URL」「re:正则 => 语音路径或URL」「||」或换行分隔多条；
+        关键词也是包含匹配（忽略大小写），按关键词长度从长到短优先。
+        """
+        rules = getattr(self, "_fixed_voice_rules", None) or []
+        text = (content or "").strip()
+        if not text or not rules:
+            return None
+        for keyword, regex, reply in rules:
+            try:
+                hit = (re.search(regex, text, re.IGNORECASE) is not None
+                       if regex is not None else keyword.lower() in text.lower())
+            except re.error:
+                continue
+            if hit:
+                self._fixed_voice_last = f"{keyword} -> {reply[:40]}"
+                logger.info(
+                    f"语音固定回复命中：keyword={keyword!r} content={text[:40]!r}")
+                return reply
+        return None
+
+    def trigger_fixed_voice_reply(self, talker: str, content: str) -> bool:
+        """匹配关键词语音规则；命中后启动后台线程转码并发送，返回是否命中。"""
+        try:
+            src = self.match_fixed_voice_reply(content)
+            target = str(talker or "").strip()
+            if not src or not target:
+                return False
+            thread = threading.Thread(
+                target=self._fixed_voice_worker, args=(target, src),
+                name="wxmoviebot-fixed-voice", daemon=True)
+            thread.start()
+            logger.info(
+                f"{self.plugin_name} 语音固定回复命中：{target} <- {src[:100]!r}")
+            return True
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 语音固定回复触发异常：{error!r}")
+            return False
+
+    def _fixed_voice_worker(self, talker: str, src: str) -> None:
+        """后台线程：语音准备（下载/转码/登记 HTTP）→ 入队 kind=voice。"""
+        try:
+            prepared = self.prepare_voice_for_wechat(src)
+            payload = str(prepared or src).strip()
+            if not payload:
+                logger.warning(f"{self.plugin_name} 语音固定回复为空，跳过：{talker}")
+                return
+            if not payload.startswith(("http://", "https://")):
+                try:
+                    import tempfile
+                    tmp = os.path.abspath(tempfile.gettempdir()) + os.sep
+                    if os.path.abspath(payload).startswith(tmp):
+                        logger.error(f"{self.plugin_name} 语音临时文件无回源 URL：{payload[:120]!r}")
+                        self.enqueue_for_wechat(
+                            talker, "语音自动回复失败：转码文件没有可用的下载地址，请检查 MoviePilot 桥接回源地址。")
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            result = self._bridge_enqueue(talker, payload, kind="voice")
+            logger.info(
+                f"{self.plugin_name} 语音固定回复 → {talker}：{payload[:100]!r} "
+                f"(id={result.get('id')}, pending={result.get('pending')})")
+        except Exception as error:  # noqa: BLE001
+            logger.error(
+                f"{self.plugin_name} 语音固定回复失败 talker={talker} "
+                f"src={str(src)[:80]!r}: {error!r}")
+            try:
+                self.enqueue_for_wechat(talker, "语音自动回复失败，请检查语音文件/URL 配置。")
+            except Exception:  # noqa: BLE001
+                pass
+
     def cmd_msg_id(self, cmd_id: str, timeout: float = 2.0) -> int:
         """等模块回传某条命令的 msgId（report 是异步的）。"""
         if not cmd_id:
@@ -7673,6 +7994,14 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "bear", "summary": "Vue 配置页移除已忽略发送者"},
             {"path": "/fixed_qa", "endpoint": self.api_ui_fixed_qa,
              "methods": ["GET"], "auth": "bear", "summary": "Vue 配置页展示所有固定问答"},
+            {"path": "/chat_rooms", "endpoint": self.api_chat_rooms,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：会话列表"},
+            {"path": "/chat_messages", "endpoint": self.api_chat_messages,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：会话历史消息"},
+            {"path": "/chat_send", "endpoint": self.api_chat_send,
+             "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：发送文本/图片/语音/视频/文件"},
+            {"path": "/chat_recall", "endpoint": self.api_chat_recall,
+             "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：撤回指定消息"},
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
@@ -7739,6 +8068,554 @@ class WxMovieBot(_PluginBase):
             {"path": "/wxbridge/debug", "endpoint": self.api_wxbridge_debug,
              "methods": ["GET"], "auth": "apikey", "summary": "诊断：宿主认不认我们的模块"},
         ]
+
+    # ------------------------------------------------------------ 聊天控制台 API（bear）
+    _CHAT_ROOMS_CACHE_KEY = "chat_rooms_cache"
+
+    @staticmethod
+    def _chat_unwrap_payload(payload: Optional[dict]) -> Dict[str, Any]:
+        data = dict(payload or {})
+        if isinstance(data.get("data"), dict):
+            data = data["data"]
+        return data
+
+    @staticmethod
+    def _chat_positive_int(*values: Any) -> int:
+        for value in values:
+            try:
+                num = int(str(value).strip())
+            except (TypeError, ValueError):
+                continue
+            if num > 0:
+                return num
+        return 0
+
+    @staticmethod
+    def _chat_xml_from_any(*values: Any) -> str:
+        """从若干候选值（字符串 / quote 对象）里找微信 XML 原文。"""
+        for value in values:
+            if isinstance(value, dict):
+                for key in ("xml", "content", "text"):
+                    xml = _chat_xml_snippet(value.get(key))
+                    if xml:
+                        return xml
+                continue
+            xml = _chat_xml_snippet(value)
+            if xml:
+                return xml
+        return ""
+
+    @staticmethod
+    def _chat_quote_dict(quote: Any, msg_id: int = 0) -> Optional[Dict[str, Any]]:
+        """把前端传来的 quote 归一化成模块 sendQuote 需要的 {sender,msgId,name,content}。"""
+        if isinstance(quote, dict):
+            out: Dict[str, Any] = {}
+            for src_key, dst_key in (
+                    ("sender", "sender"), ("msgId", "msgId"), ("msg_id", "msgId"),
+                    ("name", "name"), ("content", "content"), ("text", "content")):
+                value = quote.get(src_key)
+                if value not in (None, "") and dst_key not in out:
+                    out[dst_key] = value
+            if "msgId" in out:
+                qid = 0
+                try:
+                    qid = int(str(out.get("msgId")).strip())
+                except (TypeError, ValueError):
+                    qid = 0
+                if qid > 0:
+                    out["msgId"] = qid
+                else:
+                    out.pop("msgId", None)
+            if msg_id > 0 and "msgId" not in out:
+                out["msgId"] = msg_id
+            return out or None
+        if isinstance(quote, str) and quote.strip():
+            out = {"content": quote.strip()}
+            if msg_id > 0:
+                out["msgId"] = msg_id
+            return out
+        if msg_id > 0:
+            return {"msgId": msg_id}
+        return None
+
+    def _chat_room_from_row(self, row: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(row, dict):
+            rid = str(row.get("id") or row.get("username") or "").strip()
+            name = row.get("name") or row.get("nickname") or row.get("conRemark") or ""
+            rtype = str(row.get("type") or "").strip().lower()
+            last_time = row.get("lastTime") or row.get("conversationTime") or 0
+            preview = row.get("lastPreview") if row.get("lastPreview") is not None else row.get("digest")
+            if preview in (None, ""):
+                preview = row.get("content") or ""
+            unread = row.get("unread") if row.get("unread") is not None else row.get("unReadCount")
+            msg_count = row.get("msgCount") or 0
+            is_send = row.get("isSend")
+            msg_type = row.get("msgType")
+        elif isinstance(row, (list, tuple)) and len(row) >= 4:
+            vals = list(row) + [""] * max(0, 9 - len(row))
+            rid = str(vals[0] or "").strip()
+            name = vals[1]
+            rtype = str(vals[2] or "").strip().lower()
+            last_time = vals[3]
+            preview = vals[4]
+            unread = vals[5]
+            msg_count = vals[6]
+            is_send = vals[7]
+            msg_type = vals[8]
+        else:
+            return None
+        if not rid:
+            return None
+        if rtype not in ("group", "private"):
+            rtype = "group" if rid.endswith("@chatroom") else "private"
+        clean_name = str(name or "").strip()
+        if not clean_name or clean_name == rid:
+            clean_name = self.cached_room_name(rid) or clean_name or rid
+        try:
+            last_ms = int(float(str(last_time or 0).strip()))
+        except (TypeError, ValueError):
+            last_ms = 0
+        try:
+            unread_n = int(float(str(unread or 0).strip()))
+        except (TypeError, ValueError):
+            unread_n = 0
+        try:
+            msg_count_n = int(float(str(msg_count or 0).strip()))
+        except (TypeError, ValueError):
+            msg_count_n = 0
+        try:
+            msg_type_n = int(float(str(msg_type or 0).strip()))
+        except (TypeError, ValueError):
+            msg_type_n = 0
+        return {
+            "id": rid,
+            "name": clean_name,
+            "type": rtype,
+            "lastTime": last_ms,
+            "lastPreview": self._chat_preview_text(preview, msg_type_n),
+            "unread": max(0, unread_n),
+            "msgCount": msg_count_n,
+            "isSend": _chat_as_bool(is_send),
+            "msgType": msg_type_n,
+        }
+
+    def _chat_preview_text(self, raw: Any, msg_type: Any = 0) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        text = _RE_CHAT_PERCENT_PREFIX.sub("", text)
+        readable = _chat_readable_text(text, msg_type)
+        readable = re.sub(r"\s+", " ", readable).strip()
+        if len(readable) > 120:
+            readable = readable[:120].rstrip() + "…"
+        return readable
+
+    def _chat_cached_rooms(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """取会话列表缓存：优先上次落盘的 SQL 结果，其次历史/群名内存缓存。"""
+        rooms: List[Dict[str, Any]] = []
+        cached = None
+        try:
+            cached = self.get_data(self._CHAT_ROOMS_CACHE_KEY)
+        except Exception:  # noqa: BLE001
+            cached = None
+        if isinstance(cached, str):
+            try:
+                cached = json.loads(cached)
+            except Exception:  # noqa: BLE001
+                cached = None
+        if isinstance(cached, dict) and isinstance(cached.get("rooms"), list):
+            for item in cached["rooms"]:
+                if isinstance(item, dict) and item.get("id"):
+                    rooms.append(dict(item))
+        if not rooms:
+            seen: Dict[str, Dict[str, Any]] = {}
+            history = getattr(self, "_history", None) or {}
+            if isinstance(history, dict):
+                for talker, hit in history.items():
+                    if not talker or not isinstance(hit, dict):
+                        continue
+                    msgs = hit.get("messages") if isinstance(hit.get("messages"), list) else []
+                    latest: Dict[str, Any] = {}
+                    latest_ts = -1
+                    for msg in msgs:
+                        if not isinstance(msg, dict):
+                            continue
+                        try:
+                            ts = int(msg.get("createTime") or 0)
+                        except (TypeError, ValueError):
+                            ts = 0
+                        if ts >= latest_ts:
+                            latest, latest_ts = msg, ts
+                    rid = str(talker)
+                    seen[rid] = {
+                        "id": rid,
+                        "name": self.cached_room_name(rid) or rid,
+                        "type": "group" if rid.endswith("@chatroom") else "private",
+                        "lastTime": int(hit.get("ts") or 0) * 1000 or max(0, latest_ts),
+                        "lastPreview": self._chat_preview_text(
+                            latest.get("content") or "", latest.get("type") or 0),
+                        "unread": 0,
+                    }
+            for talker, name in (getattr(self, "_room_names", None) or {}).items():
+                rid = str(talker or "").strip()
+                if rid and rid not in seen:
+                    seen[rid] = {
+                        "id": rid, "name": str(name or rid),
+                        "type": "group" if rid.endswith("@chatroom") else "private",
+                        "lastTime": 0, "lastPreview": "", "unread": 0,
+                    }
+            rooms = list(seen.values())
+        rooms.sort(key=lambda item: int(item.get("lastTime") or 0), reverse=True)
+        return rooms[:limit]
+
+    def _chat_save_rooms_cache(self, rooms: List[Dict[str, Any]]) -> None:
+        try:
+            self.save_data(self._CHAT_ROOMS_CACHE_KEY,
+                           {"ts": int(time.time()), "rooms": rooms})
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 会话列表缓存写入失败：{error!r}")
+
+    def api_chat_rooms(self, limit: int = 50) -> Dict[str, Any]:
+        """GET /chat_rooms：会话列表（rconversation + rcontact，超时/失败降级缓存）。"""
+        try:
+            lim = max(1, min(int(limit or 50), 200))
+        except (TypeError, ValueError):
+            lim = 50
+        message = ""
+        rows: List[Any] = []
+        try:
+            sql = _CHAT_ROOM_SQL_TEMPLATE.replace("{limit}", str(lim))
+            res = self.run_sql_sync(sql, wait=7)
+            result = (res or {}).get("result")
+            if isinstance(result, str):
+                try:
+                    result = json.loads(result)
+                except Exception:  # noqa: BLE001
+                    result = {}
+            if isinstance(result, dict) and result.get("error"):
+                message = f"查询会话列表失败：{str(result.get('error'))[:120]}"
+            elif isinstance(result, dict) and isinstance(result.get("rows"), list):
+                rows = result["rows"]
+            elif isinstance(result, list):
+                rows = result
+            elif not res:
+                message = "微信模块未在限定时间内返回会话列表"
+            else:
+                message = "微信模块返回的会话数据格式无法识别"
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 查询会话列表异常：{error!r}")
+            message = f"查询会话列表异常：{error!r}"
+        rooms: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                room = self._chat_room_from_row(row)
+            except Exception:  # noqa: BLE001
+                room = None
+            if room:
+                rooms.append(room)
+        if rooms:
+            rooms.sort(key=lambda item: int(item.get("lastTime") or 0), reverse=True)
+            rooms = rooms[:lim]
+            self._chat_save_rooms_cache(rooms)
+            data = {"rooms": rooms, "count": len(rooms)}
+            return {"success": True, **data, "message": "", "data": data}
+        cached = self._chat_cached_rooms(lim)
+        if cached:
+            msg = message or "会话列表暂未取到实时数据，已返回缓存"
+            data = {"rooms": cached, "count": len(cached)}
+            return {"success": True, **data, "message": msg, "data": data}
+        data = {"rooms": [], "count": 0}
+        return {"success": True, **data,
+                "message": message or "暂无会话数据（微信模块未响应或库中无会话）",
+                "data": data}
+
+    def _chat_adapt_message(self, room: str, item: Any) -> Dict[str, Any]:
+        """把模块 history 消息适配成控制台结构：保留原 content，补充可读 text/kind/sender。"""
+        data = dict(item) if isinstance(item, dict) else {}
+        raw_content = str(data.get("content") if data.get("content") is not None else "")
+        msg_type = data.get("type")
+        base = _chat_base_type(msg_type)
+        try:
+            msg_id: Any = int(str(data.get("msgId")).strip())
+        except (TypeError, ValueError):
+            msg_id = data.get("msgId") or 0
+        try:
+            create_time = int(float(str(data.get("createTime") or 0).strip()))
+        except (TypeError, ValueError):
+            create_time = 0
+        try:
+            type_int = int(str(msg_type).strip()) if msg_type not in (None, "") else 0
+        except (TypeError, ValueError):
+            type_int = base
+        is_send = _chat_as_bool(data.get("isSend"))
+        is_group = str(room).endswith("@chatroom")
+        names: Dict[str, Any] = {}
+        if is_group:
+            hit = (getattr(self, "_roomnames", None) or {}).get(room) or {}
+            if isinstance(hit, dict) and isinstance(hit.get("names"), dict):
+                names = hit["names"]
+        sender = ""
+        sender_name = ""
+        body_raw = raw_content
+        if is_send:
+            # 自己发的消息正文可能以「时间：」等正常文字开头，绝不能当昵称前缀剥掉
+            sender = "self"
+            sender_name = "我"
+        else:
+            prefix = _RE_CHAT_SENDER_PREFIX.match(raw_content)
+            if prefix:
+                sender = prefix.group(1)
+                body_raw = raw_content[prefix.end():]
+            elif is_group:
+                # 只剥已知群成员的「群昵称：」前缀；昵称可含空格，未知前缀保持原文
+                for wxid, member_name in sorted(
+                        names.items(), key=lambda kv: len(str(kv[1] or "")), reverse=True):
+                    nm = str(member_name or "").strip()
+                    if not nm:
+                        continue
+                    for sep in ("：", ":"):
+                        if raw_content.startswith(nm + sep):
+                            sender = str(wxid)
+                            sender_name = nm
+                            body_raw = raw_content[len(nm) + 1:].lstrip()
+                            break
+                    if sender:
+                        break
+            else:
+                sender = room
+                sender_name = self.cached_room_name(room) or room
+        if sender and is_group and not sender_name:
+            sender_name = str(names.get(sender) or sender)
+        kind = _chat_kind_of(body_raw, msg_type)
+        text = _chat_readable_text(body_raw, msg_type)
+        out = dict(data)
+        out.update({
+            "msgId": msg_id,
+            "type": type_int,
+            "baseType": base,
+            "kind": kind,
+            "typeName": _CHAT_KIND_LABELS.get(kind, "消息"),
+            "isSend": is_send,
+            "createTime": create_time,
+            "content": raw_content,
+            "text": text,
+            "sender": sender,
+            "senderName": sender_name,
+        })
+        return out
+
+    def api_chat_messages(self, room: str = "", limit: int = 100, offset: int = 0,
+                          since: int = 0, wait: int = 8) -> Dict[str, Any]:
+        """GET /chat_messages：读某会话历史消息并适配控制台字段。"""
+        target = str(room or "").strip()
+        if not target:
+            data = {"room": "", "messages": [], "count": 0}
+            return {"success": False, "message": "缺少 room 参数",
+                    **data, "data": data}
+        if not _RE_WECHAT_TALKER.match(target) and not target.startswith("gh_"):
+            data = {"room": target, "messages": [], "count": 0}
+            return {"success": False, "message": f"room 不合法：{target[:40]!r}",
+                    **data, "data": data}
+        try:
+            lim = max(1, min(int(limit or 100), 500))
+        except (TypeError, ValueError):
+            lim = 100
+        try:
+            off = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            off = 0
+        try:
+            since_ms = max(0, int(since or 0))
+        except (TypeError, ValueError):
+            since_ms = 0
+        try:
+            wait_sec = max(1, min(int(wait or 8), 9))   # 整个接口控制在 10 秒内返回
+        except (TypeError, ValueError):
+            wait_sec = 8
+        message = ""
+        msgs: List[Any] = []
+        try:
+            msgs = self.fetch_history_sync(
+                target, lim, wait=wait_sec, offset=off, since_ms=since_ms) or []
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 读聊天记录异常：{error!r}")
+            message = f"读聊天记录异常：{error!r}"
+        if not msgs and off == 0 and since_ms == 0:
+            cached = (getattr(self, "_history", None) or {}).get(target) \
+                or self._shared_get("historyCache", target)
+            cached_msgs = cached.get("messages") if isinstance(cached, dict) else None
+            if isinstance(cached_msgs, list) and cached_msgs:
+                msgs = cached_msgs[:lim]
+                message = "实时读取未返回，已返回上次缓存的聊天记录"
+        adapted: List[Dict[str, Any]] = []
+        for item in msgs:
+            try:
+                adapted.append(self._chat_adapt_message(target, item))
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        data = {"room": target, "messages": adapted, "count": len(adapted)}
+        return {"success": True, **data, "message": message, "data": data}
+
+    def _chat_send_error(self, message: str) -> Dict[str, Any]:
+        return {"success": False, "message": message, "data": {}}
+
+    def api_chat_send(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """POST /chat_send：控制台发消息，委托 _bridge_enqueue。"""
+        try:
+            data = self._chat_unwrap_payload(payload)
+            talker = str(data.get("talker") or data.get("room") or "").strip()
+            kind = str(data.get("kind") or "text").strip().lower() or "text"
+            if not talker:
+                return self._chat_send_error("talker 不能为空")
+            if not _RE_WECHAT_TALKER.match(talker):
+                return self._chat_send_error(f"talker 不合法：{talker[:40]!r}")
+            content = str(data.get("content") if data.get("content") is not None else "").strip()
+            image = str(data.get("image") or data.get("image_url") or "").strip()
+            url = str(data.get("url") or "").strip()
+            quote = data.get("quote")
+            msg_id = self._chat_positive_int(
+                data.get("msgId"), data.get("msg_id"),
+                quote.get("msgId") if isinstance(quote, dict) else None,
+                quote.get("msg_id") if isinstance(quote, dict) else None)
+            queued: Dict[str, Any] = {}
+            if kind == "text":
+                if not content:
+                    return self._chat_send_error("text 需要 content")
+                qdict = self._chat_quote_dict(quote, msg_id) if quote else None
+                queued = self._bridge_enqueue(talker, content, quote=qdict)
+                logger.info(f"{self.plugin_name} 控制台发文本：{talker} -> {content[:40]!r}")
+            elif kind in ("image", "img"):
+                src = image or url or content
+                if not src:
+                    return self._chat_send_error("image 需要 image/url/content（图片 URL 或路径）")
+                queued = self._bridge_enqueue(talker, "", kind="image", image=src)
+                logger.info(f"{self.plugin_name} 控制台发图：{talker} <- {src[:80]!r}")
+            elif kind == "voice":
+                src = content or url or image
+                if not src:
+                    return self._chat_send_error("voice 需要 content/url（音频 URL 或路径）")
+                prepared = self.prepare_voice_for_wechat(src)
+                ready = str(prepared or src).strip()
+                if not ready.startswith(("http://", "https://")):
+                    try:
+                        import tempfile
+                        tmp = os.path.abspath(tempfile.gettempdir()) + os.sep
+                        if os.path.abspath(ready).startswith(tmp):
+                            return self._chat_send_error(
+                                "语音转码后没有可用的回源 URL，请检查 MoviePilot 桥接公网/局域网地址")
+                    except Exception:  # noqa: BLE001
+                        pass
+                queued = self._bridge_enqueue(talker, ready, kind="voice")
+                logger.info(f"{self.plugin_name} 控制台发语音：{talker} <- {(prepared or src)[:100]!r}")
+            elif kind == "video":
+                src = content or url or image
+                if not src:
+                    return self._chat_send_error("video 需要 content/url（视频 URL 或路径）")
+                queued = self._bridge_enqueue(talker, src, kind="video")
+                logger.info(f"{self.plugin_name} 控制台发视频：{talker} <- {src[:80]!r}")
+            elif kind in ("file", "filevoice", "sendfile"):
+                xml = self._chat_xml_from_any(content, quote)
+                if xml and "<appmsg" in xml.lower():
+                    # 兼容旧协议：直接给文件卡片 XML
+                    queued = self._bridge_enqueue(talker, xml, kind=("file" if kind == "sendfile" else kind))
+                    logger.info(f"{self.plugin_name} 控制台发文件({kind})：{talker} <- xml {len(xml)}B")
+                else:
+                    # 6.162+ 模块支持高层文件发送：content/url 为本地路径或 http(s) 链接
+                    src = content or url or image
+                    if src:
+                        queued = self._bridge_enqueue(
+                            talker, src, kind=("file" if kind == "sendfile" else kind))
+                        logger.info(f"{self.plugin_name} 控制台发文件({kind})：{talker} <- {src[:120]!r}")
+                    elif kind == "filevoice" and msg_id:
+                        queued = self._bridge_enqueue(talker, "", kind="filevoice", msg_id=msg_id)
+                        logger.info(f"{self.plugin_name} 控制台文件转语音：{talker} <- msgId={msg_id}")
+                    else:
+                        return self._chat_send_error(
+                            f"{kind} 需要本地路径/URL，或含 <appmsg>…<type>6</type> 的 XML；文件转语音也可给 msgId")
+            elif kind in ("voicemp3", "forwardmsg"):
+                xml = self._chat_xml_from_any(content, quote)
+                if not xml:
+                    src_id = msg_id or self._chat_positive_int(
+                        content if str(content).strip().isdigit() else 0)
+                    xml = self._synthetic_quote_xml(src_id) if src_id else ""
+                if not xml:
+                    return self._chat_send_error(
+                        f"{kind} 需要 content 传消息 XML，或提供 msgId/msgSvrId 构造引用转发 XML")
+                queued = self._bridge_enqueue(talker, xml, kind=kind)
+                logger.info(f"{self.plugin_name} 控制台 {kind}：{talker} <- xml {len(xml)}B")
+            elif kind == "forwardquote":
+                xml = self._chat_xml_from_any(content, quote)
+                if xml:
+                    file_info = _appmsg_file_info(xml) or (
+                        _appmsg_file_info(quote.get("content"))
+                        if isinstance(quote, dict) else None)
+                    is_file_xml = bool(
+                        file_info or "<type>6</type>" in xml.replace(" ", ""))
+                    rel_kind = "file" if is_file_xml else "forwardmsg"
+                    queued = self._bridge_enqueue(talker, xml, kind=rel_kind)
+                    logger.info(f"{self.plugin_name} 控制台引用转发({rel_kind})：{talker} "
+                                f"<- xml {len(xml)}B")
+                else:
+                    src_id = msg_id
+                    quote_text = ""
+                    quote_name = ""
+                    if isinstance(quote, dict):
+                        quote_text = str(quote.get("content") or quote.get("text") or "").strip()
+                        quote_name = str(quote.get("name") or quote.get("sender") or "").strip()
+                    elif isinstance(quote, str):
+                        quote_text = quote.strip()
+                    if src_id:
+                        xml = self._synthetic_quote_xml(src_id)
+                        if xml:
+                            queued = self._bridge_enqueue(talker, xml, kind="forwardmsg")
+                            logger.info(f"{self.plugin_name} 控制台引用转发：{talker} "
+                                        f"<- 合成 XML src={src_id}")
+                    if not queued and quote_text:
+                        prefix = "【转发】" + (quote_name + "：" if quote_name else "")
+                        fallback = (prefix + quote_text)[:2000]
+                        queued = self._bridge_enqueue(talker, fallback)
+                        logger.info(f"{self.plugin_name} 控制台引用转发降级文本：{talker} "
+                                    f"-> {fallback[:60]!r}")
+                    if not queued:
+                        return self._chat_send_error(
+                            "forwardquote 需要 quote（XML 或文本）或 msgId/msgSvrId")
+            else:
+                return self._chat_send_error(
+                    f"不支持的 kind：{kind!r}（支持 text/image/voice/video/file/sendfile/filevoice/"
+                    "voicemp3/forwardmsg/forwardquote）")
+            if not isinstance(queued, dict) or not queued:
+                return self._chat_send_error("入队失败：微信桥未返回队列信息")
+            message = ""
+            if not queued.get("id") and queued.get("deduped"):
+                message = "重复消息已去重"
+            logger.info(f"{self.plugin_name} 控制台发送完成：{talker} kind={kind} "
+                        f"id={queued.get('id')} pending={queued.get('pending')}")
+            return {"success": True, "data": queued, "message": message}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 控制台发送失败：{error!r}")
+            return self._chat_send_error(f"发送失败：{error!r}")
+
+    def api_chat_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """POST /chat_recall：撤回指定 talker 的 msgId（走模块 recall 队列）。"""
+        try:
+            data = self._chat_unwrap_payload(payload)
+            talker = str(data.get("talker") or data.get("room") or "").strip()
+            if not talker:
+                return self._chat_send_error("talker 不能为空")
+            if not _RE_WECHAT_TALKER.match(talker):
+                return self._chat_send_error(f"talker 不合法：{talker[:40]!r}")
+            msg_id = self._chat_positive_int(data.get("msgId"), data.get("msg_id"))
+            if msg_id <= 0:
+                return self._chat_send_error("msgId 必须为正整数")
+            result = self._bridge_enqueue(talker, "", kind="recall", msg_id=msg_id)
+            ok = bool(isinstance(result, dict) and result.get("id"))
+            if ok:
+                logger.info(f"{self.plugin_name} 控制台撤回：{talker} msgId={msg_id}")
+            return {"success": ok, "data": result if isinstance(result, dict) else {},
+                    "message": "撤回指令已提交，模块稍后执行（仅本人 2 分钟内消息可撤回）" if ok else "撤回入队失败"}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 控制台撤回失败：{error!r}")
+            return self._chat_send_error(f"撤回失败：{error!r}")
 
     def api_wxbridge_config_get(self) -> Dict[str, Any]:
         try:
@@ -8104,7 +8981,12 @@ class WxMovieBot(_PluginBase):
         try:
             b = str(request.base_url).rstrip("/")
             if b:
-                self._bridge_public_base = b
+                if b != getattr(self, "_bridge_public_base", ""):
+                    self._bridge_public_base = b
+                    try:
+                        self.save_data("bridge_public_base", b)
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -8517,6 +9399,7 @@ class WxMovieBot(_PluginBase):
             "ai_log_payload": False,
             "group_cooldown": 8,
             "fixed_replies": "",
+            "fixed_voice_replies": "",
             "progress_on_tool": True,
             "progress_recall": True,
             "progress_tool_to_wechat": True,
@@ -8653,12 +9536,25 @@ class WxMovieBot(_PluginBase):
             return {"code": 1, "msg": f"保存失败：{error!r}"}
 
     async def api_ui_fixed_qa(self) -> Dict[str, Any]:
-        """Vue 配置页：展示全部固定问答（自定义 fixed_replies + 内置确定性回复）。"""
+        """Vue 配置页：展示全部固定问答（文字 fixed_replies / 语音 fixed_voice_replies + 内置确定性回复）。"""
         try:
             raw_rules = self._fixed_replies_raw or (self._plugin_config or {}).get("fixed_replies") or ""
+            if isinstance(raw_rules, (list, tuple)):
+                raw_rules = "\n".join(str(item) for item in raw_rules if str(item).strip())
             custom = []
             for keyword, regex, reply in self._parse_fixed_rules(raw_rules):
                 custom.append({
+                    "type": "regex" if regex is not None else "contains",
+                    "keyword": (regex if regex is not None else keyword),
+                    "reply": reply,
+                })
+            raw_voice = getattr(self, "_fixed_voice_replies_raw", "") \
+                or (self._plugin_config or {}).get("fixed_voice_replies") or ""
+            if isinstance(raw_voice, (list, tuple)):
+                raw_voice = "\n".join(str(item) for item in raw_voice if str(item).strip())
+            voice_custom = []
+            for keyword, regex, reply in self._parse_fixed_rules(raw_voice):
+                voice_custom.append({
                     "type": "regex" if regex is not None else "contains",
                     "keyword": (regex if regex is not None else keyword),
                     "reply": reply,
@@ -8678,11 +9574,13 @@ class WxMovieBot(_PluginBase):
                  "reply": "ai_prompt_failed_reply（默认：AI 这次没答上来（超时或服务繁忙）。\n换个说法再试一次；要直接查片就用「搜索 片名」）。"},
                 {"name": "自定义固定回复", "trigger": "fixed_replies：一行一条「关键词 => 回复」或「re:正则 => 回复」；群里需 @ 或引用",
                  "reply": "命中后立即返回配置的回复，不进 AI；关键词为包含匹配（忽略大小写），同长度按具体规则优先。"},
+                {"name": "关键词语音自动回复", "trigger": "fixed_voice_replies：一行一条「关键词 => 语音本地路径或URL」或「re:正则 => 语音路径或URL」（也支持 || 分隔）；群里需 @ 或引用",
+                 "reply": "文字 fixed_replies 未命中时才匹配语音规则；命中后在后台下载/转码语音并发送，不进 AI。关键词为包含匹配（忽略大小写），同长度按具体规则优先。"},
             ]
-            return {"custom": custom, "builtin": builtin}
+            return {"custom": custom, "voice_custom": voice_custom, "builtin": builtin}
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 读取固定问答失败：{error!r}")
-            return {"custom": [], "builtin": []}
+            return {"custom": [], "voice_custom": [], "builtin": []}
 
     @staticmethod
     def _ui_parse_ignore_raw(raw: Any) -> List[str]:
