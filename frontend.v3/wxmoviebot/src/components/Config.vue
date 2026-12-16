@@ -116,6 +116,7 @@ import { useThemeAdapter } from './composables/useThemeAdapter.js'
 import AppleSettingsGroup from './ui/AppleSettingsGroup.vue'
 import AppleSettingsRow from './ui/AppleSettingsRow.vue'
 import AppleSegmentedControl from './ui/AppleSegmentedControl.vue'
+import '../styles/apple-theme.css'
 
 const props = defineProps({
   api: { type: [Object, Function], default: null },
