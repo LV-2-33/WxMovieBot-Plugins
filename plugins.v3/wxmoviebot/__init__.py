@@ -6618,16 +6618,16 @@ class WxMovieBot(_PluginBase):
         roots = []
         seen = set()
         for base in bases:
-            for cand in (_P(base) / "agent" / "memory"):
-                try:
-                    key = str(cand.resolve())
-                except Exception:  # noqa: BLE001
-                    key = str(cand)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if cand.is_dir():
-                    roots.append(cand)
+            cand = _P(base) / "agent" / "memory"
+            try:
+                key = str(cand.resolve())
+            except Exception:  # noqa: BLE001
+                key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            if cand.is_dir():
+                roots.append(cand)
         if not roots:
             logger.warning(f"{self.plugin_name} 没找到 agent 长期记忆目录（尝试 {bases}）")
             return {"files": 0, "bytes": 0, "root": "", "backup": ""}

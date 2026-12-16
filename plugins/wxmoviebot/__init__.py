@@ -2580,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.23"
+    plugin_version = "3.16.24"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6618,16 +6618,16 @@ class WxMovieBot(_PluginBase):
         roots = []
         seen = set()
         for base in bases:
-            for cand in (_P(base) / "agent" / "memory"):
-                try:
-                    key = str(cand.resolve())
-                except Exception:  # noqa: BLE001
-                    key = str(cand)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if cand.is_dir():
-                    roots.append(cand)
+            cand = _P(base) / "agent" / "memory"
+            try:
+                key = str(cand.resolve())
+            except Exception:  # noqa: BLE001
+                key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            if cand.is_dir():
+                roots.append(cand)
         if not roots:
             logger.warning(f"{self.plugin_name} 没找到 agent 长期记忆目录（尝试 {bases}）")
             return {"files": 0, "bytes": 0, "root": "", "backup": ""}
