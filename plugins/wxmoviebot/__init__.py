@@ -265,6 +265,22 @@ def _share_author_of(text: str) -> str:
     return ""
 
 
+def _share_quote_preview(content: str, title: str = "", author: str = "") -> str:
+    """生成引用块里的预览文本：分享卡片/XML 不能把原始 appmsg XML 塞进 quote。"""
+    raw = str(content or "").strip()
+    low = raw[:600].lower()
+    is_card = ("<appmsg" in low or raw.startswith("<?xml") or low.startswith("<msg")
+               or "<msg>" in low or "<refermsg>" in low)
+    if not is_card:
+        return raw[:500]
+    label = _clean_share_title(title or _share_card_title(raw) or _share_text_title(raw))
+    label = label or "分享卡片"
+    who = str(author or "").strip()
+    if who and "@" not in label:
+        label = (label + " @" + who)[:160]
+    return ("[分享] " + label)[:200]
+
+
 def _share_text_title(text: str, keep_tags: bool = False) -> str:
     """
     从“分享文案本身”里取标题：抖音直链（aweme 播放地址）没有 desc 可取，
@@ -2639,7 +2655,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.40"
+    plugin_version = "3.16.41"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3552,7 +3568,7 @@ class WxMovieBot(_PluginBase):
                     quote = {
                         "sender": str((payload or {}).get("sender") or ""),
                         "msgId": qid,
-                        "content": str(content or "")[:500],
+                        "content": _share_quote_preview(content, card_title or kw_title, author),
                         "name": str((payload or {}).get("senderName") or ""),
                     }
             except (TypeError, ValueError):
