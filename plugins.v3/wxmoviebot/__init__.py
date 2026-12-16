@@ -4989,12 +4989,12 @@ class WxMovieBot(_PluginBase):
                 for v in (r[1], r[2]):
                     v = str(v or "").strip()
                     if v == t:
-                        logger.info(f"{plugin.plugin_name} 群名解析命中 rcontact：{t} → {uname}")
+                        logger.info(f"{self.plugin_name} 群名解析命中 rcontact：{t} → {uname}")
                         return uname
                     if v and not fallback and (t in v or v in t):
                         fallback = uname
             if fallback:
-                logger.info(f"{plugin.plugin_name} 群名解析(模糊) rcontact：{t} → {fallback}")
+                logger.info(f"{self.plugin_name} 群名解析(模糊) rcontact：{t} → {fallback}")
                 return fallback
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 解析群名(rcontact)失败：{error!r}")
