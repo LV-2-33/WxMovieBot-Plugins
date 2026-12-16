@@ -581,6 +581,86 @@ _AI_SYSTEM_PROMPT = (
     "③只有库里没有时，才问一句「要我去站点搜吗」；用户同意或明确说搜/下载时才搜索。"
     "subscription.list 里没有 ≠ 库里没有；media.search 搜不到 ≠ 库里没有。"
 )
+_AI_TOOL_PROMPT = (
+    "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 6 轮；"
+    "不需要就别输出任何标记）：\n"
+    "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
+    "· [[SQL:SELECT …]]  只读查询（单条，≤200 行）。库表："
+    "message(msgId,type,isSend,createTime,talker,content)、"
+    "rcontact(username,nickname,conRemark,alias)、"
+    "chatroom(chatroomname,memberlist,displayname,membercount)；"
+    "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
+    "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
+    "直接查表，别查 sqlite_master；content 若以 <msg>/<appmsg> 开头（引用回复/卡片），"
+    "只读取其中 <title> 的正文或摘要，绝对不要把 XML 原样输出给用户\n"
+    "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
+    "· [[RESOLVE:名字]]   群昵称 → wxid\n"
+    "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
+    "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
+    "· [[GROUP:#天数]]    整群全量记录要点\n"
+    "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
+    "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
+    "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
+    "· [[SENDTEXT:目标会话#文本]]  给别的群/私聊发文本（目标可写群id或群名）\n"
+    "· [[SENDVOICE:目标会话#路径或URL]]  给指定群发语音\n"
+    "· [[FORWARDMSG:目标会话#源msgId或msgSvrId]]  把指定的历史消息（先用 SQL 查 message 表拿 msgId/msgSvrId，type=34 是语音）原样转发到目标会话；不要求先引用。目标会话可直接写中文群名/昵称，系统会自动解析，不用先自己查群 id\n"
+    "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
+    "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
+    "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
+    "· [[SUMMARYOF:目标会话#天数]]  总结目标群最近 N 天聊天\n"
+    "· [[FORWARDFILE:目标会话]]  把（引用的）最近收到的文件原样转发到目标会话\n"
+    "· [[VOICEMP3:目标会话]]  把本条引用的语音消息转成 MP3 文件发到目标会话（引用语音说保存MP3/转MP3时用）\n"
+    "· [[FILEVOICE:目标会话]]  把（引用的）最近收到的文件转成微信语音发到目标会话\n"
+    "最终回答里不要保留这些标记。"
+)
+_PROMPT_QUOTE_FILE = (
+    "用户直接引用了文件消息《{file}》本身（不是文字、不是回执）。"
+    "要转发文件用 [[FORWARDFILE:目标会话]]，要转语音用 [[FILEVOICE:目标会话]]，"
+    "不要用 FORWARDQUOTE（那会把 XML 原文当文字发出去）。"
+)
+_PROMPT_QUOTE_RECEIPT = (
+    "用户引用的是你的文件回执，对应文件：《{file}》。（{extra}）"
+    "这是用户要下发的「文件转发/转语音」任务对象。"
+)
+_PROMPT_QUOTE_MSG = (
+    "用户引用了一条微信【{kind}】消息（原始 XML 在系统手里）。"
+    "要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]]；"
+    "如果用户要把这条语音保存/转成 MP3 发到某群，输出 [[VOICEMP3:目标会话]]；"
+    "不要把 XML 原文放进回复，也不要手写内容。"
+)
+_PROMPT_AT_MENTION = (
+    "[本条 @ 提及] {at_text}\n"
+    "被 @ 的其他成员：{others}\n"
+    "用户说「他/她/@某人/他的wxid是什么」时，指的就是上面被 @ 的成员；"
+    "必须先查该成员的 wxid（用 [[RESOLVE:名字]] 或 SQL/工具），"
+    "不要沿用上一轮的人名，也不要凭记忆猜。"
+)
+_PROMPT_FORCE_FINAL = (
+    "[系统] 工具轮次已用完，请基于以上工具结果直接回答用户；"
+    "不要再输出任何 [[...]] 工具标记。"
+)
+_PROMPT_SUBSCRIBE_RETRY = (
+    "重申：立刻为《{name}》创建订阅并回报结果，只回结果，不要寒暄，不要反问。"
+)
+_PROMPT_MEMBER_SHORT = (
+    "下面是 {who} 最近 {days} 天的发言（共 {n} 条），不要调用任何工具，"
+    "直接总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}"
+)
+_PROMPT_MEMBER_CHUNK = (
+    "这是 {who} 的发言第 {i}/{chunks} 段（本段 {n} 条），压缩成不超过 {bullet} 条要点：\n{text}"
+)
+_PROMPT_MEMBER_CHUNK_SPLIT = "这是 {who} 的发言（续），压缩成不超过 4 条要点：\n{text}"
+_PROMPT_MEMBER_FINAL = (
+    "把下面 {who} 的分段要点汇总成不超过 10 条总结（关注点、观点、诉求）：\n{text}"
+)
+_PROMPT_WEEK_CHUNK = "把下面这一周的群聊压缩成不超过 5 条要点（保留人名、结论）：\n{text}"
+_PROMPT_WEEK_FINAL = "{head}\n{joined}\n请汇总成不超过 10 条要点（时间范围、主要话题、关键结论）。"
+_PROMPT_PERIOD_CHUNK = "把下面这段群聊压缩成不超过 6 条要点（保留人名、时间、结论）：\n{text}"
+_PROMPT_PERIOD_FINAL = (
+    "这是最近 {days} 天群聊的分段要点{note}，请汇总成不超过 10 条要点"
+    "（时间范围、主要话题、关键结论）：\n{joined}"
+)
+
 # 宿主 stream=false 那条坏路径的占位语，当成「AI 无效」
 _AI_INVALID_REPLIES = ("未获得有效回复", "未获得有效回复。", "未获得有效回复!", "No valid reply")
 #: 首字节（其实是「首段正文」）超时：MoviePilot Agent 执行工具期间**一个字节都不发**，
@@ -1123,12 +1203,9 @@ class WxBridgeModule(_ModuleBase):
                           if x.startswith("@")]
             _at_others = [x for x in _at_tokens if x and x != _self_nm]
             if _at_others:
-                identity_extra += (
-                    f"\n[本条 @ 提及] {_at_text}"
-                    f"\n被 @ 的其他成员：{'、'.join(_at_others)}"
-                    f"\n用户说「他/她/@某人/他的wxid是什么」时，指的就是上面被 @ 的成员；"
-                    f"必须先查该成员的 wxid（用 [[RESOLVE:名字]] 或 SQL/工具），"
-                    f"不要沿用上一轮的人名，也不要凭记忆猜。")
+                identity_extra += "\n" + plugin._prompt_fmt(
+                    "ai_prompt_at_mention", _PROMPT_AT_MENTION,
+                    at_text=_at_text, others="、".join(_at_others))
         _qfile = str(payload.get("_quoted_file") or "").strip()
         if _qfile:
             _rec = (plugin._received_files or {}).get(talker) or {}
@@ -1136,22 +1213,17 @@ class WxBridgeModule(_ModuleBase):
             if _rec.get("name") == _qfile:
                 _extra += f"（{_rec.get('size') or '?'} 字节，msgId={_rec.get('msgId') or '?'}）"
             if payload.get("_quoted_file_xml"):
-                identity_extra = identity_extra + (
-                    f"\n用户直接引用了文件消息《{_qfile}》本身（不是文字、不是回执）。"
-                    f"要转发文件用 [[FORWARDFILE:目标会话]]，要转语音用 [[FILEVOICE:目标会话]]，"
-                    f"不要用 FORWARDQUOTE（那会把 XML 原文当文字发出去）。")
+                identity_extra = identity_extra + "\n" + plugin._prompt_fmt(
+                    "ai_prompt_quote_file", _PROMPT_QUOTE_FILE, file=_qfile)
             else:
-                identity_extra = identity_extra + (
-                    f"\n用户引用的是你的文件回执，对应文件：《{_qfile}》。"
-                    f"（{_extra}）这是用户要下发的「文件转发/转语音」任务对象。")
+                identity_extra = identity_extra + "\n" + plugin._prompt_fmt(
+                    "ai_prompt_quote_receipt", _PROMPT_QUOTE_RECEIPT,
+                    file=_qfile, extra=_extra)
         _qmsg = str(payload.get("_quoted_msg_xml") or "").strip()
         if _qmsg:
             _qkind = str(payload.get("_quoted_msg_kind") or "消息")
-            identity_extra = identity_extra + (
-                f"\n用户引用了一条微信【{_qkind}】消息（原始 XML 在系统手里）。"
-                f"要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]]；"
-                f"如果用户要把这条语音保存/转成 MP3 发到某群，输出 [[VOICEMP3:目标会话]]；"
-                f"不要把 XML 原文放进回复，也不要手写内容。")
+            identity_extra = identity_extra + "\n" + plugin._prompt_fmt(
+                "ai_prompt_quote_msg", _PROMPT_QUOTE_MSG, kind=_qkind)
         # 引用消息 + “转发到X” 直接执行（不依赖模型；避免模型空回复/幻觉查群资料）
         _dm = _RE_DIRECT_FWD.match(content)
         if _dm and (payload.get("_quoted_file_xml") or payload.get("_quoted_msg_xml")):
@@ -1174,38 +1246,8 @@ class WxBridgeModule(_ModuleBase):
                         talker, f"已提交转发：引用消息 → {_dtgt}（后台发送）")
                     logger.info(f"{plugin.plugin_name} 直接转发引用消息：{talker} → {_droom}")
                     return None
-        # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
-        identity_extra = identity_extra + (
-            "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
-            "不需要就别输出任何标记）：\n"
-            "· [[HISTORY:N]]     最近 N 条聊天记录（N≤50）\n"
-            "· [[SQL:SELECT …]]  只读查询（单条，≤200 行）。库表："
-            "message(msgId,type,isSend,createTime,talker,content)、"
-            "rcontact(username,nickname,conRemark,alias)、"
-            "chatroom(chatroomname,memberlist,displayname,membercount)；"
-            "talker 是会话id（群 xxx@chatroom）；群消息 content 形如 'wxid_发送者:\\n正文'；"
-            "type: 1文字 3图片 34语音 43视频 49卡片/文件；createTime 是毫秒时间戳；"
-            "直接查表，别查 sqlite_master；content 若以 <msg>/<appmsg> 开头（引用回复/卡片），"
-            "只读取其中 <title> 的正文或摘要，绝对不要把 XML 原样输出给用户\n"
-            "· [[STATS:天数]]     发言排行（天数可省，默认 7）\n"
-            "· [[RESOLVE:名字]]   群昵称 → wxid\n"
-            "· [[ROOMNAMES]]     群成员名单（wxid + 群昵称 + 真实人数）\n"
-            "· [[MEMBER:名字或wxid#天数]]  某人全量发言要点（插件分批+压缩）\n"
-            "· [[GROUP:#天数]]    整群全量记录要点\n"
-            "· [[VIDEO:手机路径或http链接]]  发一个视频（模块会先下载再上传；给 mp4 直链最稳，别给 m3u8）\n"
-            "· [[IMAGE:手机路径或http链接]]  发一张图片\n"
-            "· [[VOICE:手机路径或http链接]]  发一条语音（微信语音条通常要 SILK，先试）\n"
-            "· [[SENDTEXT:目标会话#文本]]  给别的群/私聊发文本（目标可写群id或群名）\n"
-            "· [[SENDVOICE:目标会话#路径或URL]]  给指定群发语音\n"
-            "· [[FORWARDMSG:目标会话#源msgId或msgSvrId]]  把指定的历史消息（先用 SQL 查 message 表拿 msgId/msgSvrId，type=34 是语音）原样转发到目标会话；不要求先引用。目标会话可直接写中文群名/昵称，系统会自动解析，不用先自己查群 id\n"
-            "· [[FORWARDQUOTE:目标会话]]  把本条引用的微信消息原样转发到目标会话"
-            "（文字/语音/图片/视频/文件/卡片都走它；引用内容在系统手里，不要自己写 XML）\n"
-            "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
-            "· [[SUMMARYOF:目标会话#天数]]  总结目标群最近 N 天聊天\n"
-            "· [[FORWARDFILE:目标会话]]  把（引用的）最近收到的文件原样转发到目标会话\n"
-            "· [[VOICEMP3:目标会话]]  把本条引用的语音消息转成 MP3 文件发到目标会话（引用语音说保存MP3/转MP3时用）\n"
-            "· [[FILEVOICE:目标会话]]  把（引用的）最近收到的文件转成微信语音发到目标会话\n"
-            "最终回答里不要保留这些标记。")
+        # 工具提示：后台可配置 ai_prompt_tools（留空用默认）
+        identity_extra = identity_extra + plugin._prompt_cfg("ai_prompt_tools", _AI_TOOL_PROMPT)
         seq = plugin.begin_turn(talker)
         turn_lock = plugin.talker_lock(talker)
         if not turn_lock.acquire(timeout=1.0):
@@ -2608,7 +2650,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.28"
+    plugin_version = "3.16.30"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3910,8 +3952,21 @@ class WxMovieBot(_PluginBase):
             pass
         return text
 
+    def _prompt_cfg(self, key: str, default: str) -> str:
+        cfg = getattr(self, "_plugin_config", None) or {}
+        v = cfg.get(key)
+        if isinstance(v, str) and v.strip():
+            return v
+        return default
+
+    def _prompt_fmt(self, key: str, default: str, **kw: Any) -> str:
+        out = self._prompt_cfg(key, default)
+        for k, v in kw.items():
+            out = out.replace("{" + str(k) + "}", str(v))
+        return out
+
     def ai_failed_reply(self) -> str:
-        return _AI_FAILED_REPLY
+        return self._prompt_cfg("ai_prompt_failed_reply", _AI_FAILED_REPLY)
 
     @staticmethod
     def strip_agent_status(text: str, keep_tools: bool = False) -> str:
@@ -4173,7 +4228,8 @@ class WxMovieBot(_PluginBase):
             body = body[:max_chars] + "\n…（后续省略）"
         try:
             # 只给整理提示：基础系统提示里「300 字/列资源格式」对压缩没意义，还会抢格式
-            return self.ask_ai(talker, body, extra_system=self._INTERNAL_PROMPT,
+            return self.ask_ai(talker, body,
+                               extra_system=self._prompt_cfg("ai_prompt_internal", self._INTERNAL_PROMPT),
                                channel="openai", base_system=False)
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 内部整理调用失败：{error!r}")
@@ -4470,8 +4526,8 @@ class WxMovieBot(_PluginBase):
         if len(text) <= 3000 and len(msgs) <= 60:
             ans = self.ask_ai_internal(
                 talker,
-                f"下面是 {who} 最近 {days} 天的发言（共 {len(msgs)} 条），"
-                f"不要调用任何工具，直接总结他的关注点、观点和诉求，不超过 8 条要点：\n{text}",
+                self._prompt_fmt("ai_prompt_member_short", _PROMPT_MEMBER_SHORT,
+                                 who=who, days=days, n=len(msgs), text=text),
                 max_chars=4000)
         else:
             chunks: List[str] = []
@@ -4500,8 +4556,9 @@ class WxMovieBot(_PluginBase):
                 bullet = 8 if full_batch else 4
                 piece = self.ask_ai_internal(
                     talker,
-                    f"这是 {who} 的发言第 {i}/{len(chunks)} 段"
-                    f"（本段 {len(chunks[i-1].splitlines())} 条），压缩成不超过 {bullet} 条要点：\n{chunk}",
+                    self._prompt_fmt("ai_prompt_member_chunk", _PROMPT_MEMBER_CHUNK,
+                                     who=who, i=i, chunks=len(chunks),
+                                     n=len(chunks[i-1].splitlines()), bullet=bullet, text=chunk),
                     max_chars=(30000 if full_batch else 2400))
                 cost = time.time() - t0
                 if not piece and full_batch and len(chunk) > 400:
@@ -4514,7 +4571,8 @@ class WxMovieBot(_PluginBase):
                     for part in halves:
                         piece2 = self.ask_ai_internal(
                             talker,
-                            f"这是 {who} 的发言（续），压缩成不超过 4 条要点：\n{part}",
+                            self._prompt_fmt("ai_prompt_member_chunk_split", _PROMPT_MEMBER_CHUNK_SPLIT,
+                                             who=who, text=part),
                             max_chars=12000)
                         if piece2:
                             sub.append(piece2)
@@ -4533,8 +4591,8 @@ class WxMovieBot(_PluginBase):
             if parts:
                 ans = self.ask_ai_internal(
                     talker,
-                    f"把下面 {who} 的分段要点汇总成不超过 10 条总结{sample_note}"
-                    f"（关注点、观点、诉求）：\n" + "\n".join(parts)[:6000],
+                    self._prompt_fmt("ai_prompt_member_final", _PROMPT_MEMBER_FINAL,
+                                     who=who, text="\n".join(parts)[:6000]),
                     max_chars=6000)
             else:
                 ans = None
@@ -4592,7 +4650,7 @@ class WxMovieBot(_PluginBase):
             text = "\n".join(self.format_history_lines(msgs, 200))
             piece = self.ask_ai_internal(
                 talker,
-                f"把下面这一周的群聊压缩成不超过 5 条要点（保留人名、结论）：\n{text}",
+                self._prompt_fmt("ai_prompt_week_chunk", _PROMPT_WEEK_CHUNK, text=text),
                 max_chars=4000)
             if piece:
                 parts.append(f"[第{weeks - i}周] {piece}")
@@ -4608,7 +4666,8 @@ class WxMovieBot(_PluginBase):
         head += "）："
         final = self.ask_ai_internal(
             talker,
-            f"{head}\n{joined}\n请汇总成不超过 10 条要点（时间范围、主要话题、关键结论）。",
+            self._prompt_fmt("ai_prompt_week_final", _PROMPT_WEEK_FINAL,
+                             head=head, joined=joined),
             max_chars=6000)
         return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
 
@@ -4645,7 +4704,7 @@ class WxMovieBot(_PluginBase):
             text = "\n".join(self.format_history_lines(block, 200))
             piece = self.ask_ai_internal(
                 talker,
-                f"把下面这段群聊压缩成不超过 6 条要点（保留人名、时间、结论）：\n{text}",
+                self._prompt_fmt("ai_prompt_period_chunk", _PROMPT_PERIOD_CHUNK, text=text),
                 max_chars=4000)
             if piece:
                 parts.append(piece)
@@ -4656,8 +4715,8 @@ class WxMovieBot(_PluginBase):
             joined = joined[:6000]
         final = self.ask_ai_internal(
             talker,
-            f"这是最近 {days} 天群聊的分段要点{sample_note}，请汇总成不超过 10 条要点"
-            f"（时间范围、主要话题、关键结论）：\n{joined}",
+            self._prompt_fmt("ai_prompt_period_final", _PROMPT_PERIOD_FINAL,
+                             days=days, note=sample_note, joined=joined),
             max_chars=6000)
         return self.sanitize_summary(self.strip_chat_lines(final or "") or (final or ""))
 
@@ -4751,7 +4810,8 @@ class WxMovieBot(_PluginBase):
     def run_sql_agent(self, talker: str, content: str, rounds: int = 4,
                       extra_system: str = "", **kwargs: Any) -> Optional[str]:
         """让 AI 自己写 SQL 查库：多轮 [[SQL:…]] → 结果回填 → 最终回答。"""
-        system = (self._SQL_AGENT_PROMPT + ("\n" + extra_system if extra_system else ""))
+        base_prompt = self._prompt_cfg("ai_prompt_sql_agent", base_prompt)
+        system = (base_prompt + ("\n" + extra_system if extra_system else ""))
         results: List[str] = []
         sql_rounds = 0
         history_rounds = 0
@@ -4779,7 +4839,7 @@ class WxMovieBot(_PluginBase):
                 else:
                     logger.info(f"{self.plugin_name} MEMBER 工具：{label} -> {wxid} 近 {days} 天")
                     preview = self.summarize_member(talker, wxid, label, days=days) or "（没取到）"
-                system = (self._SQL_AGENT_PROMPT + "\n[成员发言要点]\n" + str(preview)[:8000])
+                system = (base_prompt + "\n[成员发言要点]\n" + str(preview)[:8000])
                 continue
             g_tool = _RE_GROUP_TOOL.search(text)
             if g_tool and history_rounds < 2:
@@ -4787,7 +4847,7 @@ class WxMovieBot(_PluginBase):
                 days = int(g_tool.group(1) or 0) or 3650
                 logger.info(f"{self.plugin_name} GROUP 工具：近 {days} 天全群")
                 preview = self.summarize_period(days) or "（没取到）"
-                system = (self._SQL_AGENT_PROMPT + "\n[全群要点]\n" + str(preview)[:8000])
+                system = (base_prompt + "\n[全群要点]\n" + str(preview)[:8000])
                 continue
             hit = _RE_SQL.search(text)
             if hit and sql_rounds < rounds:
@@ -4804,7 +4864,7 @@ class WxMovieBot(_PluginBase):
                 logger.info(f"{self.plugin_name} SQL Agent 第 {sql_rounds} 轮：{sql[:80]} "
                             f"结果 {len(preview)} 字")
                 results.append(f"[第{sql_rounds}次查询] {sql}\n{preview}")
-                system = (self._SQL_AGENT_PROMPT + "\n[已查到的结果]\n"
+                system = (base_prompt + "\n[已查到的结果]\n"
                           + "\n".join(results)[-8000:])
                 continue
             hist = _RE_HISTORY.search(text)
@@ -4814,7 +4874,7 @@ class WxMovieBot(_PluginBase):
                 rows = self.fetch_history_sync(talker, max(1, min(n, 50)), wait=12)
                 lines = self.format_history_lines(rows, 120)
                 preview = "\n".join(lines)[:6000] or "（没读到记录）"
-                system = (self._SQL_AGENT_PROMPT + "\n[最近聊天记录]\n" + preview)
+                system = (base_prompt + "\n[最近聊天记录]\n" + preview)
                 continue
             break
         if answer:
@@ -5418,8 +5478,8 @@ class WxMovieBot(_PluginBase):
             try:
                 forced = self.ask_ai(
                     talker, content,
-                    extra_system=(system + "\n[系统] 工具轮次已用完，请基于以上工具结果"
-                                           "直接回答用户；不要再输出任何 [[...]] 工具标记。"),
+                    extra_system=(system + "\n" + self._prompt_cfg(
+                        "ai_prompt_force_final", _PROMPT_FORCE_FINAL)),
                     **kwargs)
                 if self._to_answer_text(forced):
                     answer = forced
@@ -5608,8 +5668,8 @@ class WxMovieBot(_PluginBase):
             logger.info(f"{self.plugin_name} 订阅请求得到寒暄回复，重试：{name} {answer!r}")
             answer = self.answer_with_tools(
                 talker, content,
-                extra_system=(extra_system + f"\n重申：立刻为《{name}》创建订阅并回报结果，"
-                              f"只回结果，不要寒暄，不要反问。"), **kwargs)
+                extra_system=(extra_system + "\n" + self._prompt_fmt(
+                    "ai_prompt_subscribe_retry", _PROMPT_SUBSCRIBE_RETRY, name=name)), **kwargs)
             if self.is_greeting_answer(answer or "") or not answer:
                 answer = (f"收到：要订阅《{name}》。这条我没能直接下单，"
                           f"你回一句「订阅 {name}」我再走订阅命令，或者稍后再试。")
@@ -5732,7 +5792,7 @@ class WxMovieBot(_PluginBase):
         if not ready:
             return None
 
-        base = _AI_SYSTEM_PROMPT if base_system else ""
+        base = self._prompt_cfg("ai_prompt_system", _AI_SYSTEM_PROMPT) if base_system else ""
         mode = str(channel or self.ai_channel_for(talker) or "openai").strip().lower()
         if mode == "web":
             return self._ask_ai_web(talker, content, extra_system,
@@ -5857,7 +5917,8 @@ class WxMovieBot(_PluginBase):
 
         mode = self.refusal_retry_mode()
         if self._is_refusal(text) and mode != "off" and not _retry:
-            hint_extra = (extra_system + "\n" if extra_system else "") + _REFUSAL_RETRY_HINT
+            hint_extra = (extra_system + "\n" if extra_system else "") + \
+                self._prompt_cfg("ai_prompt_refusal_retry", _REFUSAL_RETRY_HINT)
             # 第一步：同一条会话 + 一句说明。绝大多数「误拒」是一时保守，这样能过，且记忆全在。
             logger.info(f"{self.plugin_name} AI 拒绝回答，同会话加说明重试一次：{text[:60]!r}")
             retry_text = self.ask_ai(
@@ -7354,6 +7415,23 @@ class WxMovieBot(_PluginBase):
             payload["forwardAll"] = self._as_bool(cfg.get("bridge_forward_all"), True)
             payload["dropSelf"] = self._as_bool(cfg.get("bridge_drop_self"), True)
             payload["verbose"] = self._as_bool(cfg.get("bridge_verbose"), False)
+            def _int_cfg(key, dflt):
+                try:
+                    v = cfg.get(key)
+                    return dflt if v is None or str(v).strip() == "" else int(v)
+                except Exception:  # noqa: BLE001
+                    return dflt
+            payload["videoWaitSec"] = _int_cfg("bridge_video_wait_sec", 300)
+            payload["videoRaw"] = self._as_bool(cfg.get("bridge_video_raw"), False)
+            payload["videoX2"] = _int_cfg("bridge_video_x2", 0)
+            payload["videoMaxMb"] = _int_cfg("bridge_video_max_mb", 100)
+            payload["syncInterval"] = _int_cfg("bridge_sync_interval", 60)
+            payload["syncUrl"] = str(cfg.get("bridge_sync_url") or "").strip()
+            payload["selftestTalker"] = str(cfg.get("bridge_selftest_talker") or "").strip()
+            payload["selftestCmd"] = str(cfg.get("bridge_selftest_cmd") or "").strip()
+            payload["textOnly"] = self._as_bool(cfg.get("bridge_text_only"), True)
+            payload["ignoreSelf"] = self._as_bool(cfg.get("bridge_ignore_self"), True)
+            payload["bridgeBase"] = str(cfg.get("bridge_base") or "").strip()
             if self._channel_secret:
                 payload["channelToken"] = self._channel_secret
             payload["hints"] = [dict(h) for h in state.get("hints") or []
@@ -8552,6 +8630,52 @@ class WxMovieBot(_PluginBase):
                                 "model": "bridge_forward_all", "label": "原样转发（全交服务端）"}}]},                    ]},
                     {'component': 'VRow',
                      'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_video_wait_sec', 'label': '视频等待上限秒', 'placeholder': '300'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_video_max_mb', 'label': '视频大小上限 MB', 'placeholder': '100'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_video_x2', 'label': '视频发送变体 0-3', 'placeholder': '0'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VSwitch', 'props': {'model': 'bridge_video_raw', 'label': '视频原样直传'}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_sync_interval', 'label': '模块同步间隔秒（0=关）', 'placeholder': '60'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 5},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_sync_url', 'label': '同步地址覆盖（留空自动）', 'placeholder': ''}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VSwitch', 'props': {'model': 'bridge_text_only', 'label': '本地仅文本（兼容）'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 3},
+                                  'content': [{'component': 'VSwitch', 'props': {'model': 'bridge_ignore_self', 'label': '本地忽略自己（兼容）'}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 4},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_selftest_talker',
+                                                         'label': '启动自测会话（留空=不测）',
+                                                         'placeholder': 'filehelper'}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 4},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_selftest_cmd', 'label': '启动自测指令（如 quote）', 'placeholder': ''}}]},
+                                 {'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 4},
+                                  'content': [{'component': 'VTextField',
+                                               'props': {'model': 'bridge_base', 'label': '插件根地址覆盖（留空自动）', 'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
                                   'props': {'cols': 12, 'md': 6},
                                   'content': [{'component': 'VTextField',
                                                'props': {'model': 'ai_token',
@@ -8619,6 +8743,234 @@ class WxMovieBot(_PluginBase):
                                   'content': [{'component': 'VTextField',
                                                'props': {'model': 'bridge_whitelist',
                                                          'label': '模块白名单（兼容，逗号分隔；空=全部）',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12},
+                                  'content': [{'component': 'VAlert',
+                                               'props': {'type': 'info',
+                                                         'variant': 'tonal',
+                                                         'text': 'AI 提示词（留空使用默认值）。汇总模板支持 {who} {days} {n} {text} {i} {chunks} {bullet} {head} {joined} {name} '
+                                                                 '{file} {extra} {kind} {at_text} {others} {note} 占位符。'}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_system',
+                                                         'label': 'AI 基础系统提示词（留空用默认）',
+                                                         'rows': 8,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_tools',
+                                                         'label': 'AI 工具标记说明（工具列表/轮次/库表，留空用默认）',
+                                                         'rows': 12,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_internal',
+                                                         'label': 'AI 内部整理提示词（成员/群聊分段压缩）',
+                                                         'rows': 4,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_sql_agent',
+                                                         'label': 'AI SQL Agent 系统提示词',
+                                                         'rows': 8,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_refusal_retry',
+                                                         'label': 'AI 拒答重试附加提示',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_failed_reply',
+                                                         'label': 'AI 失败回执文案',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_force_final',
+                                                         'label': 'AI 工具轮次用尽后的强制回答提示',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_subscribe_retry',
+                                                         'label': 'AI 订阅寒暄重试提示（{name}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_quote_file',
+                                                         'label': '引用文件消息提示（{file}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_quote_receipt',
+                                                         'label': '引用文件回执提示（{file} {extra}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_quote_msg',
+                                                         'label': '引用微信消息提示（{kind}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_at_mention',
+                                                         'label': '@ 其他成员提示（{at_text} {others}）',
+                                                         'rows': 3,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_member_short',
+                                                         'label': '成员发言-短总结模板（{who}{days}{n}{text}）',
+                                                         'rows': 3,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_member_chunk',
+                                                         'label': '成员发言-分段压缩模板（{who}{i}{chunks}{n}{bullet}{text}）',
+                                                         'rows': 3,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_member_chunk_split',
+                                                         'label': '成员发言-对半重试模板（{who}{text}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_member_final',
+                                                         'label': '成员发言-最终汇总模板（{who}{text}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_week_chunk',
+                                                         'label': '按周总结-周压缩模板（{text}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_week_final',
+                                                         'label': '按周总结-最终汇总模板（{head}{joined}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_period_chunk',
+                                                         'label': '区间总结-分段压缩模板（{text}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
+                                                         'placeholder': ''}}]}]},
+                    {'component': 'VRow',
+                     'content': [{'component': 'VCol',
+                                  'props': {'cols': 12, 'md': 12},
+                                  'content': [{'component': 'VTextarea',
+                                               'props': {'model': 'ai_prompt_period_final',
+                                                         'label': '区间总结-最终汇总模板（{days}{note}{joined}）',
+                                                         'rows': 2,
+                                                         'auto-grow': True,
+                                                         'clearable': True,
+                                                         'variant': 'outlined',
                                                          'placeholder': ''}}]}]},
                                         {"component": "VRow", "content": [
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
@@ -8832,9 +9184,40 @@ class WxMovieBot(_PluginBase):
             "bridge_forward_all": True,
             "bridge_drop_self": True,
             "bridge_verbose": False,
+            "bridge_video_wait_sec": 300,
+            "bridge_video_raw": False,
+            "bridge_video_x2": 0,
+            "bridge_video_max_mb": 100,
+            "bridge_sync_interval": 60,
+            "bridge_sync_url": "",
+            "bridge_selftest_talker": "",
+            "bridge_selftest_cmd": "",
+            "bridge_text_only": True,
+            "bridge_ignore_self": True,
+            "bridge_base": "",
             "notify_strip_link": True,
             "notify_images": True,
             "ai_token": "",
+            "ai_prompt_system": _AI_SYSTEM_PROMPT,
+            "ai_prompt_tools": _AI_TOOL_PROMPT,
+            "ai_prompt_internal": self._INTERNAL_PROMPT,
+            "ai_prompt_sql_agent": self._SQL_AGENT_PROMPT,
+            "ai_prompt_refusal_retry": _REFUSAL_RETRY_HINT,
+            "ai_prompt_failed_reply": _AI_FAILED_REPLY,
+            "ai_prompt_force_final": _PROMPT_FORCE_FINAL,
+            "ai_prompt_subscribe_retry": _PROMPT_SUBSCRIBE_RETRY,
+            "ai_prompt_quote_file": _PROMPT_QUOTE_FILE,
+            "ai_prompt_quote_receipt": _PROMPT_QUOTE_RECEIPT,
+            "ai_prompt_quote_msg": _PROMPT_QUOTE_MSG,
+            "ai_prompt_at_mention": _PROMPT_AT_MENTION,
+            "ai_prompt_member_short": _PROMPT_MEMBER_SHORT,
+            "ai_prompt_member_chunk": _PROMPT_MEMBER_CHUNK,
+            "ai_prompt_member_chunk_split": _PROMPT_MEMBER_CHUNK_SPLIT,
+            "ai_prompt_member_final": _PROMPT_MEMBER_FINAL,
+            "ai_prompt_week_chunk": _PROMPT_WEEK_CHUNK,
+            "ai_prompt_week_final": _PROMPT_WEEK_FINAL,
+            "ai_prompt_period_chunk": _PROMPT_PERIOD_CHUNK,
+            "ai_prompt_period_final": _PROMPT_PERIOD_FINAL,
             "notify_enabled": False,
             "ai_server_session": True,
             "notify_talker": "filehelper",
