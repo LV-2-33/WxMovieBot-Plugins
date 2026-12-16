@@ -72,7 +72,7 @@ _RE_RESOLVE_TOOL = re.compile(r"\[\[\s*RESOLVE\s*[:：]\s*([^\]\s]{1,24})\s*\]\]
 _RE_NAMES_TOOL = re.compile(r"\[\[\s*ROOMNAMES\s*\]\]", re.I)
 _RE_ANY_TOOL = re.compile(
     r"\[\[\s*(?:HISTORY|SQL|STATS|RESOLVE|ROOMNAMES|MEMBER|GROUP|VIDEO|IMAGE|VOICE|"
-    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF|FORWARDFILE|FILEVOICE)\b", re.I)
+    r"SENDTEXT|SENDVOICE|FORWARDQUOTE|HISTORYOF|SUMMARYOF|FORWARDFILE|FILEVOICE|VOICEMP3|MP3)\b", re.I)
 _RE_SENDTEXT_TOOL = re.compile(r"\[\[\s*SENDTEXT\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,2000}?)\s*\]\]", re.I | re.S)
 _RE_SENDVOICE_TOOL = re.compile(r"\[\[\s*SENDVOICE\s*[:：]\s*([^#\]\s]{1,40})\s*#\s*([^\]]{1,300}?)\s*\]\]", re.I)
 _RE_FORWARDQ_TOOL = re.compile(r"\[\[\s*FORWARDQUOTE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
@@ -80,6 +80,7 @@ _RE_HISTORYOF_TOOL = re.compile(r"\[\[\s*HISTORYOF\s*[:：]\s*([^#\]\s]{1,40})\s
 _RE_SUMMARYOF_TOOL = re.compile(r"\[\[\s*SUMMARYOF\s*[:：]\s*([^#\]\s]{1,40})\s*(?:#\s*(\d{1,4}))?\s*\]\]", re.I)
 _RE_FORWARDFILE_TOOL = re.compile(r"\[\[\s*FORWARDFILE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_FILEVOICE_TOOL = re.compile(r"\[\[\s*FILEVOICE\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
+_RE_MP3_TOOL = re.compile(r"\[\[\s*(?:VOICEMP3|MP3)\s*[:：]\s*([^\]\s]{1,40})\s*\]\]", re.I)
 _RE_SQL = re.compile(r"[\[［]{2}\s*SQL\s*[:：](.+?)[\]］]{2}", re.S | re.I)
 
 # ---- 分享口令解析（抖音 / B站 / 快手）：695402 优先，dyjx 兜底 ----
@@ -159,10 +160,18 @@ _QUOTED_XML_KIND = {
 
 def _quoted_xml_kind(text: str) -> str:
     """引用内容如果是微信消息 XML，返回类型中文名；否则空串。"""
-    m = _RE_QUOTED_XML_MSG.match(_strip_quoted_sender_prefix(str(text or "")))
+    raw = _strip_quoted_sender_prefix(str(text or ""))
+    m = _RE_QUOTED_XML_MSG.match(raw)
     if not m:
         return ""
-    return _QUOTED_XML_KIND.get(m.group(1).lower(), "消息")
+    tag = m.group(1).lower()
+    if tag == "msg":
+        inner = raw.lower()
+        for t, name in (("voicemsg", "语音"), ("videomsg", "视频"), ("appmsg", "卡片/文件/链接"),
+                        ("img", "图片"), ("emoji", "表情"), ("location", "位置")):
+            if "<" + t in inner:
+                return name
+    return _QUOTED_XML_KIND.get(tag, "消息")
 
 
 def _quoted_xml_is_file(text: str) -> bool:
@@ -1105,8 +1114,9 @@ class WxBridgeModule(_ModuleBase):
             _qkind = str(payload.get("_quoted_msg_kind") or "消息")
             identity_extra = identity_extra + (
                 f"\n用户引用了一条微信【{_qkind}】消息（原始 XML 在系统手里）。"
-                f"要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]] 即可，"
-                f"系统会走微信官方转发；不要把 XML 原文放进回复，也不要手写内容。")
+                f"要把它原样转发到某个会话，输出 [[FORWARDQUOTE:目标会话]]；"
+                f"如果用户要把这条语音保存/转成 MP3 发到某群，输出 [[VOICEMP3:目标会话]]；"
+                f"不要把 XML 原文放进回复，也不要手写内容。")
         # 不主动注入聊天记录；告诉 AI 它可以自己「要」——需要时只输出 [[HISTORY:N]]
         identity_extra = identity_extra + (
             "\n需要数据时可以单独输出一行工具标记（系统会执行并把结果给你，最多 4 轮；"
@@ -1128,6 +1138,7 @@ class WxBridgeModule(_ModuleBase):
             "· [[HISTORYOF:目标会话#N]]  拉目标群最近 N 条记录\n"
             "· [[SUMMARYOF:目标会话#天数]]  总结目标群最近 N 天聊天\n"
             "· [[FORWARDFILE:目标会话]]  把（引用的）最近收到的文件原样转发到目标会话\n"
+            "· [[VOICEMP3:目标会话]]  把本条引用的语音消息转成 MP3 文件发到目标会话（引用语音说保存MP3/转MP3时用）\n"
             "· [[FILEVOICE:目标会话]]  把（引用的）最近收到的文件转成微信语音发到目标会话\n"
             "最终回答里不要保留这些标记。")
         seq = plugin.begin_turn(talker)
@@ -2532,7 +2543,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.13"
+    plugin_version = "3.16.14"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5165,6 +5176,23 @@ class WxMovieBot(_PluginBase):
                 pending = rest if (rest and _RE_ANY_TOOL.search(rest)) else ""
                 continue
             if not handled:
+                m = _RE_MP3_TOOL.search(text)
+                if m and used.get("voicemp3", 0) < 2:
+                    used["voicemp3"] = used.get("voicemp3", 0) + 1
+                    tgt = m.group(1).strip()
+                    _qxml = str((getattr(self, "_active_quote_xml", {}) or {}).get(talker) or "")
+                    if not _qxml:
+                        _append("VOICEMP3", "请先引用一条语音消息再让我转 MP3")
+                    else:
+                        room = self.resolve_room_talker(tgt)
+                        if not room:
+                            _append("VOICEMP3", f"找不到目标会话：{tgt}")
+                        else:
+                            self._bridge_enqueue(room, _qxml, kind="voicemp3")
+                            _append("VOICEMP3", f"已把引用的语音转成 MP3 并发到 {room}（后台处理）")
+                            logger.info(f"{self.plugin_name} 工具 VOICEMP3：{talker} → {room}")
+                    handled = True
+            if not handled:
                 m = _RE_FORWARDFILE_TOOL.search(text)
                 if m and used.get("forwardfile", 0) < 2:
                     used["forwardfile"] = used.get("forwardfile", 0) + 1
@@ -5215,7 +5243,7 @@ class WxMovieBot(_PluginBase):
                        _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                        _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
                        _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
-                       _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL):
+                       _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL):
                 cleaned = rx.sub("", cleaned)
             answer = cleaned.strip() or None
         return answer
@@ -5228,7 +5256,7 @@ class WxMovieBot(_PluginBase):
                    _RE_VIDEO_TOOL, _RE_IMAGE_TOOL, _RE_VOICE_TOOL,
                    _RE_SENDTEXT_TOOL, _RE_SENDVOICE_TOOL, _RE_FORWARDQ_TOOL,
                    _RE_HISTORYOF_TOOL, _RE_SUMMARYOF_TOOL,
-                   _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL):
+                   _RE_FORWARDFILE_TOOL, _RE_FILEVOICE_TOOL, _RE_MP3_TOOL):
             cleaned = rx.sub("", cleaned)
         return cleaned.strip() or None
 
