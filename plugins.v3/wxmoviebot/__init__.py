@@ -2580,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.22"
+    plugin_version = "3.16.23"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6589,11 +6589,92 @@ class WxMovieBot(_PluginBase):
         self.enqueue_for_wechat(talker, reply)
         return True
 
+    def clear_agent_memory_files(self):
+        """清空 MoviePilot Agent 长期记忆文件（/config/agent/memory 下所有 *.md，含全局 MEMORY.md 与用户 USER.md）。
+
+        只换 session 不会清掉长期记忆：web Agent 每轮仍会
+        `Loaded primary memory from: /config/agent/memory/MEMORY.md`，所以换新会话后
+        它照样记得“以后叫我新萌之父”这类偏好。先备份到 /tmp，再清空文件内容。
+        """
+        import os as _os
+        import shutil as _shutil
+        import time as _time
+        from pathlib import Path as _P
+
+        bases = []
+        try:
+            from app.core.config import settings as _st
+            for attr in ("CONFIG_PATH", "config_path", "CONFIG_DIR", "config_dir"):
+                v = getattr(_st, attr, None)
+                if v:
+                    bases.append(str(v))
+        except Exception:  # noqa: BLE001
+            pass
+        for env in ("CONFIG_PATH", "MP_CONFIG_PATH", "MOVIEPILOT_CONFIG_PATH"):
+            v = _os.environ.get(env)
+            if v:
+                bases.append(v)
+        bases += ["/config", _os.path.expanduser("~/.config/moviepilot")]
+        roots = []
+        seen = set()
+        for base in bases:
+            for cand in (_P(base) / "agent" / "memory"):
+                try:
+                    key = str(cand.resolve())
+                except Exception:  # noqa: BLE001
+                    key = str(cand)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if cand.is_dir():
+                    roots.append(cand)
+        if not roots:
+            logger.warning(f"{self.plugin_name} 没找到 agent 长期记忆目录（尝试 {bases}）")
+            return {"files": 0, "bytes": 0, "root": "", "backup": ""}
+        total_files, total_bytes = 0, 0
+        last_root, last_backup = "", ""
+        stamp = int(_time.time())
+        for root in roots:
+            backup = _P("/tmp") / f"wxmoviebot-agent-memory-{stamp}"
+            try:
+                if backup.exists():
+                    backup = _P("/tmp") / f"wxmoviebot-agent-memory-{stamp}-{_time.time_ns()}"
+                _shutil.copytree(root, backup)
+            except Exception as error:  # noqa: BLE001
+                backup = _P("")
+                logger.warning(f"{self.plugin_name} 备份长期记忆失败 {root}：{error!r}")
+            n_files, n_bytes = 0, 0
+            try:
+                for f in root.rglob("*.md"):
+                    if not f.is_file():
+                        continue
+                    try:
+                        raw = f.read_bytes()
+                        n_bytes += len(raw)
+                        f.write_text("", encoding="utf-8")
+                        n_files += 1
+                    except Exception as error:  # noqa: BLE001
+                        logger.warning(f"{self.plugin_name} 清空记忆文件失败 {f}：{error!r}")
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 清空长期记忆目录失败 {root}：{error!r}")
+            total_files += n_files
+            total_bytes += n_bytes
+            last_root, last_backup = str(root), str(backup)
+            logger.info(f"{self.plugin_name} 清空长期记忆文件：{root} 共 {n_files} 个 .md / "
+                        f"{n_bytes} 字节；备份={backup}")
+        return {"files": total_files, "bytes": total_bytes,
+                "root": last_root, "backup": last_backup}
+
     def clear_all_ai_memory(self) -> str:
-        """`/清空所有记忆`：全局换一代会话 + 清本地历史，所有群/私聊从头开始。"""
+        """`/清空所有记忆`：全局换一代会话 + 清本地历史 + 清 Agent 长期记忆文件。"""
         result = self.start_new_conversation()
-        logger.info(f"{self.plugin_name} 管理员清空全部记忆：nonce={result.get('nonce')}")
-        return f"🧠 已清空全部会话记忆（新一代会话 #{result.get('nonce')}），所有群和私聊都从头开始。"
+        mem = self.clear_agent_memory_files()
+        logger.info(f"{self.plugin_name} 管理员清空全部记忆：nonce={result.get('nonce')} "
+                    f"mem_files={mem.get('files')} mem_bytes={mem.get('bytes')} "
+                    f"root={mem.get('root')!r} backup={mem.get('backup')!r}")
+        return (f"🧠 已清空全部会话记忆（新一代会话 #{result.get('nonce')}），"
+                f"并清空长期记忆文件 {mem.get('files')} 个（{mem.get('bytes')} 字节）；"
+                f"所有群和私聊都从头开始。")
 
     def reparse_pending(self, payload: Dict[str, Any]) -> None:
         """把「上一轮忙时排队的那条」重新喂给 message_parser（补齐 source / 渠道令牌）。"""
