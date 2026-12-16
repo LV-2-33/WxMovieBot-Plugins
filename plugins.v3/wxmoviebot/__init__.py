@@ -879,6 +879,15 @@ class WxBridgeModule(_ModuleBase):
         content = str(payload.get("content") or "").strip()
         if not talker:
             return None
+        _sender_eff = str(payload.get("sender") or "").strip()
+        if not _sender_eff and not talker.endswith("@chatroom"):
+            _sender_eff = talker
+        # 忽略名单：入口最早拦截（不进文件回执/分享解析/固定回复/命令/AI）
+        if not payload.get("isSelf") and _sender_eff \
+                and plugin.is_ignored_sender(_sender_eff):
+            logger.info(f"{plugin.plugin_name} 忽略名单命中，直接丢弃：sender={_sender_eff} "
+                        f"talker={talker} content={content[:40]!r}")
+            return None
         _orig_content = content
         quote = plugin.parse_quote(content) if "<refermsg>" in content.lower() else {}
         if quote:
@@ -1011,6 +1020,10 @@ class WxBridgeModule(_ModuleBase):
         # ---- 名片（type=42）：单独成句，不能进搜索也不能喂给 AI
         if msg_type == 42 or payload.get("cardUser"):
             return self._handle_card(plugin, talker, payload)
+
+        # ---- 忽略名单命令（/忽略 昵称|wxid /取消忽略 ... /忽略列表）
+        if plugin.handle_ignore_command(talker, content, _sender_eff):
+            return None
 
         # ---- AI 记忆命令（/清空记忆 /新对话）
         if plugin.handle_ai_command(talker, content, str(payload.get("sender") or "")):
@@ -2580,7 +2593,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.24"
+    plugin_version = "3.16.25"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -2812,6 +2825,25 @@ class WxMovieBot(_PluginBase):
             x.strip() for x in str(cfg.get("admin_talkers") or "").replace("，", ",").split(",")
             if x.strip()
         ]
+        # 忽略名单：配置项 ignore_wxids（逗号/换行/空格分隔）+ 群命令保存的运行时名单
+        def _parse_ignore(raw: Any) -> List[str]:
+            if isinstance(raw, (list, tuple, set)):
+                items = [str(x) for x in raw]
+            else:
+                items = re.split(r"[\s,，;；]+", str(raw or ""))
+            out_ = []
+            for x in items:
+                x = str(x or "").strip()
+                if x and (x.lower().startswith("wxid_") or x == "filehelper") and x not in out_:
+                    out_.append(x)
+            return out_
+        _ig_cfg = _parse_ignore(cfg.get("ignore_wxids"))
+        _ig_saved_raw = self.get_data("ignore_wxids")
+        _ig_saved = _parse_ignore(_ig_saved_raw) if _ig_saved_raw is not None else []
+        self._ignore_wxids = set(_ig_cfg) | set(_ig_saved)
+        _ign = self.get_data("ignore_names")
+        self._ignore_names = dict(_ign) if isinstance(_ign, dict) else {}
+        logger.info(f"{self.plugin_name} 忽略名单：{sorted(self._ignore_wxids)}")
         self._member_ai = self._as_bool(cfg.get("member_ai"), True)
         _blocked = str(cfg.get("member_blocked_commands") or "").strip()
         # 兼容旧默认值：用户没改过的话，旧配置会把订阅/下载也拦掉，这里自动视为空
@@ -6562,6 +6594,118 @@ class WxMovieBot(_PluginBase):
         "/清空所有对话", "/清除所有对话",
     )
 
+    def is_ignored_sender(self, sender: str) -> bool:
+        who = str(sender or "").strip()
+        return bool(who and who in (getattr(self, "_ignore_wxids", set()) or set()))
+
+    def _save_ignore_list(self) -> None:
+        try:
+            self.save_data("ignore_wxids", sorted(self._ignore_wxids))
+            self.save_data("ignore_names", dict(self._ignore_names))
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 保存忽略名单失败：{error!r}")
+
+    def resolve_ignore_target(self, talker: str, token: str) -> Tuple[str, str]:
+        """wxid 原样返回；昵称/群昵称先走模块成员解析，再查 rcontact。返回 (wxid, 显示名)。"""
+        t = str(token or "").strip().strip("「」『』\"\'“”")
+        if not t:
+            return "", ""
+        if re.fullmatch(r"(?:wxid_[A-Za-z0-9_-]{4,}|filehelper)", t, re.I):
+            return t, str((getattr(self, "_ignore_names", {}) or {}).get(t) or t)
+        if t.endswith("@chatroom"):
+            return "", t
+        if talker.endswith("@chatroom"):
+            try:
+                wxid = self.resolve_member_sync(talker, t, wait=10)
+                if wxid:
+                    return wxid, t
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 忽略名单成员解析失败：{error!r}")
+        # SQL 兜底：rcontact 的昵称/备注/alias 精确匹配
+        try:
+            esc = t.replace("'", "''")
+            res = self.run_sql_sync(
+                "SELECT username, nickname, conRemark, alias FROM rcontact "
+                "WHERE username LIKE 'wxid_%' AND (nickname = '"
+                + esc + "' OR conRemark = '" + esc + "' OR alias = '" + esc + "') LIMIT 5", 10)
+            rows = (((res or {}).get("result") or {}).get("rows") or [])
+            if rows:
+                return str(rows[0][0] or ""), t
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 忽略名单 SQL 解析失败：{error!r}")
+        for wxid, label in (getattr(self, "_ignore_names", {}) or {}).items():
+            if label == t:
+                return str(wxid), t
+        return "", t
+
+    def handle_ignore_command(self, talker: str, content: str, sender: str = "") -> bool:
+        """管理忽略名单：/忽略 <昵称|wxid>、/取消忽略 <昵称|wxid|全部>、/忽略列表。"""
+        raw = str(content or "").strip().replace("／", "/")
+        if not raw:
+            return False
+        raw = re.sub(r"^@[^\s\u2005]+[\s\u2005]*", "", raw).strip()
+        m_list = re.fullmatch(r"(?:/wx\s+|/)?(?:忽略列表|忽略名单|ignore_list|ignored)", raw, re.I)
+        m_add = re.match(r"^(?:/wx\s+|/)(?:忽略|拉黑|ignore)(?:\s*)(.*)$", raw, re.I)
+        m_del = re.match(r"^(?:/wx\s+|/)(?:取消忽略|移除忽略|取消拉黑|unignore)(?:\s*)(.*)$", raw, re.I)
+        if not (m_list or m_add or m_del):
+            return False
+        if not self.is_admin_talker(talker, sender or ""):
+            self.enqueue_for_wechat(talker, "忽略名单只有管理员能改。")
+            return True
+        if m_list:
+            items = sorted(getattr(self, "_ignore_wxids", set()) or set())
+            if not items:
+                self.enqueue_for_wechat(talker, "忽略名单为空。可以用 /忽略 昵称或wxid 添加。")
+            else:
+                lines = ["当前忽略名单（收到他们的消息一律不回）："]
+                for wx in items[:30]:
+                    nm = str((getattr(self, "_ignore_names", {}) or {}).get(wx) or "")
+                    lines.append(f"· {wx}" + (f"（{nm}）" if nm else ""))
+                if len(items) > 30:
+                    lines.append(f"…共 {len(items)} 个")
+                self.enqueue_for_wechat(talker, "\n".join(lines))
+            return True
+        arg = (m_add.group(1) if m_add else m_del.group(1)).strip()
+        if not arg:
+            self.enqueue_for_wechat(talker, "用法：/忽略 昵称或wxid；/取消忽略 昵称或wxid；/忽略列表")
+            return True
+        if m_del:
+            if arg in ("全部", "所有", "all", "*"):
+                old_n = len(self._ignore_wxids)
+                self._ignore_wxids.clear()
+                self._ignore_names = {}
+                self._save_ignore_list()
+                self.enqueue_for_wechat(talker, f"已清空运行时忽略名单（原有 {old_n} 个）。")
+                return True
+            wxid, label = self.resolve_ignore_target(talker, arg)
+            hit = wxid if wxid in self._ignore_wxids else ""
+            if not hit:
+                for k, v in (getattr(self, "_ignore_names", {}) or {}).items():
+                    if str(v) == arg:
+                        hit = str(k)
+                        break
+            if not hit:
+                self.enqueue_for_wechat(talker, f"忽略名单里没有「{arg}」。")
+                return True
+            self._ignore_wxids.discard(hit)
+            self._ignore_names.pop(hit, None)
+            self._save_ignore_list()
+            logger.info(f"{self.plugin_name} 移除忽略名单：{hit}（{arg}）by {sender}")
+            self.enqueue_for_wechat(talker, f"已移出忽略名单：{arg}（{hit}）。")
+            return True
+        wxid, label = self.resolve_ignore_target(talker, arg)
+        if not wxid:
+            self.enqueue_for_wechat(talker, f"没找到成员「{arg}」的 wxid，请直接发 wxid。")
+            return True
+        self._ignore_wxids.add(wxid)
+        if label:
+            self._ignore_names[wxid] = label
+        self._save_ignore_list()
+        logger.info(f"{self.plugin_name} 添加忽略名单：{wxid}（{label or arg}）by {sender}")
+        self.enqueue_for_wechat(talker, f"已加入忽略名单：{label or wxid}（{wxid}），"
+                                       f"以后收到 TA 的消息不再回复。当前共 {len(self._ignore_wxids)} 个。")
+        return True
+
     def handle_ai_command(self, talker: str, content: str, sender: str = "") -> bool:
         """命中 AI 记忆类命令就直接回，不进 AI。"""
         raw = str(content or "").strip().replace("／", "/")
@@ -8459,6 +8603,11 @@ class WxMovieBot(_PluginBase):
                                 "model": "admin_talkers",
                                 "label": "管理员会话（wxid/群id，逗号分隔；空=全部按管理员）",
                                 "placeholder": "wxid_xxx,123@chatroom"}}]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "ignore_wxids",
+                                "label": "忽略发送者 wxid（逗号分隔；也可用 /忽略 昵称 群命令）",
+                                "placeholder": "wxid_xxx,wxid_yyy"}}]},
                         {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [
                             {"component": "VSwitch", "props": {
                                 "model": "member_ai", "label": "普通成员可用 AI"}}]},
@@ -8609,6 +8758,7 @@ class WxMovieBot(_PluginBase):
             "suppress_ai_action_result": True,
             "notice_dedupe_seconds": 30,
             "admin_talkers": "",
+            "ignore_wxids": "",
             "member_ai": True,
             "member_blocked_commands": "",
             "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
