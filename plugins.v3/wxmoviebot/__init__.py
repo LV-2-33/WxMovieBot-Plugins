@@ -2580,7 +2580,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.16.19"
+    plugin_version = "3.16.20"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4972,7 +4972,43 @@ class WxMovieBot(_PluginBase):
                     if v and (v == t or t in v or v in t):
                         return str(r[0] or "")
         except Exception as error:  # noqa: BLE001
-            logger.warning(f"{self.plugin_name} 解析群名失败：{error!r}")
+            logger.warning(f"{self.plugin_name} 解析群名(chatroom)失败：{error!r}")
+        # 群名称真正存于 rcontact.nickname（chatroom.displayname 只是成员名拼接）
+        try:
+            esc = t.replace("'", "''")
+            res = self.run_sql_sync(
+                "SELECT username, nickname, conRemark FROM rcontact "
+                f"WHERE username LIKE '%@chatroom' AND (nickname LIKE '%{esc}%' "
+                f"OR conRemark LIKE '%{esc}%') LIMIT 20", 10)
+            rows = (((res or {}).get("result") or {}).get("rows") or [])
+            fallback = ""
+            for r in rows:
+                if len(r) < 3:
+                    continue
+                uname = str(r[0] or "")
+                for v in (r[1], r[2]):
+                    v = str(v or "").strip()
+                    if v == t:
+                        logger.info(f"{plugin.plugin_name} 群名解析命中 rcontact：{t} → {uname}")
+                        return uname
+                    if v and not fallback and (t in v or v in t):
+                        fallback = uname
+            if fallback:
+                logger.info(f"{plugin.plugin_name} 群名解析(模糊) rcontact：{t} → {fallback}")
+                return fallback
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 解析群名(rcontact)失败：{error!r}")
+        # 私聊昵称兜底
+        try:
+            esc = t.replace("'", "''")
+            res = self.run_sql_sync(
+                "SELECT username FROM rcontact WHERE username LIKE 'wxid_%' AND "
+                f"(nickname = '{esc}' OR conRemark = '{esc}') LIMIT 1", 10)
+            rows = (((res or {}).get("result") or {}).get("rows") or [])
+            if rows and rows[0]:
+                return str(rows[0][0] or "")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 解析私聊昵称失败：{error!r}")
         try:
             for _room, hit in (getattr(self, "_roomnames", {}) or {}).items():
                 for wxid, nm in ((hit or {}).get("names") or {}).items():
@@ -6285,6 +6321,12 @@ class WxMovieBot(_PluginBase):
             )
             stats = saved.get("stats")
             state["stats"] = dict(stats) if isinstance(stats, dict) else {}
+            sqlr = saved.get("sqlResults")
+            state["sqlResults"] = dict(sqlr) if isinstance(sqlr, dict) else {}
+            selfmsgs = saved.get("selfMsgs")
+            state["selfMsgs"] = (
+                [m for m in selfmsgs if isinstance(m, dict)][:30]
+                if isinstance(selfmsgs, list) else [])
             # 群聊不再要求 @：老状态里残留的 groupAtOnly=True / atNames 在这里清掉
             state["groupAtOnly"] = False
             state.pop("atNames", None)
@@ -7489,7 +7531,8 @@ class WxMovieBot(_PluginBase):
 
         key = _h.sha1(sql.encode("utf-8")).hexdigest()
         with self._lock():
-            state = self._bridge_state()
+            state = self._poll_fresh_state()
+            self._bridge = state
             results = state.get("sqlResults") or {}
             results[key] = {"sql": sql, "result": data.get("result") or {},
                             "ts": int(time.time())}
@@ -7729,7 +7772,8 @@ class WxMovieBot(_PluginBase):
         """WxBridge 回报发送结果；对应 id 从队列里清掉。"""
         try:
             data = payload or {}
-            state = self._bridge_state()
+            state = self._poll_fresh_state()
+            self._bridge = state
             done_ids = set()
             sent_msgs = []
             for key in ("sent", "failed"):
