@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.16"
+    plugin_version = "3.23.17"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8123,6 +8123,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "apikey", "summary": "模块回传图片/视频预览"},
             {"path": "/chat_media", "endpoint": self.api_chat_media,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
+            {"path": "/chat_emoji", "endpoint": self.api_chat_emoji,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：代理加载自定义表情图片"},
             {"path": "/chat_video", "endpoint": self.api_chat_video,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：获取视频可播放文件"},
             {"path": "/chat_file", "endpoint": self.api_chat_file,
@@ -8646,10 +8648,14 @@ class WxMovieBot(_PluginBase):
                 except Exception as error:  # noqa: BLE001
                     logger.warning(f"{self.plugin_name} 补表情 URL 失败：{error!r}")
             for m in adapted:
-                if m.get("kind") == "emoji" and not m.get("emoji_url"):
-                    hit = ecache.get(str(m.get("msgId") or ""))
+                if m.get("kind") == "emoji":
+                    mid = str(m.get("msgId") or "")
+                    hit = ecache.get(mid)
                     if isinstance(hit, dict):
                         m.update(hit)
+                    if str(m.get("emoji_url") or "").startswith("http"):
+                        m["emoji_remote_url"] = str(m.get("emoji_url") or "")
+                        m["emoji_url"] = self._chat_emoji_proxy_url(target, m.get("msgId"))
 
         # 群聊：一次 SQL 同时补回原始发送者 wxid 与头像（img_flag），并缓存避免重复查询。
         if target.endswith("@chatroom"):
@@ -9249,6 +9255,77 @@ class WxMovieBot(_PluginBase):
         if idx >= 0:
             return raw[idx:]
         return raw
+
+    def _chat_emoji_proxy_url(self, room: str, msg_id: Any) -> str:
+        from urllib.parse import quote as _quote
+        return ("/api/v1/plugin/WxMovieBot/chat_emoji?room=" + _quote(str(room or ""), safe="")
+                + "&msgId=" + str(msg_id))
+
+    def _chat_emoji_remote_url(self, msg_id: Any) -> str:
+        cache = getattr(self, "_chat_emoji_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._chat_emoji_cache = cache
+        hit = cache.get(str(msg_id))
+        if isinstance(hit, dict) and str(hit.get("emoji_remote_url") or hit.get("emoji_url") or "").startswith("http"):
+            return str(hit.get("emoji_remote_url") or hit.get("emoji_url") or "")
+        try:
+            sql = ("SELECT content FROM message WHERE msgId=" + str(int(msg_id))
+                   + " LIMIT 1 /*full*/")
+            resp = self.run_sql_sync(sql, wait=2) or {}
+            result = resp.get("result") if isinstance(resp, dict) else {}
+            rows = (result or {}).get("rows") if isinstance(result, dict) else []
+            if rows and isinstance(rows[0], (list, tuple)) and rows[0]:
+                exml = html.unescape(str(rows[0][0] or ""))
+                em = re.search(r'cdnurl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
+                if em:
+                    url = html.unescape(em.group(1)).strip().replace("http*#*//", "http://").replace("http*#*:", "http:")
+                    cache[str(msg_id)] = {"emoji_remote_url": url}
+                    return url
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 读取表情 URL 失败 msgId={msg_id}: {error!r}")
+        return ""
+
+    def api_chat_emoji(self, room: str = "", msgId: int = 0):
+        """GET /chat_emoji：服务端代理微信自定义表情 CDN，避免浏览器 HTTPS 混合内容。"""
+        try:
+            from fastapi.responses import Response
+            try:
+                mid = int(str(msgId or 0))
+            except (TypeError, ValueError):
+                mid = 0
+            if mid <= 0:
+                return Response(status_code=404)
+            url = self._chat_emoji_remote_url(mid)
+            if not url:
+                return Response(status_code=404)
+            cache = getattr(self, "_chat_emoji_bytes", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._chat_emoji_bytes = cache
+            hit = cache.get(str(mid))
+            if isinstance(hit, tuple) and hit and hit[0]:
+                data, ctype = hit
+            else:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = resp.read(3 * 1024 * 1024 + 1)
+                    ctype = str(resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+                    if len(data) > 3 * 1024 * 1024:
+                        return Response(status_code=413)
+                cache[str(mid)] = (data, ctype)
+            return Response(content=data, media_type=ctype or "image/jpeg",
+                            headers={"Cache-Control": "public, max-age=86400"})
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 表情代理失败 msgId={msgId}: {error!r}")
+            try:
+                from fastapi.responses import Response
+                return Response(status_code=404)
+            except Exception:  # noqa: BLE001
+                return {"success": False, "message": "emoji fetch failed"}
 
     def api_chat_media(self, room: str = "", msgId: int = 0, kind: str = "image",
                        wait: int = 18) -> Dict[str, Any]:
