@@ -2888,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.22.0"
+    plugin_version = "3.22.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8928,8 +8928,8 @@ class WxMovieBot(_PluginBase):
             logger.error(f"{self.plugin_name} 聊天控制台上传失败：{error!r}")
             return {"success": False, "message": f"上传失败：{error!r}"}
 
-    def api_chat_file_get(self, key: str = "", name: str = ""):
-        """GET /chat_file_get：给手机模块下载浏览器上传的文件。"""
+    def api_chat_file_get(self, key: str = "", name: str = "", download_name: str = ""):
+        """GET /chat_file_get：给手机模块/浏览器下载文件；download_name 可覆盖展示文件名。"""
         try:
             import glob
             from fastapi.responses import FileResponse
@@ -8944,6 +8944,10 @@ class WxMovieBot(_PluginBase):
                 from fastapi import HTTPException
                 raise HTTPException(status_code=404, detail="file not found")
             filename = os.path.basename(path).split("__", 1)[-1] or "file.bin"
+            if download_name:
+                _dn = os.path.basename(str(download_name).replace("\\", "/")).strip()
+                if _dn:
+                    filename = _dn[:200]
             from urllib.parse import quote as _quote
             import mimetypes
             media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"

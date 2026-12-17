@@ -1444,8 +1444,10 @@ async function downloadFile(item) {
     }
     if (!url) throw new Error('手机没有返回文件（可能文件已过期或本地不存在）')
     const a = document.createElement('a')
-    a.href = url
-    a.download = item.title || item.readable || `file_${item.msgId}`
+    const downloadName = (item.title || item.readable || `file_${item.msgId}`).trim()
+    const downloadUrl = url + (url.includes('?') ? '&' : '?') + 'download_name=' + encodeURIComponent(downloadName)
+    a.href = downloadUrl
+    a.download = downloadName
     a.rel = 'noopener'
     document.body.appendChild(a)
     a.click()
