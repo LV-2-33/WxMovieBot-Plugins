@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.22"
+    plugin_version = "3.23.23"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9305,9 +9305,9 @@ class WxMovieBot(_PluginBase):
                 import urllib.request
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
-                    data = resp.read(3 * 1024 * 1024 + 1)
+                    data = resp.read(16 * 1024 * 1024 + 1)
                     ctype = str(resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
-                    if len(data) > 3 * 1024 * 1024:
+                    if len(data) > 16 * 1024 * 1024:
                         return Response(status_code=413)
                 cache[str(mid)] = (data, ctype)
             return Response(content=data, media_type=ctype or "image/jpeg",
