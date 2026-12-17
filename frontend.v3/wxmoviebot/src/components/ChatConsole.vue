@@ -315,6 +315,15 @@
             <v-icon size="14" icon="mdi-alert-circle-outline" /><span>{{ sendError }}</span>
           </div>
           <input ref="fileInputRef" type="file" class="wxchat-hidden-file" @change="onFileSelected" />
+          <div v-if="replyQuote" class="wxchat-quote-bar">
+            <div class="wxchat-quote-bar-main">
+              <span class="wxchat-quote-bar-name">{{ replyQuote.name }}：</span>
+              <span class="wxchat-quote-bar-text">{{ replyQuote.content }}</span>
+            </div>
+            <button type="button" class="wxchat-quote-bar-close" title="取消引用" aria-label="取消引用" @click="clearQuote">
+              <v-icon size="16" icon="mdi-close" />
+            </button>
+          </div>
           <div v-if="attachment" class="wxchat-attachment">
             <img v-if="attachment.preview" :src="attachment.preview" alt="" class="wxchat-attachment-thumb" />
             <span v-else class="wxchat-attachment-icon"><v-icon size="18" icon="mdi-paperclip" /></span>
@@ -327,17 +336,8 @@
             </button>
           </div>
           <div class="wxchat-composer-row">
-            <button
-              type="button"
-              class="p115-btn p115-btn--subtle p115-btn--sm wxchat-upload-btn"
-              :disabled="sending || uploading"
-              title="从本地选择文件发送（图片/语音/视频/文件）"
-              @click="pickFile"
-            >
-              <v-icon size="16" :icon="uploading ? 'mdi-loading' : 'mdi-cloud-upload-outline'" :class="{ 'wxchat-spin': uploading }" />
-              <span>{{ uploading ? '上传中…' : '上传文件' }}</span>
-            </button>
             <textarea
+              ref="composerInputRef"
               v-model="sendContent"
               class="wxchat-composer-input"
               :placeholder="composerPlaceholder"
@@ -348,13 +348,23 @@
             />
             <button
               type="button"
+              class="wxchat-upload-btn"
+              :disabled="sending || uploading"
+              title="上传文件（图片自动发图；音频自动转语音；视频/其他文件直接发送）"
+              aria-label="上传文件"
+              @click="pickFile"
+            >
+              <v-icon size="19" :icon="uploading ? 'mdi-loading' : 'mdi-paperclip'" :class="{ 'wxchat-spin': uploading }" />
+            </button>
+            <button
+              type="button"
               class="p115-btn p115-btn--primary wxchat-send-btn"
               :disabled="!canSend"
               :title="sendButtonTitle"
               @click="sendMessage"
             >
-              <v-icon v-if="!sending && !uploading" size="16" icon="mdi-send" />
-              <v-icon v-else size="16" icon="mdi-loading" class="wxchat-spin" />
+              <v-icon v-if="!sending && !uploading" size="14" icon="mdi-send" />
+              <v-icon v-else size="14" icon="mdi-loading" class="wxchat-spin" />
               <span>{{ uploading ? '上传中…' : (sending ? '发送中…' : '发送') }}</span>
             </button>
           </div>
@@ -383,11 +393,11 @@
       <button v-if="isVoiceMessage(actionMenu.item)" type="button" class="wxchat-context-item" @click="voiceToMp3(actionMenu.item)">
         <v-icon size="16" icon="mdi-download" /><span>语音转 MP3（下载）</span>
       </button>
-      <button type="button" class="wxchat-context-item" @click="openForwardDialog('forwardquote', actionMenu.item)">
-        <v-icon size="16" icon="mdi-format-quote-open-outline" /><span>引用转发</span>
+      <button type="button" class="wxchat-context-item" @click="setQuote(actionMenu.item)">
+        <v-icon size="16" icon="mdi-format-quote-open-outline" /><span>引用</span>
       </button>
       <button type="button" class="wxchat-context-item" @click="openForwardDialog('forwardmsg', actionMenu.item)">
-        <v-icon size="16" icon="mdi-forward" /><span>转发消息</span>
+        <v-icon size="16" icon="mdi-forward" /><span>转发</span>
       </button>
       <button type="button" class="wxchat-context-item" @click="copyMessage(actionMenu.item)">
         <v-icon size="16" icon="mdi-content-copy" /><span>复制文本</span>
@@ -515,6 +525,8 @@ const sendError = ref('')
 
 const lightboxUrl = ref('')
 const fileInputRef = ref(null)
+const composerInputRef = ref(null)
+const replyQuote = ref(null)
 const attachment = ref(null)
 const uploading = ref(false)
 
@@ -1163,15 +1175,18 @@ const canSend = computed(() => {
   return Boolean(attachment.value) || sendContent.value.trim().length > 0
 })
 
-const composerPlaceholder = computed(() => '输入文字，或粘贴图片/语音/视频/文件 URL（自动识别后发送）；本地文件点左侧「上传文件」')
+const composerPlaceholder = computed(() => replyQuote.value
+  ? `回复 ${replyQuote.value.name}：输入文字…（引用会随这条消息一起发送）`
+  : '输入文字，或粘贴图片/语音/视频/文件 URL（自动识别发送）')
 
-const composerHint = '文本或 URL 直接在输入框发送；本地文件点「上传文件」调用浏览器文件选择器'
+const composerHint = '本地文件点回形针按钮：图片发图、音频自动转语音、视频/文件直接发；URL 直接粘贴到输入框'
 
 const sendButtonTitle = computed(() => {
   if (!hasApiPost.value) return '当前环境未注入 api.post'
   if (!activeRoomId.value) return '请先选择会话'
   if (!attachment.value && !sendContent.value.trim()) return '请输入内容或选择文件'
   if (attachment.value) return `上传并发送本地${attachment.value.kindLabel}`
+  if (replyQuote.value) return `引用 ${replyQuote.value.name} 并回复`
   return `发送到当前会话（${inferUrlKind(sendContent.value.trim())}）`
 })
 
@@ -1447,6 +1462,7 @@ function onFileSelected(e) {
     return
   }
   clearAttachment()
+  replyQuote.value = null
   const [kind, kindLabel] = inferAttachmentKind(file)
   const preview = kind === 'image' ? URL.createObjectURL(file) : ''
   attachment.value = { file, name: file.name || 'file.bin', size: file.size || 0, kind, kindLabel, preview }
@@ -1493,6 +1509,14 @@ async function sendMessage() {
       const url = await uploadAttachment(att.file, att.name)
       payload = { talker: roomId, kind: att.kind, content: url }
       if (att.kind === 'image') payload.image = url
+    } else if (replyQuote.value) {
+      const q = replyQuote.value
+      payload = {
+        talker: roomId,
+        kind: 'text',
+        content: val,
+        quote: { msgId: q.msgId, sender: q.sender, name: q.name, content: q.content },
+      }
     } else {
       const kind = inferUrlKind(val)
       payload = { talker: roomId, kind, content: val }
@@ -1502,9 +1526,11 @@ async function sendMessage() {
     const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
     checkStatus(res)
     emit('send', payload)
+    const quoted = Boolean(replyQuote.value && !att)
     sendContent.value = ''
     clearAttachment()
-    showToast(att ? '文件已提交发送' : (payload.kind === 'text' ? '消息已发送' : `已按 ${payload.kind} 发送 URL`), 'success')
+    if (quoted) replyQuote.value = null
+    showToast(att ? '文件已提交发送' : (quoted ? '引用回复已发送' : (payload.kind === 'text' ? '消息已发送' : `已按 ${payload.kind} 发送 URL`)), 'success')
     await loadMessages({ silent: true })
     loadRooms(true)
   } catch (e) {
@@ -1652,6 +1678,24 @@ async function voiceToMp3(item) {
   } catch (e) {
     showToast(`语音转 MP3 失败：${errMessage(e)}`, 'error')
   }
+}
+
+function setQuote(item) {
+  closeMessageMenu()
+  if (!item?.hasMsgId) { showToast('该消息没有 msgId，无法引用', 'error'); return }
+  const text = String(item.readable || item.backendText || item.content || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+  replyQuote.value = {
+    msgId: item.msgId,
+    sender: item.isSend ? '' : String(item.sender || ''),
+    name: item.isSend ? '我' : String(item.senderLabel || item.senderName || '对方'),
+    content: text || '[消息]',
+  }
+  clearAttachment()
+  nextTick(() => composerInputRef.value?.focus())
+}
+
+function clearQuote() {
+  replyQuote.value = null
 }
 
 function openForwardDialog(kind, item) {
@@ -3162,4 +3206,58 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 .wxchat-attachment-sub { font-size: 0.68rem; color: var(--p115-text-tertiary); }
 .wxchat-attachment-remove { appearance: none; border: none; background: transparent; color: var(--p115-text-tertiary); cursor: pointer; width: 28px; height: 28px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; }
 .wxchat-attachment-remove:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+
+/* ---------------- 微信风格输入区 / 引用回复 ---------------- */
+.wxchat-composer-row { align-items: flex-end; gap: 7px; }
+.wxchat-upload-btn {
+  appearance: none;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--p115-border-hairline);
+  background: var(--p115-bg-inset);
+  color: var(--p115-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  align-self: flex-end;
+  margin-bottom: 1px;
+}
+.wxchat-upload-btn:hover:not(:disabled) { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+.wxchat-upload-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.wxchat-send-btn {
+  flex: 0 0 auto;
+  min-width: 58px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 18px;
+  font-size: 0.78rem;
+  gap: 4px;
+  align-self: flex-end;
+  margin-bottom: 1px;
+}
+.wxchat-quote-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+  padding: 6px 8px 6px 10px;
+  border-left: 3px solid var(--p115-blue, #5bcffa);
+  border-radius: 6px;
+  background: var(--p115-bg-inset);
+  color: var(--p115-text-secondary);
+}
+.wxchat-quote-bar-main { flex: 1; min-width: 0; font-size: 0.75rem; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wxchat-quote-bar-name { font-weight: 600; color: var(--p115-text-primary); }
+.wxchat-quote-bar-text { color: var(--p115-text-secondary); }
+.wxchat-quote-bar-close {
+  appearance: none; border: none; background: transparent; color: var(--p115-text-tertiary);
+  width: 24px; height: 24px; border-radius: 50%; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.wxchat-quote-bar-close:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
 </style>
