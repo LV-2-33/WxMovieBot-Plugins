@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.0"
+    plugin_version = "3.23.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7648,7 +7648,8 @@ class WxMovieBot(_PluginBase):
 
     def _bridge_enqueue(self, talker: str, content: str, kind: str = "text",
                         image: str = "", msg_id: int = 0,
-                        quote: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        quote: Optional[Dict[str, Any]] = None,
+                        file_name: str = "") -> Dict[str, Any]:
         if kind in ("recall", "hint_stop"):
             pass  # 动作类命令不做内容去重
         elif kind == "video":
@@ -7695,6 +7696,8 @@ class WxMovieBot(_PluginBase):
                 item["msgId"] = int(msg_id)
             if quote:
                 item["quote"] = quote
+            if file_name:
+                item["fileName"] = str(file_name)[:200]
             cmds.append(item)
             state["cmds"] = cmds[-_MAX_BRIDGE_CMDS:]
             version = self._bump_bridge(f"新增待发消息 {cid}")
@@ -8818,6 +8821,8 @@ class WxMovieBot(_PluginBase):
             image = str(data.get("image") or data.get("image_url") or "").strip()
             url = str(data.get("url") or "").strip()
             quote = data.get("quote")
+            file_name = str(data.get("fileName") or data.get("filename")
+                            or data.get("name") or "").strip()
             msg_id = self._chat_positive_int(
                 data.get("msgId"), data.get("msg_id"),
                 quote.get("msgId") if isinstance(quote, dict) else None,
@@ -8869,8 +8874,9 @@ class WxMovieBot(_PluginBase):
                     src = content or url or image
                     if src:
                         queued = self._bridge_enqueue(
-                            talker, src, kind=("file" if kind == "sendfile" else kind))
-                        logger.info(f"{self.plugin_name} 控制台发文件({kind})：{talker} <- {src[:120]!r}")
+                            talker, src, kind=("file" if kind == "sendfile" else kind),
+                            file_name=file_name)
+                        logger.info(f"{self.plugin_name} 控制台发文件({kind})：{talker} <- {src[:120]!r} name={file_name!r}")
                     elif kind == "filevoice" and msg_id:
                         queued = self._bridge_enqueue(talker, "", kind="filevoice", msg_id=msg_id)
                         logger.info(f"{self.plugin_name} 控制台文件转语音：{talker} <- msgId={msg_id}")

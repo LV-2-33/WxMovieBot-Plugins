@@ -2004,7 +2004,7 @@ async function sendMessage() {
     let payload
     if (att) {
       const url = await uploadAttachment(att.file, att.name)
-      payload = { talker: roomId, kind: att.kind, content: url }
+      payload = { talker: roomId, kind: att.kind, content: url, name: att.name, fileName: att.name }
       if (att.kind === 'image') payload.image = url
     } else if (replyQuote.value) {
       const q = replyQuote.value
