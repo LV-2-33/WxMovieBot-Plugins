@@ -288,11 +288,12 @@
                     <div v-else class="wxchat-text">{{ item.readable || '[空消息]' }}</div>
                   </div>
                   <div
-                    v-if="item.quoted"
+                    v-if="item.quoted || item.quotedImageUrl"
                     class="wxchat-quote-below"
                     :class="{ 'wxchat-quote-below--own': item.isSend }"
                   >
-                    <span class="wxchat-quote-below-text">{{ item.quoted }}</span>
+                    <img v-if="item.quotedImageUrl" :src="item.quotedImageUrl" class="wxchat-quote-img" alt="引用图片" />
+                    <span v-else class="wxchat-quote-below-text">{{ item.quoted }}</span>
                   </div>
                 </div>
               </div>
@@ -423,8 +424,10 @@
         </div>
         <div class="wxchat-profile-rows">
           <div class="wxchat-profile-row"><span>wxid</span><code>{{ profile.sender || '（微信未返回）' }}</code></div>
-          <div class="wxchat-profile-row"><span>昵称</span><span>{{ profile.name || '-' }}</span></div>
-          <div class="wxchat-profile-row"><span>微信昵称</span><span>{{ profile.senderName || '-' }}</span></div>
+          <div class="wxchat-profile-row"><span>{{ profile.isGroup ? '群昵称' : '显示昵称' }}</span><span>{{ profile.isGroup ? (profile.groupNickname || profile.name || '-') : (profile.remark || profile.wechatNickname || profile.name || '-') }}</span></div>
+          <div class="wxchat-profile-row"><span>微信昵称</span><span>{{ profile.loading ? '读取中…' : (profile.wechatNickname || '-') }}</span></div>
+          <div class="wxchat-profile-row"><span>备注</span><span>{{ profile.loading ? '读取中…' : (profile.remark || '-') }}</span></div>
+          <div class="wxchat-profile-row"><span>微信号</span><span>{{ profile.loading ? '读取中…' : (profile.alias || '-') }}</span></div>
           <div class="wxchat-profile-row"><span>所在会话</span><span>{{ profile.roomName || profile.roomId }}</span></div>
           <div class="wxchat-profile-row"><span>会话类型</span><span>{{ profile.isGroup ? '群聊' : '私聊' }}</span></div>
         </div>
@@ -515,6 +518,7 @@ const messagesLoading = ref(false)
 const messagesError = ref('')
 const failedImages = reactive(new Set())
 const failedAvatars = reactive(new Set())
+const avatarUrls = reactive({})
 const mediaUrls = reactive({})
 const mediaLoading = reactive(new Set())
 const mediaFailed = reactive(new Set())
@@ -537,7 +541,7 @@ const attachment = ref(null)
 const uploading = ref(false)
 
 const actionMenu = reactive({ show: false, x: 0, y: 0, item: null })
-const profile = reactive({ show: false, name: '', sender: '', senderName: '', roomName: '', roomId: '', isGroup: false, isSelf: false, avatar: '' })
+const profile = reactive({ show: false, name: '', sender: '', senderName: '', wechatNickname: '', remark: '', alias: '', groupNickname: '', roomName: '', roomId: '', isGroup: false, isSelf: false, avatar: '', loading: false })
 const forwardDialog = reactive({ show: false, kind: '', item: null, target: '', query: '', _sending: false })
 let longPressTimer = null
 
@@ -1086,6 +1090,9 @@ function normalizeMessage(raw, idx) {
   const url = typeof urlRaw === 'string' ? urlRaw.trim() : ''
   const backendText = m.text !== null && m.text !== undefined ? String(m.text) : ''
   const quotedFromBackend = m.quoted !== null && m.quoted !== undefined ? String(m.quoted) : ''
+  const quotedKind = String(m.quoted_kind || m.quotedKind || '').trim()
+  const quotedMsgId = m.quoted_msg_id ?? m.quotedMsgId ?? ''
+  const quotedRoom = String(m.quoted_room || m.quotedRoom || '')
 
   return {
     uid: `wxchat-msg-${idx}-${String(msgId || 'x')}`,
@@ -1101,6 +1108,9 @@ function normalizeMessage(raw, idx) {
     content,
     backendText,
     quotedFromBackend,
+    quotedKind,
+    quotedMsgId,
+    quotedRoom,
     sender,
     senderName,
     image,
@@ -1159,15 +1169,22 @@ const renderedMessages = computed(() => {
     const senderLabel = m.isSend
       ? (m.senderName || '我')
       : (m.senderName || (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方')))
-    const avatar = m.avatar || (!m.isSend && activeRoom.value && !activeRoom.value.isGroup ? activeRoom.value.avatar : '')
+    const senderWxid = String(m.sender || '')
+    const avatar = (senderWxid ? avatarUrls[senderWxid] : '') || m.avatar || (!m.isSend && activeRoom.value && !activeRoom.value.isGroup ? activeRoom.value.avatar : '')
     const mediaKey = m.hasMsgId && activeRoomId.value ? `${activeRoomId.value}|${m.msgId}` : ''
     const loadedMedia = mediaKey ? (mediaUrls[mediaKey] || '') : ''
     const mediaIsLoading = Boolean(mediaKey && mediaLoading.has(mediaKey))
     const previewUrl = loadedMedia && (view.kind === 'image' || view.kind === 'video') ? loadedMedia : view.previewUrl
+    const qRoom = m.quotedRoom || activeRoomId.value || ''
+    const qKey = m.quotedMsgId && qRoom ? `q:${qRoom}|${m.quotedMsgId}` : ''
+    const quotedImageUrl = (m.quotedKind === 'image' || m.quotedKind === 'video') && qKey
+      ? (mediaUrls[qKey] || '')
+      : ''
     return {
       ...m,
       ...view,
       previewUrl,
+      quotedImageUrl,
       mediaLoading: mediaIsLoading,
       senderLabel,
       avatar,
@@ -1313,11 +1330,68 @@ async function loadMessages(options = {}) {
       await scrollToBottom(false)
     }
     hydrateMedia(roomId, normalized)
+    hydrateAvatars(roomId, normalized)
+    hydrateQuotedMedia(roomId, normalized)
   } catch (e) {
     if (seq !== msgSeq) return
     messagesError.value = `聊天记录加载失败：${errMessage(e)}`
   } finally {
     if (seq === msgSeq) messagesLoading.value = false
+  }
+}
+
+async function hydrateQuotedMedia(roomId, list) {
+  if (!hasApiGet.value || !roomId) return
+  const targets = (list || []).filter((m) => {
+    return (m.quotedKind === 'image' || m.quotedKind === 'video') && m.quotedMsgId
+  }).slice(-12)
+  for (const m of targets) {
+    const qRoom = m.quotedRoom || roomId
+    const qKey = `q:${qRoom}|${m.quotedMsgId}`
+    if (mediaUrls[qKey] || mediaLoading.has(qKey) || mediaFailed.has(qKey)) continue
+    const kind = m.quotedKind === 'video' ? 'video' : 'image'
+    mediaLoading.add(qKey)
+    try {
+      const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(qRoom)}&msgId=${encodeURIComponent(m.quotedMsgId)}&kind=${kind}&wait=18`)
+      const data = unwrapData(res)
+      const url = data?.url || res?.url || ''
+      if (url) mediaUrls[qKey] = url
+      else mediaFailed.add(qKey)
+    } catch (e) {
+      mediaFailed.add(qKey)
+    } finally {
+      mediaLoading.delete(qKey)
+    }
+  }
+}
+
+async function hydrateAvatars(roomId, list) {
+  if (!hasApiGet.value || !roomId) return
+  const missing = []
+  for (const m of list || []) {
+    if (m.isSend) continue
+    let wxid = String(m.sender || '')
+    if (!wxid.startsWith('wxid_') && !activeRoom.value?.isGroup && String(roomId).startsWith('wxid_')) {
+      wxid = String(roomId)
+    }
+    if (!wxid.startsWith('wxid_')) continue
+    if (m.avatar && !avatarUrls[wxid]) avatarUrls[wxid] = m.avatar
+    if (!m.avatar && !avatarUrls[wxid] && !failedAvatars.has('av:' + wxid) && !missing.includes(wxid)) {
+      missing.push(wxid)
+    }
+    if (missing.length >= 16) break
+  }
+  for (const wxid of missing) {
+    if (activeRoomId.value !== roomId) return
+    try {
+      const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_avatar?wxid=${encodeURIComponent(wxid)}&wait=8`)
+      const data = unwrapData(res)
+      const url = data?.url || res?.url || ''
+      if (url) avatarUrls[wxid] = url
+      else failedAvatars.add('av:' + wxid)
+    } catch (e) {
+      failedAvatars.add('av:' + wxid)
+    }
   }
 }
 
@@ -1685,17 +1759,47 @@ function onMessageTouchEnd() {
   longPressTimer = null
 }
 
-function openSenderProfile(item) {
+async function openSenderProfile(item) {
   if (!item) return
+  const sender = String(item.sender || '')
   profile.show = true
   profile.name = item.senderLabel || item.senderName || ''
-  profile.sender = String(item.sender || '')
+  profile.sender = sender
   profile.senderName = String(item.senderName || '')
+  profile.wechatNickname = ''
+  profile.remark = ''
+  profile.alias = ''
+  profile.groupNickname = item.isSend ? '我' : (activeRoom.value?.isGroup ? String(item.senderName || item.senderLabel || '') : '')
   profile.roomName = activeRoom.value?.name || ''
   profile.roomId = activeRoomId.value
   profile.isGroup = Boolean(activeRoom.value?.isGroup)
   profile.isSelf = Boolean(item.isSend)
-  profile.avatar = String(item.avatar || '')
+  profile.avatar = String(item.avatar || avatarUrls[sender] || '')
+  profile.loading = false
+  if (item.isSend || !sender.startsWith('wxid_') || !hasApiGet.value) return
+  profile.loading = true
+  try {
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_contact?wxid=${encodeURIComponent(sender)}&room=${encodeURIComponent(activeRoomId.value || '')}`)
+    const data = unwrapData(res)
+    const c = data?.contact || data || {}
+    if (profile.sender !== sender) return
+    profile.wechatNickname = String(c.nickname || '')
+    profile.remark = String(c.remark || '')
+    profile.alias = String(c.alias || '')
+    profile.groupNickname = String(c.groupNickname || profile.groupNickname || '')
+    if (!profile.isGroup && (c.remark || c.nickname)) {
+      profile.name = String(c.remark || c.nickname)
+    }
+    if (c.avatar) {
+      profile.avatar = String(c.avatar)
+      avatarUrls[sender] = String(c.avatar)
+      failedAvatars.delete('av:' + sender)
+    }
+  } catch (e) {
+    console.warn('load contact failed', sender, e)
+  } finally {
+    if (profile.sender === sender) profile.loading = false
+  }
 }
 
 function markAvatarFailed(key) {
@@ -3336,4 +3440,12 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   color: rgba(11, 47, 18, 0.75);
 }
 .wxchat-quote-below-text { display: block; }
+
+.wxchat-quote-img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  border-radius: 6px;
+  object-fit: cover;
+}
 </style>

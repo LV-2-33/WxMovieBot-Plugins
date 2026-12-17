@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.20.0"
+    plugin_version = "3.21.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8061,6 +8061,10 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "apikey", "summary": "模块回传图片/视频预览"},
             {"path": "/chat_media", "endpoint": self.api_chat_media,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
+            {"path": "/chat_avatar", "endpoint": self.api_chat_avatar,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：头像 URL（含手机本地头像兜底）"},
+            {"path": "/chat_contact", "endpoint": self.api_chat_contact,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：联系人资料（wxid/昵称/备注/微信号/头像）"},
             {"path": "/wxbridge/sql_report", "endpoint": self.api_wxbridge_sql_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报 SQL 结果"},
             {"path": "/wxbridge/history", "endpoint": self.api_wxbridge_history,
@@ -8615,6 +8619,105 @@ class WxMovieBot(_PluginBase):
                         m["avatar"] = self_avatar
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 查询自己头像失败：{error!r}")
+        # 引用消息：模块 history 只给「回复（引用：…）」压平文本，且卡片/图片常变成 [卡片消息]；
+        # 这里回查原始 message XML 的 <refermsg>，提取真实的引用文字/图片/卡片标题与源消息 id。
+        quote_items = [m for m in adapted if m.get("kind") == "quote" or (m.get("quoted") or "") or "（引用：" in str(m.get("content") or "")]
+        if quote_items:
+            try:
+                qids = []
+                for m in quote_items:
+                    mid = str(m.get("msgId") or "")
+                    if mid.isdigit():
+                        qids.append(int(mid))
+                if qids:
+                    qsql = ("SELECT msgId, content FROM message WHERE msgId IN ("
+                            + ",".join(str(x) for x in sorted(set(qids))[:200]) + ") LIMIT 200")
+                    qresp = self.run_sql_sync(qsql, wait=2) or {}
+                    qres = qresp.get("result") if isinstance(qresp, dict) else None
+                    qrows = (qres or {}).get("rows") if isinstance(qres, dict) else None
+                    raw_by_id: Dict[int, str] = {}
+                    for row in qrows or []:
+                        if isinstance(row, (list, tuple)) and len(row) >= 2:
+                            try:
+                                raw_by_id[int(str(row[0]))] = str(row[1] or "")
+                            except (TypeError, ValueError):
+                                continue
+                    svr_to_local: Dict[str, Any] = {}
+                    svrids = []
+                    parsed_quotes: Dict[int, Dict[str, Any]] = {}
+                    for m in quote_items:
+                        raw = raw_by_id.get(int(str(m.get("msgId") or "0"))) if str(m.get("msgId") or "").isdigit() else ""
+                        if not raw:
+                            continue
+                        refer = _chat_xml_between(raw, "refermsg")
+                        if not refer:
+                            continue
+                        ref_type = html.unescape(_chat_xml_between(refer, "type") or "").strip()
+                        ref_name = html.unescape(_chat_xml_between(refer, "displayname") or "").strip()
+                        ref_content_raw = _chat_xml_between(refer, "content") or ""
+                        ref_content = html.unescape(ref_content_raw)
+                        ref_text = ""
+                        ref_kind = "text"
+                        low = ref_content.lower()
+                        if "<img" in low or ref_type == "3":
+                            ref_kind = "image"
+                            ref_text = "[图片]"
+                        elif "<videomsg" in low or ref_type in ("43", "62"):
+                            ref_kind = "video"
+                            ref_text = "[视频]"
+                        elif "<voicemsg" in low or ref_type == "34":
+                            ref_kind = "voice"
+                            ref_text = "[语音]"
+                        else:
+                            # 文字 / 链接 / 小程序 / 分享卡片：走统一可读文本（抽 title/des）
+                            try:
+                                rt = int(ref_type) if ref_type.isdigit() else 49
+                            except Exception:  # noqa: BLE001
+                                rt = 49
+                            if "<" in ref_content:
+                                ref_text = _chat_readable_text(ref_content, rt)
+                            else:
+                                ref_text = re.sub(r"\s+", " ", ref_content).strip()
+                            ref_text = re.sub(r"^\[卡片消息\]$", "", ref_text).strip()
+                        if not ref_text:
+                            ref_text = "[引用消息]"
+                        svrid = html.unescape(_chat_xml_between(refer, "svrid") or "").strip()
+                        fromusr = html.unescape(_chat_xml_between(refer, "fromusr") or "").strip()
+                        parsed_quotes[int(str(m.get("msgId")))] = {
+                            "name": ref_name, "text": ref_text, "kind": ref_kind,
+                            "svrid": svrid, "fromusr": fromusr,
+                        }
+                        if svrid.isdigit():
+                            svrids.append(svrid)
+                    if svrids:
+                        safe_sv = ",".join("'" + x.replace("'", "''") + "'" for x in sorted(set(svrids))[:200])
+                        lsql = ("SELECT msgSvrId, msgId, talker FROM message WHERE msgSvrId IN ("
+                                + safe_sv + ") LIMIT 200")
+                        lresp = self.run_sql_sync(lsql, wait=2) or {}
+                        lres = lresp.get("result") if isinstance(lresp, dict) else None
+                        lrows = (lres or {}).get("rows") if isinstance(lres, dict) else None
+                        for row in lrows or []:
+                            if isinstance(row, (list, tuple)) and len(row) >= 3:
+                                svr_to_local[str(row[0])] = {"msgId": row[1], "talker": row[2]}
+                    for m in quote_items:
+                        try:
+                            mid = int(str(m.get("msgId") or "0"))
+                        except (TypeError, ValueError):
+                            continue
+                        info = parsed_quotes.get(mid)
+                        if not info:
+                            continue
+                        name = info["name"]
+                        text = info["text"]
+                        m["quoted"] = (f"{name}：{text}" if name else text)
+                        m["quoted_kind"] = info["kind"]
+                        local = svr_to_local.get(info["svrid"], {}) if info.get("svrid") else {}
+                        q_room = str(local.get("talker") or info.get("fromusr") or target)
+                        q_mid = local.get("msgId") or 0
+                        m["quoted_room"] = q_room
+                        m["quoted_msg_id"] = q_mid
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 解析引用原始消息失败：{error!r}")
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 
@@ -8827,9 +8930,15 @@ class WxMovieBot(_PluginBase):
                 raise HTTPException(status_code=404, detail="file not found")
             filename = os.path.basename(path).split("__", 1)[-1] or "file.bin"
             from urllib.parse import quote as _quote
-            logger.info(f"{self.plugin_name} 聊天控制台文件下载：{filename} ({os.path.getsize(path)}B)")
-            return FileResponse(path, media_type="application/octet-stream",
-                                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(filename)}"})
+            import mimetypes
+            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            inline = filename.startswith("preview") or filename.startswith("avatar") or filename.startswith("media_")
+            logger.info(f"{self.plugin_name} 聊天控制台文件下载：{filename} ({os.path.getsize(path)}B) type={media_type}")
+            disposition = ("inline" if inline else "attachment")
+            if not inline:
+                disposition += f"; filename*=UTF-8''{_quote(filename)}"
+            return FileResponse(path, media_type=media_type,
+                                headers={"Content-Disposition": disposition})
         except Exception as error:  # noqa: BLE001
             if error.__class__.__name__ == "HTTPException":
                 raise
@@ -8906,15 +9015,33 @@ class WxMovieBot(_PluginBase):
             if token:
                 query += f"&apikey={token}"
             url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
-            cache = self._chat_media_cache_load()
-            cache[f"{room}#{msg_id}"] = url
-            if len(cache) > 800:
-                for old_key in list(cache.keys())[:200]:
-                    cache.pop(old_key, None)
-            try:
-                self.save_data(self._CHAT_MEDIA_CACHE_KEY, cache)
-            except Exception:  # noqa: BLE001
-                pass
+            if kind == "avatar":
+                av_cache = getattr(self, "_chat_avatar_cache", None)
+                if not isinstance(av_cache, dict):
+                    try:
+                        _raw_av = self.get_data("chat_avatar_cache")
+                        av_cache = dict(_raw_av) if isinstance(_raw_av, dict) else {}
+                    except Exception:  # noqa: BLE001
+                        av_cache = {}
+                    self._chat_avatar_cache = av_cache
+                av_cache[room] = url
+                if len(av_cache) > 1000:
+                    for old_key in list(av_cache.keys())[:200]:
+                        av_cache.pop(old_key, None)
+                try:
+                    self.save_data("chat_avatar_cache", av_cache)
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                cache = self._chat_media_cache_load()
+                cache[f"{room}#{msg_id}"] = url
+                if len(cache) > 800:
+                    for old_key in list(cache.keys())[:200]:
+                        cache.pop(old_key, None)
+                try:
+                    self.save_data(self._CHAT_MEDIA_CACHE_KEY, cache)
+                except Exception:  # noqa: BLE001
+                    pass
             logger.info(f"{self.plugin_name} 媒体预览已回传：{room} msgId={msg_id} kind={kind} {len(blob)}B")
             return {"success": True, "url": url, "size": len(blob)}
         except Exception as error:  # noqa: BLE001
@@ -8963,6 +9090,108 @@ class WxMovieBot(_PluginBase):
             pass
         return {"success": True, "url": "", "pending": True,
                 "message": "媒体正在由手机模块下载/解密，稍后重试"}
+
+    _CHAT_AVATAR_CACHE_KEY = "chat_avatar_cache"
+
+    def _chat_avatar_cache_load(self) -> Dict[str, str]:
+        cache = getattr(self, "_chat_avatar_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        try:
+            raw = self.get_data(self._CHAT_AVATAR_CACHE_KEY)
+            cache = dict(raw) if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            cache = {}
+        self._chat_avatar_cache = cache
+        return cache
+
+    def _chat_avatar_from_db(self, wxid: str) -> str:
+        try:
+            safe = str(wxid or "").replace("'", "''")
+            sql = ("SELECT COALESCE(NULLIF(reserved1,''), NULLIF(reserved2,''), '') "
+                   "FROM img_flag WHERE username='" + safe + "' LIMIT 1")
+            resp = self.run_sql_sync(sql, wait=2) or {}
+            result = resp.get("result") if isinstance(resp, dict) else None
+            rows = (result or {}).get("rows") if isinstance(result, dict) else None
+            if rows and isinstance(rows[0], (list, tuple)) and rows[0] and rows[0][0]:
+                return str(rows[0][0])
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def api_chat_avatar(self, wxid: str = "", wait: int = 8) -> Dict[str, Any]:
+        """GET /chat_avatar：先读 img_flag 的 wx.qlogo CDN；为空时让模块读手机本地头像缓存。"""
+        target = str(wxid or "").strip()
+        if not target.startswith("wxid_") and target != "filehelper":
+            return {"success": False, "message": "wxid 不合法", "url": ""}
+        cache = self._chat_avatar_cache_load()
+        url = str(cache.get(target) or "")
+        if url:
+            return {"success": True, "url": url, "cached": True}
+        url = self._chat_avatar_from_db(target)
+        if url:
+            cache[target] = url
+            try:
+                self.save_data(self._CHAT_AVATAR_CACHE_KEY, cache)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"success": True, "url": url, "cached": True}
+        try:
+            wait_sec = max(2, min(int(wait or 8), 20))
+        except (TypeError, ValueError):
+            wait_sec = 8
+        try:
+            self._bridge_enqueue(target, target, kind="avatar_get")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发头像读取失败：{error!r}", "url": ""}
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            cache = self._chat_avatar_cache_load()
+            url = str(cache.get(target) or "")
+            if url:
+                return {"success": True, "url": url, "cached": False}
+        return {"success": True, "url": "", "pending": True,
+                "message": "手机模块暂未返回头像"}
+
+    def api_chat_contact(self, wxid: str = "", room: str = "") -> Dict[str, Any]:
+        """GET /chat_contact：真实联系人资料（rcontact）+ 头像（img_flag/本地缓存）。"""
+        target = str(wxid or "").strip()
+        if not target:
+            return {"success": False, "message": "缺少 wxid", "contact": {}}
+        info: Dict[str, Any] = {
+            "wxid": target, "nickname": "", "remark": "", "alias": "",
+            "groupNickname": "", "avatar": "",
+        }
+        try:
+            safe = target.replace("'", "''")
+            sql = ("SELECT username, nickname, conRemark, alias FROM rcontact "
+                   "WHERE username='" + safe + "' LIMIT 1")
+            resp = self.run_sql_sync(sql, wait=2) or {}
+            result = resp.get("result") if isinstance(resp, dict) else None
+            rows = (result or {}).get("rows") if isinstance(result, dict) else None
+            if rows and isinstance(rows[0], (list, tuple)) and rows[0]:
+                row = list(rows[0]) + [""] * 4
+                info["wxid"] = str(row[0] or target)
+                info["nickname"] = str(row[1] or "")
+                info["remark"] = str(row[2] or "")
+                info["alias"] = str(row[3] or "")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 查询联系人资料失败：{error!r}")
+        try:
+            room_id = str(room or "").strip()
+            if room_id:
+                gn = (getattr(self, "_group_nicks", None) or {}).get(f"{room_id}|{target}")
+                if gn:
+                    info["groupNickname"] = str(gn)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            arr = self.api_chat_avatar(wxid=target, wait=8)
+            info["avatar"] = str(arr.get("url") or "")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"success": True, "contact": info}
 
     def api_chat_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """POST /chat_recall：撤回指定 talker 的 msgId（走模块 recall 队列）。"""
