@@ -244,10 +244,10 @@
                       </button>
                     </template>
                     <div v-else-if="item.kind === 'image' || item.kind === 'video'" class="wxchat-media-placeholder">
-                      <v-icon size="22" :icon="item.kind === 'video' ? 'mdi-video-outline' : 'mdi-image-outline'" class="wxchat-media-placeholder-icon" />
+                      <v-icon size="22" :icon="item.mediaLoading ? 'mdi-loading' : (item.kind === 'video' ? 'mdi-video-outline' : 'mdi-image-outline')" class="wxchat-media-placeholder-icon" :class="{ 'wxchat-spin': item.mediaLoading }" />
                       <div class="wxchat-media-placeholder-text">
-                        <div class="wxchat-media-placeholder-title">{{ item.typeLabel }}（暂无可用预览）</div>
-                        <div class="wxchat-media-path">{{ item.mediaText || '消息里没有可显示的地址或路径' }}</div>
+                        <div class="wxchat-media-placeholder-title">{{ item.typeLabel }}（{{ item.mediaLoading ? '正在从手机加载…' : '暂无可用预览' }}）</div>
+                        <div class="wxchat-media-path">{{ item.mediaLoading ? '手机模块正在下载/解密，请稍候' : (item.mediaText || '消息里没有可显示的地址或路径') }}</div>
                       </div>
                     </div>
 
@@ -515,6 +515,9 @@ const messagesLoading = ref(false)
 const messagesError = ref('')
 const failedImages = reactive(new Set())
 const failedAvatars = reactive(new Set())
+const mediaUrls = reactive({})
+const mediaLoading = reactive(new Set())
+const mediaFailed = reactive(new Set())
 const recallingUid = ref('')
 let msgSeq = 0
 
@@ -1157,9 +1160,15 @@ const renderedMessages = computed(() => {
       ? (m.senderName || '我')
       : (m.senderName || (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方')))
     const avatar = m.avatar || (!m.isSend && activeRoom.value && !activeRoom.value.isGroup ? activeRoom.value.avatar : '')
+    const mediaKey = m.hasMsgId && activeRoomId.value ? `${activeRoomId.value}|${m.msgId}` : ''
+    const loadedMedia = mediaKey ? (mediaUrls[mediaKey] || '') : ''
+    const mediaIsLoading = Boolean(mediaKey && mediaLoading.has(mediaKey))
+    const previewUrl = loadedMedia && (view.kind === 'image' || view.kind === 'video') ? loadedMedia : view.previewUrl
     return {
       ...m,
       ...view,
+      previewUrl,
+      mediaLoading: mediaIsLoading,
       senderLabel,
       avatar,
       timeLabel: ts ? formatClock(ts) : '',
@@ -1296,15 +1305,56 @@ async function loadMessages(options = {}) {
       return a._order - b._order
     })
     messages.value = normalized
+    for (const key of Array.from(mediaFailed)) {
+      if (key.startsWith(roomId + '|')) mediaFailed.delete(key)
+    }
     await nextTick()
     if (seq === msgSeq && activeRoomId.value === roomId && (forceBottom || atBottom.value)) {
       await scrollToBottom(false)
     }
+    hydrateMedia(roomId, normalized)
   } catch (e) {
     if (seq !== msgSeq) return
     messagesError.value = `聊天记录加载失败：${errMessage(e)}`
   } finally {
     if (seq === msgSeq) messagesLoading.value = false
+  }
+}
+
+async function hydrateMedia(roomId, list) {
+  if (!hasApiGet.value || !roomId) return
+  const targets = (list || []).filter((m) => {
+    const kind = String(m.kindHint || '').toLowerCase()
+    const base = Number(m.type) & 0xffff
+    const isMedia = kind === 'image' || kind === 'video' || base === 3 || base === 43
+    return isMedia && m.hasMsgId && m.msgId !== ''
+  }).slice(-16)
+  for (const m of targets) {
+    if (activeRoomId.value !== roomId) return
+    const key = `${roomId}|${m.msgId}`
+    if (mediaUrls[key] || mediaLoading.has(key) || mediaFailed.has(key)) continue
+    const kind = (String(m.kindHint || '').toLowerCase() === 'video' || (Number(m.type) & 0xffff) === 43) ? 'video' : 'image'
+    mediaLoading.add(key)
+    try {
+      const urlPath = `plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=18`
+      let res = await apiGet(urlPath)
+      let payload = unwrapData(res)
+      let url = payload?.url || res?.url || ''
+      if (!url && (payload?.pending || res?.pending)) {
+        await new Promise((resolve) => setTimeout(resolve, 1800))
+        if (activeRoomId.value !== roomId) return
+        res = await apiGet(urlPath)
+        payload = unwrapData(res)
+        url = payload?.url || res?.url || ''
+      }
+      if (url) mediaUrls[key] = url
+      else mediaFailed.add(key)
+    } catch (e) {
+      mediaFailed.add(key)
+      console.warn('load message media failed', roomId, m.msgId, e)
+    } finally {
+      mediaLoading.delete(key)
+    }
   }
 }
 

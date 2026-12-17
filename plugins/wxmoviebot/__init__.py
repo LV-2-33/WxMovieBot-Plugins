@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.19.4"
+    plugin_version = "3.20.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8057,6 +8057,10 @@ class WxMovieBot(_PluginBase):
              "summary": "只读 SQL 查询：GET ?q=SELECT+...（只允许单条 select/with）"},
             {"path": "/wxbridge/media_report", "endpoint": self.api_wxbridge_media_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报视频/语音发送结果"},
+            {"path": "/wxbridge/media_upload", "endpoint": self.api_wxbridge_media_upload,
+             "methods": ["POST"], "auth": "apikey", "summary": "模块回传图片/视频预览"},
+            {"path": "/chat_media", "endpoint": self.api_chat_media,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
             {"path": "/wxbridge/sql_report", "endpoint": self.api_wxbridge_sql_report,
              "methods": ["POST"], "auth": "apikey", "summary": "模块回报 SQL 结果"},
             {"path": "/wxbridge/history", "endpoint": self.api_wxbridge_history,
@@ -8832,6 +8836,133 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 聊天控制台文件下载失败：{error!r}")
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="file not found")
+
+    _CHAT_MEDIA_CACHE_KEY = "chat_media_cache"
+
+    def _chat_media_cache_load(self) -> Dict[str, str]:
+        cache = getattr(self, "_chat_media_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        try:
+            raw = self.get_data(self._CHAT_MEDIA_CACHE_KEY)
+            cache = dict(raw) if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            cache = {}
+        self._chat_media_cache = cache
+        return cache
+
+    def api_wxbridge_media_upload(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """POST /wxbridge/media_upload：手机模块上传图片/视频缩略图字节。"""
+        try:
+            import base64
+            import hashlib
+            import tempfile
+
+            data = payload if isinstance(payload, dict) else {}
+            if isinstance(data.get("data"), dict):
+                data = data["data"]
+            room = str(data.get("room") or data.get("talker") or "").strip()
+            kind = str(data.get("kind") or "image").strip().lower()
+            raw_b64 = str(data.get("content_base64") or data.get("data") or "")
+            if raw_b64.startswith("data:") and "," in raw_b64:
+                raw_b64 = raw_b64.split(",", 1)[1]
+            if not room or not raw_b64:
+                return {"success": False, "message": "缺少 room/content_base64"}
+            try:
+                msg_id = int(str(data.get("msgId") or data.get("msg_id") or "0"))
+            except (TypeError, ValueError):
+                msg_id = 0
+            blob = base64.b64decode(raw_b64, validate=False)
+            if not blob:
+                return {"success": False, "message": "媒体内容为空"}
+            key_hash = hashlib.sha1(f"{room}#{msg_id}#{kind}".encode("utf-8")).hexdigest()[:16]
+            media_key = "media_" + key_hash
+            mime = str(data.get("mime") or "image/jpeg").strip().lower()
+            ext = ".png" if "png" in mime else (".mp4" if "mp4" in mime else ".jpg")
+            upload_dir = getattr(self, "_CHAT_UPLOAD_DIR", "")
+            if not upload_dir:
+                upload_dir = os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
+            os.makedirs(upload_dir, exist_ok=True)
+            for old in os.listdir(upload_dir):
+                if old.startswith(media_key + "__"):
+                    try:
+                        os.remove(os.path.join(upload_dir, old))
+                    except Exception:  # noqa: BLE001
+                        pass
+            fname = media_key + "__preview" + ext
+            with open(os.path.join(upload_dir, fname), "wb") as fh:
+                fh.write(blob)
+            base = str(getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+            if not base:
+                try:
+                    base = str(self.get_data("bridge_public_base") or "").rstrip("/")
+                except Exception:  # noqa: BLE001
+                    base = ""
+            if not base:
+                return {"success": False, "message": "缺少桥接回源地址"}
+            token, _port = self._host_credential()
+            from urllib.parse import quote as _quote
+            query = f"key={media_key}&name={_quote('preview' + ext)}"
+            if token:
+                query += f"&apikey={token}"
+            url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
+            cache = self._chat_media_cache_load()
+            cache[f"{room}#{msg_id}"] = url
+            if len(cache) > 800:
+                for old_key in list(cache.keys())[:200]:
+                    cache.pop(old_key, None)
+            try:
+                self.save_data(self._CHAT_MEDIA_CACHE_KEY, cache)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info(f"{self.plugin_name} 媒体预览已回传：{room} msgId={msg_id} kind={kind} {len(blob)}B")
+            return {"success": True, "url": url, "size": len(blob)}
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 媒体预览回传失败：{error!r}")
+            return {"success": False, "message": str(error)}
+
+    def api_chat_media(self, room: str = "", msgId: int = 0, kind: str = "image",
+                       wait: int = 18) -> Dict[str, Any]:
+        """GET /chat_media：优先缓存；否则让模块下载图片/视频缩略图并回传。"""
+        target = str(room or "").strip()
+        try:
+            mid = int(str(msgId or 0))
+        except (TypeError, ValueError):
+            mid = 0
+        mkind = "video" if str(kind or "").strip().lower() == "video" else "image"
+        if not target or mid <= 0:
+            return {"success": False, "message": "缺少 room/msgId", "url": ""}
+        cache = self._chat_media_cache_load()
+        cache_key = f"{target}#{mid}"
+        url = str(cache.get(cache_key) or "")
+        if url:
+            return {"success": True, "url": url, "cached": True}
+        try:
+            wait_sec = max(2, min(int(wait or 18), 25))
+        except (TypeError, ValueError):
+            wait_sec = 18
+        try:
+            import json as _json
+            payload = _json.dumps({"msgId": mid, "kind": mkind}, ensure_ascii=False, separators=(",", ":"))
+            self._bridge_enqueue(target, payload, kind="media_get")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发媒体读取失败：{error!r}", "url": ""}
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            time.sleep(0.3)
+            cache = self._chat_media_cache_load()
+            url = str(cache.get(cache_key) or "")
+            if url:
+                return {"success": True, "url": url, "cached": False}
+        try:
+            shared = self.get_data(self._CHAT_MEDIA_CACHE_KEY)
+            if isinstance(shared, dict) and shared.get(cache_key):
+                self._chat_media_cache = dict(shared)
+                return {"success": True, "url": str(shared[cache_key]), "cached": False}
+        except Exception:  # noqa: BLE001
+            pass
+        return {"success": True, "url": "", "pending": True,
+                "message": "媒体正在由手机模块下载/解密，稍后重试"}
 
     def api_chat_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """POST /chat_recall：撤回指定 talker 的 msgId（走模块 recall 队列）。"""
