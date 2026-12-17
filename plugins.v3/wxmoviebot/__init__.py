@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.21.5"
+    plugin_version = "3.21.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3032,6 +3032,10 @@ class WxMovieBot(_PluginBase):
             self._self_wxid = str(self.get_data("self_wxid") or getattr(self, "_self_wxid", "") or "")
             _gn = self.get_data("group_nicks")
             self._group_nicks = dict(_gn) if isinstance(_gn, dict) else {}
+            if not self.get_data("chat_media_cache_v2"):
+                self.save_data("chat_media_cache", {})
+                self._chat_media_cache = {}
+                self.save_data("chat_media_cache_v2", 1)
         except Exception:  # noqa: BLE001
             pass
 
@@ -9016,7 +9020,7 @@ class WxMovieBot(_PluginBase):
                 return {"success": False, "message": "缺少桥接回源地址"}
             token, _port = self._host_credential()
             from urllib.parse import quote as _quote
-            query = f"key={media_key}&name={_quote('preview' + ext)}"
+            query = f"key={media_key}&name={_quote('preview' + ext)}&v={len(blob)}"
             if token:
                 query += f"&apikey={token}"
             url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
