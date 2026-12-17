@@ -190,7 +190,7 @@
                 <div class="wxchat-msg-main">
                   <div class="wxchat-msg-meta">
                     <span class="wxchat-sender">{{ item.senderLabel }}</span>
-                    <span class="wxchat-type-badge">{{ item.typeLabel }}</span>
+                    <span v-if="item.kind !== 'quote'" class="wxchat-type-badge">{{ item.typeLabel }}</span>
                     <span v-if="item.timeLabel" class="wxchat-msg-time">{{ item.timeLabel }}</span>
                     <button
                       v-if="canRecallMessage(item)"
@@ -271,11 +271,7 @@
                     <!-- 引用 / 链接 / 卡片 -->
                     <div v-else-if="item.kind === 'quote' || item.kind === 'link' || item.kind === 'card'" class="wxchat-card">
                       <template v-if="item.kind === 'quote'">
-                        <div class="wxchat-card-title">{{ item.title || item.readable || '引用' }}</div>
-                        <div v-if="item.quoted" class="wxchat-quote-ref">
-                          <span class="wxchat-quote-mark">引用</span>
-                          <span class="wxchat-quote-text">{{ item.quoted }}</span>
-                        </div>
+                        <div class="wxchat-card-title">{{ item.title || item.readable || '[引用消息]' }}</div>
                       </template>
                       <template v-else>
                         <div class="wxchat-card-title">{{ item.title || item.typeLabel }}</div>
@@ -290,6 +286,13 @@
 
                     <!-- 文本 / 表情 / 其他 -->
                     <div v-else class="wxchat-text">{{ item.readable || '[空消息]' }}</div>
+                  </div>
+                  <div
+                    v-if="item.quoted"
+                    class="wxchat-quote-below"
+                    :class="{ 'wxchat-quote-below--own': item.isSend }"
+                  >
+                    <span class="wxchat-quote-below-text">{{ item.quoted }}</span>
                   </div>
                 </div>
               </div>
@@ -3260,4 +3263,25 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   width: 24px; height: 24px; border-radius: 50%; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 }
 .wxchat-quote-bar-close:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+
+/* ---------------- 微信式引用块（气泡下方） ---------------- */
+.wxchat-quote-below {
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--p115-bg-inset);
+  border: 1px solid var(--p115-border-hairline);
+  color: var(--p115-text-secondary);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.wxchat-quote-below--own {
+  background: rgba(11, 47, 18, 0.08);
+  border-color: rgba(11, 47, 18, 0.12);
+  color: rgba(11, 47, 18, 0.75);
+}
+.wxchat-quote-below-text { display: block; }
 </style>

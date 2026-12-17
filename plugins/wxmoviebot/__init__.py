@@ -363,9 +363,9 @@ def _chat_readable_text(content: Any, msg_type: Any = 0) -> str:
             ref = _chat_xml_between(xml, "refermsg")
             ref_content = _chat_xml_between(ref, "content")
             title = html.unescape(_chat_xml_between(xml, "title")).strip()
-            quoted = _chat_quoted_clean(ref_content)
             head = title or "[引用消息]"
-            return head + (f"（引用：{quoted}）" if quoted else "")
+            # 引用原文由前端单独的引用块展示，不拼在回复正文/人物名后面
+            return head
         if "<img" in low:
             return "[图片]"
         if "<emoji" in low:
@@ -389,10 +389,6 @@ def _chat_readable_text(content: Any, msg_type: Any = 0) -> str:
                 "19": "[聊天记录] ", "57": "[引用] ", "2000": "[转账] ",
                 "2001": "[红包] ", "8": "[表情] ", "4": "[视频] ",
             }.get(app_type, "")
-            if app_type == "57" and "（引用：" not in title:
-                quoted = _chat_quoted_clean(_chat_xml_between(xml, "content"))
-                if quoted:
-                    title += f"（引用：{quoted}）"
             return label + title
         des = html.unescape(_chat_xml_between(xml, "des")).strip()
         if des:
@@ -2887,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.19.2"
+    plugin_version = "3.19.3"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3033,6 +3029,7 @@ class WxMovieBot(_PluginBase):
             self._bridge_public_base = str(
                 self.get_data("bridge_public_base")
                 or getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+            self._self_wxid = str(self.get_data("self_wxid") or getattr(self, "_self_wxid", "") or "")
         except Exception:  # noqa: BLE001
             pass
 
@@ -7944,6 +7941,13 @@ class WxMovieBot(_PluginBase):
 
     def _process_inbox(self, data: Dict[str, Any]) -> None:
         """后台处理一条入站：解析 → 命令/AI → 入队回复。"""
+        try:
+            _self_wxid = str(data.get("selfWxid") or data.get("self_wxid") or "").strip()
+            if _self_wxid.startswith("wxid_") and _self_wxid != getattr(self, "_self_wxid", ""):
+                self._self_wxid = _self_wxid
+                self.save_data("self_wxid", _self_wxid)
+        except Exception:  # noqa: BLE001
+            pass
         talker = str(data.get("talker") or "").strip()
         sem = self._inbox_sem or threading.Semaphore(_INBOX_CONCURRENCY)
         if not sem.acquire(timeout=8):
@@ -8529,10 +8533,49 @@ class WxMovieBot(_PluginBase):
                     avatar = str(info.get("avatar") or "")
                     if wxid and not m.get("sender"):
                         m["sender"] = wxid
-                    if wxid and names_map.get(wxid):
+                    if wxid and names_map.get(wxid) and not m.get("senderName"):
                         m["senderName"] = str(names_map[wxid])
                     if avatar:
                         m["avatar"] = avatar
+        # 自己的头像：用 userinfo(id=2) 自动取 bot wxid + img_flag 头像（一次 SQL，结果缓存）
+        self_wxid = str(getattr(self, "_self_wxid", "") or "")
+        try:
+            av_cache = getattr(self, "_chat_avatars", None)
+            if not isinstance(av_cache, dict):
+                av_cache = {}
+                self._chat_avatars = av_cache
+            self_avatar = str(av_cache.get(self_wxid) or "") if self_wxid else ""
+            if not self_wxid or not self_avatar:
+                if self_wxid:
+                    safe_self = self_wxid.replace("'", "''")
+                    self_sql = (
+                        "SELECT '" + safe_self + "', COALESCE(NULLIF(reserved1,''), NULLIF(reserved2,''), '') "
+                        "FROM img_flag WHERE username='" + safe_self + "' LIMIT 1")
+                else:
+                    self_sql = (
+                        "SELECT u.value, COALESCE(NULLIF(img.reserved1,''), NULLIF(img.reserved2,''), '') "
+                        "FROM (SELECT value FROM userinfo WHERE id=2 AND value LIKE 'wxid_%' LIMIT 1) u "
+                        "LEFT JOIN img_flag img ON img.username = u.value LIMIT 1")
+                resp = self.run_sql_sync(self_sql, wait=2) or {}
+                result = resp.get("result") if isinstance(resp, dict) else None
+                rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                if rows and isinstance(rows[0], (list, tuple)) and rows[0]:
+                    if rows[0][0] and not self_wxid:
+                        self_wxid = str(rows[0][0])
+                        self._self_wxid = self_wxid
+                        try:
+                            self.save_data("self_wxid", self_wxid)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if len(rows[0]) > 1 and rows[0][1]:
+                        self_avatar = str(rows[0][1])
+                        av_cache[self_wxid] = self_avatar
+            if self_avatar:
+                for m in adapted:
+                    if _chat_as_bool(m.get("isSend")):
+                        m["avatar"] = self_avatar
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 查询自己头像失败：{error!r}")
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 
