@@ -1497,6 +1497,14 @@ async function loadMessages(options = {}) {
       if (!a.ts && b.ts) return 1
       return a._order - b._order
     })
+    const cachedPrev = roomMessageCache.get(roomId)
+    const prevLen = cachedPrev && Array.isArray(cachedPrev.messages) ? cachedPrev.messages.length : 0
+    if (normalized.length <= 1 && prevLen > normalized.length) {
+      // 历史刷新与 3 秒新消息轮询并发时，避免把“只收到 1 条新消息”的回报覆盖整页缓存
+      messages.value = cachedPrev.messages
+      hasMoreMessages.value = Boolean(cachedPrev.hasMore)
+      return
+    }
     messages.value = normalized
     hasMoreMessages.value = normalized.length >= MESSAGE_PAGE_SIZE
     rememberRoomMessages(roomId, normalized, hasMoreMessages.value)

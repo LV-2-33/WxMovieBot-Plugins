@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.24"
+    plugin_version = "3.23.25"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -5976,24 +5976,28 @@ class WxMovieBot(_PluginBase):
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
                            offset: int = 0, since_ms: int = 0,
                            until_ms: int = 0, sender: str = "") -> List[Dict[str, Any]]:
-        """同步取聊天记录：下发 kind=history 命令，等模块回报（最多 wait 秒）。"""
+        """同步取聊天记录：按 command id 等对应回报，避免 poll/历史刷新互相覆盖缓存。"""
         target = str(talker or "").strip()
         if not target:
             return []
-        before = int((getattr(self, "_history", None) or {}).get(target, {}).get("ts") or 0)
+        # 最后一段用纳秒，避免同一秒内 poll/switch 被 _bridge_enqueue 去重
         payload = (f"{target}#{limit}#{max(0, int(offset))}#{int(since_ms)}#{int(until_ms)}"
-                   f"#{sender or '0'}#{int(time.time())}")
+                   f"#{sender or '0'}#{time.time_ns()}")
         try:
-            self._bridge_enqueue(target, payload, kind="history")
+            queued = self._bridge_enqueue(target, payload, kind="history") or {}
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 取聊天记录失败：{error!r}")
             return []
+        rid = str(queued.get("id") or "").strip()
+        if not rid:
+            return []
         deadline = time.monotonic() + max(1, min(int(wait or 8), 20))
         while time.monotonic() < deadline:
-            time.sleep(0.4)
-            hit = (getattr(self, "_history", None) or {}).get(target) \
-                or self._shared_get("historyCache", target)
-            if hit and int(hit.get("ts") or 0) > before:
+            time.sleep(0.2)
+            hit = (getattr(self, "_history_by_id", None) or {}).get(rid)
+            if not hit:
+                hit = self._shared_get("historyById", rid)
+            if isinstance(hit, dict) and isinstance(hit.get("messages"), list):
                 return list(hit.get("messages") or [])
         return []
 
@@ -9245,7 +9249,7 @@ class WxMovieBot(_PluginBase):
     def _chat_emoji_proxy_url(self, room: str, msg_id: Any) -> str:
         from urllib.parse import quote as _quote
         url = ("/api/v1/plugin/WxMovieBot/chat_emoji?room=" + _quote(str(room or ""), safe="")
-               + "&msgId=" + str(msg_id))
+               + "&msgId=" + str(msg_id) + "&v=2")
         try:
             token, _port = self._host_credential()
             if token:
@@ -9304,7 +9308,7 @@ class WxMovieBot(_PluginBase):
             else:
                 import urllib.request
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=30) as resp:
                     data = resp.read(16 * 1024 * 1024 + 1)
                     ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
                     if len(data) > 16 * 1024 * 1024:
@@ -10014,18 +10018,30 @@ class WxMovieBot(_PluginBase):
         if cache is None:
             cache = {}
             self._history = cache
-        self._shared_put("historyCache", target, {
+        rid = str(data.get("id") or "").strip()
+        record = {
             "room": target,
             "messages": messages,
             "count": len(messages),
             "ts": int(time.time()),
-        })
-        cache[target] = {
-            "room": target,
-            "messages": messages,
-            "count": len(messages),
-            "ts": int(time.time()),
+            "id": rid,
+            "limit": data.get("limit"),
+            "offset": data.get("offset"),
+            "since": data.get("since"),
+            "until": data.get("until"),
         }
+        self._shared_put("historyCache", target, record)
+        if rid:
+            self._shared_put("historyById", rid, record)
+            by_id = getattr(self, "_history_by_id", None)
+            if not isinstance(by_id, dict):
+                by_id = {}
+                self._history_by_id = by_id
+            by_id[rid] = record
+            if len(by_id) > 30:
+                for old in list(by_id)[:-30]:
+                    by_id.pop(old, None)
+        cache[target] = record
         logger.info(f"{self.plugin_name} 聊天记录回报 room={target} 条数={len(messages)}")
         return {"success": True}
 
