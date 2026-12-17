@@ -891,7 +891,7 @@ function describeMessage(m) {
   let readable = ''
   let title = ''
   let subtitle = ''
-  let quoted = ''
+  let quoted = String(m.quotedFromBackend || '').trim()
   let mediaText = ''
   let previewUrl = ''
   let duration = ''
@@ -903,7 +903,7 @@ function describeMessage(m) {
       const refName = cleanXmlText(matchTag(referRaw, 'displayname')) || cleanXmlText(matchTag(referRaw, 'fromusr'))
       const refBody = summarizeReferContent(matchTag(referRaw, 'content')) || cleanXmlText(matchTag(referRaw, 'title'))
       if (refName && refBody) quoted = clipText(`${refName}：${refBody}`, 360)
-      else quoted = clipText(refBody || refName, 360)
+      else if (refBody || refName) quoted = clipText(refBody || refName, 360)
     }
   }
 
@@ -1082,6 +1082,7 @@ function normalizeMessage(raw, idx) {
   const urlRaw = m.url ?? ''
   const url = typeof urlRaw === 'string' ? urlRaw.trim() : ''
   const backendText = m.text !== null && m.text !== undefined ? String(m.text) : ''
+  const quotedFromBackend = m.quoted !== null && m.quoted !== undefined ? String(m.quoted) : ''
 
   return {
     uid: `wxchat-msg-${idx}-${String(msgId || 'x')}`,
@@ -1096,6 +1097,7 @@ function normalizeMessage(raw, idx) {
     ts,
     content,
     backendText,
+    quotedFromBackend,
     sender,
     senderName,
     image,

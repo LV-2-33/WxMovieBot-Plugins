@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.19.3"
+    plugin_version = "3.19.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3030,6 +3030,8 @@ class WxMovieBot(_PluginBase):
                 self.get_data("bridge_public_base")
                 or getattr(self, "_bridge_public_base", "") or "").rstrip("/")
             self._self_wxid = str(self.get_data("self_wxid") or getattr(self, "_self_wxid", "") or "")
+            _gn = self.get_data("group_nicks")
+            self._group_nicks = dict(_gn) if isinstance(_gn, dict) else {}
         except Exception:  # noqa: BLE001
             pass
 
@@ -7946,6 +7948,21 @@ class WxMovieBot(_PluginBase):
             if _self_wxid.startswith("wxid_") and _self_wxid != getattr(self, "_self_wxid", ""):
                 self._self_wxid = _self_wxid
                 self.save_data("self_wxid", _self_wxid)
+            _gn_talker = str(data.get("talker") or "").strip()
+            _gn_sender = str(data.get("sender") or data.get("senderWxid") or "").strip()
+            _gn_name = str(data.get("senderGroupName") or "").strip()
+            if _gn_talker.endswith("@chatroom") and _gn_sender.startswith("wxid_") and _gn_name:
+                _gn_map = getattr(self, "_group_nicks", None)
+                if not isinstance(_gn_map, dict):
+                    _gn_map = {}
+                    self._group_nicks = _gn_map
+                _gn_key = _gn_talker + "|" + _gn_sender
+                if _gn_map.get(_gn_key) != _gn_name:
+                    _gn_map[_gn_key] = _gn_name
+                    if len(_gn_map) > 3000:
+                        for _k in list(_gn_map.keys())[:1000]:
+                            _gn_map.pop(_k, None)
+                    self.save_data("group_nicks", _gn_map)
         except Exception:  # noqa: BLE001
             pass
         talker = str(data.get("talker") or "").strip()
@@ -8408,8 +8425,22 @@ class WxMovieBot(_PluginBase):
                 sender_name = self.cached_room_name(room) or room
         if sender and is_group and not sender_name:
             sender_name = str(names.get(sender) or sender)
+        if sender and is_group:
+            _gn = (getattr(self, "_group_nicks", None) or {}).get(f"{room}|{sender}")
+            if _gn:
+                sender_name = str(_gn)
         kind = _chat_kind_of(body_raw, msg_type)
         text = _chat_readable_text(body_raw, msg_type)
+        quoted_text = ""
+        # 模块 history 把引用压成「回复正文（引用：原文）」纯文本；拆开供 UI 在气泡下方展示
+        if "（引用：" in text:
+            _tail = text.rstrip()
+            _idx = _tail.rfind("（引用：")
+            if _idx >= 0 and _tail.endswith("）"):
+                _q = _tail[_idx + len("（引用："):-1].strip()
+                if _q:
+                    quoted_text = _q
+                    text = _tail[:_idx].rstrip()
         out = dict(data)
         out.update({
             "msgId": msg_id,
@@ -8423,6 +8454,7 @@ class WxMovieBot(_PluginBase):
             "text": text,
             "sender": sender,
             "senderName": sender_name,
+            "quoted": quoted_text,
         })
         return out
 
@@ -8533,8 +8565,11 @@ class WxMovieBot(_PluginBase):
                     avatar = str(info.get("avatar") or "")
                     if wxid and not m.get("sender"):
                         m["sender"] = wxid
-                    if wxid and names_map.get(wxid) and not m.get("senderName"):
-                        m["senderName"] = str(names_map[wxid])
+                    if wxid:
+                        _gn = (getattr(self, "_group_nicks", None) or {}).get(f"{target}|{wxid}") \
+                            or (names_map.get(wxid) if isinstance(names_map, dict) else "")
+                        if _gn:
+                            m["senderName"] = str(_gn)
                     if avatar:
                         m["avatar"] = avatar
         # 自己的头像：用 userinfo(id=2) 自动取 bot wxid + img_flag 头像（一次 SQL，结果缓存）
