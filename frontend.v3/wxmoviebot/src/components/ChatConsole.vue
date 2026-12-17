@@ -370,6 +370,7 @@
               rows="2"
               spellcheck="false"
               @keydown="onComposerKeydown"
+              @paste="onComposerPaste"
             />
             <button
               type="button"
@@ -1898,20 +1899,39 @@ function clearAttachment() {
   attachment.value = null
 }
 
-function onFileSelected(e) {
-  const file = e?.target?.files?.[0]
-  if (!file) return
+function acceptFile(file) {
+  if (!file) return false
   if (file.size > 40 * 1024 * 1024) {
     sendError.value = '本地文件超过 40MB，请改用 URL 粘贴到输入框'
-    return
+    return false
   }
   clearAttachment()
   replyQuote.value = null
   const [kind, kindLabel] = inferAttachmentKind(file)
   const preview = kind === 'image' ? URL.createObjectURL(file) : ''
-  attachment.value = { file, name: file.name || 'file.bin', size: file.size || 0, kind, kindLabel, preview }
+  const fallbackName = kind === 'image' ? `pasted-image-${Date.now()}.${(file.type || 'image/png').split('/')[1] || 'png'}` : 'file.bin'
+  attachment.value = { file, name: file.name || fallbackName, size: file.size || 0, kind, kindLabel, preview }
   sendError.value = ''
+  return true
+}
+
+function onFileSelected(e) {
+  const file = e?.target?.files?.[0]
+  if (!file) return
+  acceptFile(file)
   if (e.target) e.target.value = ''
+}
+
+function onComposerPaste(e) {
+  const items = Array.from(e?.clipboardData?.items || [])
+  const imageItem = items.find((item) => String(item.type || '').startsWith('image/'))
+  if (!imageItem) return
+  const file = typeof imageItem.getAsFile === 'function' ? imageItem.getAsFile() : null
+  if (!file) return
+  e.preventDefault()
+  if (acceptFile(file)) {
+    showToast('已粘贴图片，点发送即可发送', 'success')
+  }
 }
 
 function readFileBase64(file) {
