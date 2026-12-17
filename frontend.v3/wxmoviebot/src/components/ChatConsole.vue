@@ -1707,14 +1707,14 @@ async function hydrateMedia(roomId, list) {
       const kind = (String(m.kindHint || '').toLowerCase() === 'video' || (Number(m.type) & 0xffff) === 43) ? 'video' : 'image'
       mediaLoading.add(key)
       try {
-        const urlPath = `plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=8`
+        const urlPath = `plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=12`
         let res = await apiGet(urlPath)
         let payload = unwrapData(res)
         let url = payload?.url || res?.url || ''
         if (!url && (payload?.pending || res?.pending)) {
           await new Promise((resolve) => setTimeout(resolve, 1200))
           if (activeRoomId.value !== roomId) return
-          res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=4`)
+          res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=8`)
           payload = unwrapData(res)
           url = payload?.url || res?.url || ''
         }
