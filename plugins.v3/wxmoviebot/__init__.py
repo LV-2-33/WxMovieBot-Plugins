@@ -2884,7 +2884,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.18.0"
+    plugin_version = "3.18.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8381,6 +8381,13 @@ class WxMovieBot(_PluginBase):
                             break
                     if sender:
                         break
+                if not sender_name:
+                    # 兜底：模块 history 会用「群昵称：正文」格式；即使名字未知也先显示昵称，
+                    # 以免界面只剩「对方」。自己消息已在上面跳过，不会误剥正文里的冒号。
+                    fallback = _RE_CHAT_GROUP_NAME_PREFIX.match(raw_content)
+                    if fallback:
+                        sender_name = fallback.group(1)
+                        body_raw = fallback.group(2)
             else:
                 sender = room
                 sender_name = self.cached_room_name(room) or room
