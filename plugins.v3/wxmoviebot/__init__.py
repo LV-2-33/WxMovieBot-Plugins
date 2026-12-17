@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.14"
+    plugin_version = "3.23.15"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8604,6 +8604,53 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        # 自定义表情（type=47）在模块 history 里常被压成「[表情]」，从 DB 补原始 XML 取 CDN 地址
+        emoji_ids = []
+        for m in adapted:
+            if m.get("kind") == "emoji" and not m.get("emoji_url"):
+                mid = str(m.get("msgId") or "")
+                if mid.isdigit():
+                    emoji_ids.append(int(mid))
+        if emoji_ids:
+            ecache = getattr(self, "_chat_emoji_cache", None)
+            if not isinstance(ecache, dict):
+                ecache = {}
+                self._chat_emoji_cache = ecache
+            miss = [mid for mid in sorted(set(emoji_ids)) if str(mid) not in ecache]
+            if miss:
+                try:
+                    esql = ("SELECT msgId, content FROM message WHERE msgId IN ("
+                            + ",".join(str(x) for x in miss[:200]) + ") LIMIT 200")
+                    eresp = self.run_sql_sync(esql, wait=2) or {}
+                    er = eresp.get("result") if isinstance(eresp, dict) else {}
+                    erows = (er or {}).get("rows") if isinstance(er, dict) else []
+                    for row in erows or []:
+                        if not isinstance(row, (list, tuple)) or len(row) < 2:
+                            continue
+                        mid = str(row[0])
+                        exml = html.unescape(str(row[1] or ""))
+                        em = re.search(r'cdnurl\s*=\s*"([^"]+)"', exml, re.I) \
+                            or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
+                            or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
+                        url = ""
+                        if em:
+                            url = html.unescape(em.group(1)).strip()
+                            url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                        wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
+                        hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
+                        ecache[mid] = {
+                            "emoji_url": url,
+                            "emoji_width": int(wm.group(1)) if wm else 0,
+                            "emoji_height": int(hm.group(1)) if hm else 0,
+                        }
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(f"{self.plugin_name} 补表情 URL 失败：{error!r}")
+            for m in adapted:
+                if m.get("kind") == "emoji" and not m.get("emoji_url"):
+                    hit = ecache.get(str(m.get("msgId") or ""))
+                    if isinstance(hit, dict):
+                        m.update(hit)
+
         # 群聊：一次 SQL 同时补回原始发送者 wxid 与头像（img_flag），并缓存避免重复查询。
         if target.endswith("@chatroom"):
             incoming_ids = []
