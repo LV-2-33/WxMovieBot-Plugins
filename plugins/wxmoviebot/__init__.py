@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.7"
+    plugin_version = "3.23.8"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3058,6 +3058,10 @@ class WxMovieBot(_PluginBase):
                 self.save_data("chat_media_cache", {})
                 self._chat_media_cache = {}
                 self.save_data("chat_media_cache_v5", 1)
+            if not self.get_data("chat_media_cache_v6"):
+                self.save_data("chat_media_cache", {})
+                self._chat_media_cache = {}
+                self.save_data("chat_media_cache_v6", 1)
         except Exception:  # noqa: BLE001
             pass
 
