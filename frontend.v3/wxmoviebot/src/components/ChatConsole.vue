@@ -70,7 +70,10 @@
           :title="room.id"
           @click="selectRoom(room)"
         >
-          <span class="wxchat-avatar" :style="avatarStyle(room.name, room.id)">{{ initialOf(room.name || room.id) }}</span>
+          <span class="wxchat-avatar" :style="avatarStyle(room.name, room.id)">
+            <img v-if="room.avatar && !failedAvatars.has('room:' + room.id)" :src="room.avatar" alt="" class="wxchat-avatar-img" @error="markAvatarFailed('room:' + room.id)" />
+            <template v-else>{{ initialOf(room.name || room.id) }}</template>
+          </span>
           <span class="wxchat-room-main">
             <span class="wxchat-room-top">
               <span class="wxchat-room-name">{{ room.name || room.id }}</span>
@@ -118,7 +121,8 @@
             <v-icon size="18" icon="mdi-arrow-left" />
           </button>
           <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(activeRoom.name, activeRoom.id)">
-            {{ initialOf(activeRoom.name || activeRoom.id) }}
+            <img v-if="activeRoom.avatar && !failedAvatars.has('room:' + activeRoom.id)" :src="activeRoom.avatar" alt="" class="wxchat-avatar-img" @error="markAvatarFailed('room:' + activeRoom.id)" />
+            <template v-else>{{ initialOf(activeRoom.name || activeRoom.id) }}</template>
           </span>
           <div class="wxchat-chat-title-wrap">
             <div class="wxchat-chat-title">
@@ -180,7 +184,8 @@
                   :title="`查看 ${item.senderLabel} 资料`"
                   @click.stop="openSenderProfile(item)"
                 >
-                  {{ initialOf(item.senderLabel) }}
+                  <img v-if="item.avatar && !failedAvatars.has('msg:' + item.uid)" :src="item.avatar" alt="" class="wxchat-avatar-img" @error="markAvatarFailed('msg:' + item.uid)" />
+                  <template v-else>{{ initialOf(item.senderLabel) }}</template>
                 </button>
                 <div class="wxchat-msg-main">
                   <div class="wxchat-msg-meta">
@@ -309,15 +314,34 @@
           <div v-else-if="sendError" class="wxchat-composer-error">
             <v-icon size="14" icon="mdi-alert-circle-outline" /><span>{{ sendError }}</span>
           </div>
+          <input ref="fileInputRef" type="file" class="wxchat-hidden-file" @change="onFileSelected" />
+          <div v-if="attachment" class="wxchat-attachment">
+            <img v-if="attachment.preview" :src="attachment.preview" alt="" class="wxchat-attachment-thumb" />
+            <span v-else class="wxchat-attachment-icon"><v-icon size="18" icon="mdi-paperclip" /></span>
+            <span class="wxchat-attachment-main">
+              <span class="wxchat-attachment-name">{{ attachment.name }}</span>
+              <span class="wxchat-attachment-sub">{{ attachment.kindLabel }} · {{ formatBytes(attachment.size) }} · 本地文件</span>
+            </span>
+            <button type="button" class="wxchat-attachment-remove" title="移除文件" :disabled="sending || uploading" @click="clearAttachment">
+              <v-icon size="16" icon="mdi-close" />
+            </button>
+          </div>
           <div class="wxchat-composer-row">
-            <select v-model="sendKind" class="wxchat-select" :disabled="sending" title="消息类型" aria-label="消息类型">
-              <option v-for="opt in SEND_KINDS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-            </select>
+            <button
+              type="button"
+              class="p115-btn p115-btn--subtle p115-btn--sm wxchat-upload-btn"
+              :disabled="sending || uploading"
+              title="从本地选择文件发送（图片/语音/视频/文件）"
+              @click="pickFile"
+            >
+              <v-icon size="16" :icon="uploading ? 'mdi-loading' : 'mdi-cloud-upload-outline'" :class="{ 'wxchat-spin': uploading }" />
+              <span>{{ uploading ? '上传中…' : '上传文件' }}</span>
+            </button>
             <textarea
               v-model="sendContent"
               class="wxchat-composer-input"
-              :placeholder="composerMeta.placeholder"
-              :disabled="sending"
+              :placeholder="composerPlaceholder"
+              :disabled="sending || uploading"
               rows="2"
               spellcheck="false"
               @keydown="onComposerKeydown"
@@ -329,13 +353,13 @@
               :title="sendButtonTitle"
               @click="sendMessage"
             >
-              <v-icon v-if="!sending" size="16" icon="mdi-send" />
+              <v-icon v-if="!sending && !uploading" size="16" icon="mdi-send" />
               <v-icon v-else size="16" icon="mdi-loading" class="wxchat-spin" />
-              <span>{{ sending ? '发送中…' : '发送' }}</span>
+              <span>{{ uploading ? '上传中…' : (sending ? '发送中…' : '发送') }}</span>
             </button>
           </div>
           <div class="wxchat-composer-hint">
-            <span>{{ composerMeta.hint }}</span>
+            <span>{{ composerHint }}</span>
             <span class="wxchat-composer-key">Enter 发送 · Shift+Enter 换行</span>
           </div>
         </footer>
@@ -374,7 +398,10 @@
     <div v-if="profile.show" class="wxchat-modal-mask" @click="profile.show = false">
       <div class="wxchat-profile-card" @click.stop>
         <div class="wxchat-profile-head">
-          <span class="wxchat-avatar wxchat-avatar--lg" :style="avatarStyle(profile.name, profile.sender)">{{ initialOf(profile.name) }}</span>
+          <span class="wxchat-avatar wxchat-avatar--lg" :style="avatarStyle(profile.name, profile.sender)">
+            <img v-if="profile.avatar && !failedAvatars.has('profile:' + profile.sender)" :src="profile.avatar" alt="" class="wxchat-avatar-img" @error="markAvatarFailed('profile:' + profile.sender)" />
+            <template v-else>{{ initialOf(profile.name) }}</template>
+          </span>
           <div class="wxchat-profile-title">
             <div class="wxchat-profile-name">{{ profile.name || '未知用户' }}</div>
             <div class="wxchat-profile-sub">{{ profile.isSelf ? '我（bot 账号）' : (profile.isGroup ? '群成员' : '聊天对象') }}</div>
@@ -474,6 +501,7 @@ const messages = ref([])
 const messagesLoading = ref(false)
 const messagesError = ref('')
 const failedImages = reactive(new Set())
+const failedAvatars = reactive(new Set())
 const recallingUid = ref('')
 let msgSeq = 0
 
@@ -486,9 +514,12 @@ const sending = ref(false)
 const sendError = ref('')
 
 const lightboxUrl = ref('')
+const fileInputRef = ref(null)
+const attachment = ref(null)
+const uploading = ref(false)
 
 const actionMenu = reactive({ show: false, x: 0, y: 0, item: null })
-const profile = reactive({ show: false, name: '', sender: '', senderName: '', roomName: '', roomId: '', isGroup: false, isSelf: false })
+const profile = reactive({ show: false, name: '', sender: '', senderName: '', roomName: '', roomId: '', isGroup: false, isSelf: false, avatar: '' })
 const forwardDialog = reactive({ show: false, kind: '', item: null, target: '', query: '', _sending: false })
 let longPressTimer = null
 
@@ -986,6 +1017,7 @@ function normalizeRoom(raw, idx) {
   const lastTimeRaw = raw.lastTime ?? raw.last_time ?? raw.time ?? raw.timestamp ?? raw.lastMsgTime ?? ''
   const lastTs = parseTimestamp(lastTimeRaw)
   const rawPreview = raw.lastPreview ?? raw.last_preview ?? raw.preview ?? raw.lastMessage ?? raw.summary ?? raw.content ?? ''
+  const avatar = String(raw.avatar ?? raw.avatarUrl ?? raw.headimgurl ?? raw.headImgUrl ?? '').trim()
   return {
     id,
     name,
@@ -995,6 +1027,7 @@ function normalizeRoom(raw, idx) {
     lastTs,
     lastTimeLabel: formatRoomTime(lastTimeRaw, lastTs),
     lastPreview: previewText(rawPreview),
+    avatar,
     _idx: idx,
   }
 }
@@ -1028,6 +1061,7 @@ function normalizeMessage(raw, idx) {
     }
   }
 
+  const avatar = String(m.avatar ?? m.avatarUrl ?? m.headimgurl ?? '').trim()
   const imageRaw = m.image ?? m.imageUrl ?? m.img ?? m.thumb ?? ''
   const image = typeof imageRaw === 'string' ? imageRaw.trim() : ''
   const urlRaw = m.url ?? ''
@@ -1051,6 +1085,7 @@ function normalizeMessage(raw, idx) {
     senderName,
     image,
     url,
+    avatar,
   }
 }
 
@@ -1122,15 +1157,20 @@ const filteredForwardRooms = computed(() => {
 })
 
 const canSend = computed(() => {
-  if (!activeRoomId.value || sending.value || !hasApiPost.value) return false
-  return sendContent.value.trim().length > 0
+  if (!activeRoomId.value || sending.value || uploading.value || !hasApiPost.value) return false
+  return Boolean(attachment.value) || sendContent.value.trim().length > 0
 })
+
+const composerPlaceholder = computed(() => '输入文字，或粘贴图片/语音/视频/文件 URL（自动识别后发送）；本地文件点左侧「上传文件」')
+
+const composerHint = '文本或 URL 直接在输入框发送；本地文件点「上传文件」调用浏览器文件选择器'
 
 const sendButtonTitle = computed(() => {
   if (!hasApiPost.value) return '当前环境未注入 api.post'
   if (!activeRoomId.value) return '请先选择会话'
-  if (!sendContent.value.trim()) return '请输入要发送的内容'
-  return `以「${composerMeta.value.label}」类型发送到当前会话`
+  if (!attachment.value && !sendContent.value.trim()) return '请输入内容或选择文件'
+  if (attachment.value) return `上传并发送本地${attachment.value.kindLabel}`
+  return `发送到当前会话（${inferUrlKind(sendContent.value.trim())}）`
 })
 
 /* ------------------------------------------------------------------ */
@@ -1348,55 +1388,128 @@ function normalizeMsgIdValue(raw) {
   return s
 }
 
-function buildSendPayload() {
-  const kind = sendKind.value
-  const val = sendContent.value.trim()
-  const payload = { talker: activeRoomId.value, kind }
-  if (!val) return payload
-  payload.content = val
-  if (kind === 'image') payload.image = val
-  if (/^(https?:\/\/|file:\/\/)/i.test(val)) payload.url = val
-  if (kind === 'forwardquote') {
-    if (/^\d+$/.test(val)) payload.msgId = normalizeMsgIdValue(val)
-    else payload.quote = val
+function formatBytes(bytes) {
+  const n = Number(bytes || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+function extOf(name) {
+  const s = String(name || '').split(/[?#]/)[0].toLowerCase()
+  const m = /\.([a-z0-9]{2,8})$/.exec(s)
+  return m ? m[1] : ''
+}
+
+function inferAttachmentKind(file) {
+  const mime = String(file?.type || '').toLowerCase()
+  const ext = extOf(file?.name || '')
+  if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(ext)) return ['image', '图片']
+  if (mime.startsWith('audio/') || ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'amr', 'silk', 'aac'].includes(ext)) return ['voice', '语音']
+  if (mime.startsWith('video/') || ['mp4', 'mov', 'm4v', 'webm', 'avi', 'mkv'].includes(ext)) return ['video', '视频']
+  return ['file', '文件']
+}
+
+function inferUrlKind(url) {
+  const val = String(url || '').trim()
+  if (!/^https?:\/\//i.test(val)) return 'text'
+  const ext = extOf(val)
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(ext)) return 'image'
+  if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'amr', 'silk', 'aac'].includes(ext)) return 'voice'
+  if (['mp4', 'mov', 'm4v', 'webm', 'avi', 'mkv'].includes(ext)) return 'video'
+  if (ext && !['html', 'htm', 'php', 'asp', 'aspx', 'jsp'].includes(ext)) return 'file'
+  return 'text'
+}
+
+function pickFile() {
+  if (sending.value || uploading.value) return
+  if (fileInputRef.value) {
+    fileInputRef.value.value = ''
+    fileInputRef.value.click()
   }
-  if (kind === 'forwardmsg' || kind === 'voicemp3') {
-    if (/^\d+$/.test(val)) payload.msgId = normalizeMsgIdValue(val)
+}
+
+function clearAttachment() {
+  if (attachment.value?.preview) {
+    try { URL.revokeObjectURL(attachment.value.preview) } catch (e) { /* ignore */ }
   }
-  return payload
+  attachment.value = null
+}
+
+function onFileSelected(e) {
+  const file = e?.target?.files?.[0]
+  if (!file) return
+  if (file.size > 40 * 1024 * 1024) {
+    sendError.value = '本地文件超过 40MB，请改用 URL 粘贴到输入框'
+    return
+  }
+  clearAttachment()
+  const [kind, kindLabel] = inferAttachmentKind(file)
+  const preview = kind === 'image' ? URL.createObjectURL(file) : ''
+  attachment.value = { file, name: file.name || 'file.bin', size: file.size || 0, kind, kindLabel, preview }
+  sendError.value = ''
+  if (e.target) e.target.value = ''
+}
+
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('读取本地文件失败'))
+    reader.onload = () => {
+      const s = String(reader.result || '')
+      resolve(s.includes(',') ? s.slice(s.indexOf(',') + 1) : s)
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+async function uploadAttachment(file, name) {
+  const contentBase64 = await readFileBase64(file)
+  const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_upload`, { name, content_base64: contentBase64 })
+  checkStatus(res)
+  const data = unwrapData(res)
+  const url = data?.url || res?.url || ''
+  if (!url) throw new Error('上传接口未返回文件 URL')
+  return url
 }
 
 async function sendMessage() {
-  if (sending.value) return
+  if (sending.value || uploading.value) return
   const roomId = activeRoomId.value
-  if (!roomId) {
-    sendError.value = '请先选择或打开一个会话'
-    return
-  }
-  if (!hasApiPost.value) {
-    sendError.value = '当前环境未注入 api.post，无法发送消息'
-    return
-  }
+  if (!roomId) { sendError.value = '请先选择或打开一个会话'; return }
+  if (!hasApiPost.value) { sendError.value = '当前环境未注入 api.post，无法发送消息'; return }
+  const att = attachment.value
   const val = sendContent.value.trim()
-  if (!val) {
-    sendError.value = '请输入要发送的内容'
-    return
-  }
+  if (!att && !val) { sendError.value = '请输入内容或选择文件'; return }
   sending.value = true
+  uploading.value = Boolean(att)
   sendError.value = ''
   try {
-    const payload = buildSendPayload()
+    let payload
+    if (att) {
+      const url = await uploadAttachment(att.file, att.name)
+      payload = { talker: roomId, kind: att.kind, content: url }
+      if (att.kind === 'image') payload.image = url
+    } else {
+      const kind = inferUrlKind(val)
+      payload = { talker: roomId, kind, content: val }
+      if (kind === 'image') payload.image = val
+      if (kind !== 'text') payload.url = val
+    }
     const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
     checkStatus(res)
     emit('send', payload)
     sendContent.value = ''
-    showToast('消息已发送', 'success')
+    clearAttachment()
+    showToast(att ? '文件已提交发送' : (payload.kind === 'text' ? '消息已发送' : `已按 ${payload.kind} 发送 URL`), 'success')
     await loadMessages({ silent: true })
     loadRooms(true)
   } catch (e) {
     sendError.value = `发送失败：${errMessage(e)}`
     showToast(sendError.value, 'error')
   } finally {
+    uploading.value = false
     sending.value = false
   }
 }
@@ -1499,6 +1612,11 @@ function openSenderProfile(item) {
   profile.roomId = activeRoomId.value
   profile.isGroup = Boolean(activeRoom.value?.isGroup)
   profile.isSelf = Boolean(item.isSend)
+  profile.avatar = String(item.avatar || '')
+}
+
+function markAvatarFailed(key) {
+  failedAvatars.add(key)
 }
 
 async function copyText(text) {
@@ -3015,4 +3133,31 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 .wxchat-forward-room-text { min-width: 0; display: flex; flex-direction: column; }
 .wxchat-forward-room-name { font-size: 0.8rem; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wxchat-forward-room-id { font-size: 0.68rem; color: var(--p115-text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------------- 文件上传 / 头像图片 ---------------- */
+.wxchat-avatar-img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block; }
+.wxchat-hidden-file { display: none; }
+.wxchat-upload-btn { flex: 0 0 auto; height: 40px; white-space: nowrap; gap: 6px; }
+.wxchat-attachment {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--p115-border-hairline);
+  border-radius: 10px;
+  background: var(--p115-bg-inset);
+}
+.wxchat-attachment-thumb {
+  width: 42px; height: 42px; object-fit: cover; border-radius: 8px; flex-shrink: 0; background: var(--p115-bg-hover);
+}
+.wxchat-attachment-icon {
+  width: 42px; height: 42px; border-radius: 8px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--p115-bg-hover); color: var(--p115-text-secondary);
+}
+.wxchat-attachment-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.wxchat-attachment-name { font-size: 0.8rem; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wxchat-attachment-sub { font-size: 0.68rem; color: var(--p115-text-tertiary); }
+.wxchat-attachment-remove { appearance: none; border: none; background: transparent; color: var(--p115-text-tertiary); cursor: pointer; width: 28px; height: 28px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; }
+.wxchat-attachment-remove:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
 </style>

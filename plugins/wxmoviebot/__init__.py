@@ -50,6 +50,7 @@ import ssl
 import threading
 import string
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -415,9 +416,11 @@ _CHAT_ROOM_SQL_TEMPLATE = (
     "c.conversationTime AS lastTime, "
     "COALESCE(NULLIF(c.digest,''), c.content, '') AS lastPreview, "
     "c.unReadCount AS unread, c.msgCount AS msgCount, c.isSend AS isSend, "
-    "c.msgType AS msgType "
+    "c.msgType AS msgType, "
+    "COALESCE(NULLIF(img.reserved1,''), NULLIF(img.reserved2,''), '') AS avatar "
     "FROM rconversation c LEFT JOIN rcontact r ON r.username = c.username "
     "LEFT JOIN chatroom ch ON ch.chatroomname = c.username "
+    "LEFT JOIN img_flag img ON img.username = c.username "
     "WHERE c.username IS NOT NULL AND c.username != '' AND c.conversationTime > 0 "
     "ORDER BY c.conversationTime DESC LIMIT {limit}"
 )
@@ -2884,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.18.2"
+    plugin_version = "3.19.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8002,6 +8005,10 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：发送文本/图片/语音/视频/文件"},
             {"path": "/chat_recall", "endpoint": self.api_chat_recall,
              "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：撤回指定消息"},
+            {"path": "/chat_upload", "endpoint": self.api_chat_upload,
+             "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：上传本地文件（JSON base64）"},
+            {"path": "/chat_file_get", "endpoint": self.api_chat_file_get,
+             "methods": ["GET"], "auth": "apikey", "summary": "聊天控制台：手机模块下载上传文件"},
             {"path": "/wxbridge/inbox", "endpoint": self.api_wxbridge_inbox,
              "methods": ["POST"], "auth": "apikey", "summary": "微信桥入站（自己处理，不依赖宿主模块遍历）"},
             {"path": "/wxbridge/poll", "endpoint": self.api_wxbridge_poll,
@@ -8139,6 +8146,7 @@ class WxMovieBot(_PluginBase):
         return None
 
     def _chat_room_from_row(self, row: Any) -> Optional[Dict[str, Any]]:
+        avatar = ""
         if isinstance(row, dict):
             rid = str(row.get("id") or row.get("username") or "").strip()
             name = row.get("name") or row.get("nickname") or row.get("conRemark") or ""
@@ -8151,8 +8159,9 @@ class WxMovieBot(_PluginBase):
             msg_count = row.get("msgCount") or 0
             is_send = row.get("isSend")
             msg_type = row.get("msgType")
+            avatar = row.get("avatar") or row.get("avatarUrl") or ""
         elif isinstance(row, (list, tuple)) and len(row) >= 4:
-            vals = list(row) + [""] * max(0, 9 - len(row))
+            vals = list(row) + [""] * max(0, 10 - len(row))
             rid = str(vals[0] or "").strip()
             name = vals[1]
             rtype = str(vals[2] or "").strip().lower()
@@ -8162,6 +8171,7 @@ class WxMovieBot(_PluginBase):
             msg_count = vals[6]
             is_send = vals[7]
             msg_type = vals[8]
+            avatar = vals[9]
         else:
             return None
         if not rid:
@@ -8197,6 +8207,7 @@ class WxMovieBot(_PluginBase):
             "msgCount": msg_count_n,
             "isSend": _chat_as_bool(is_send),
             "msgType": msg_type_n,
+            "avatar": str(avatar or "").strip(),
         }
 
     def _chat_preview_text(self, raw: Any, msg_type: Any = 0) -> str:
@@ -8441,15 +8452,6 @@ class WxMovieBot(_PluginBase):
             wait_sec = 8
         message = ""
         msgs: List[Any] = []
-        if target.endswith("@chatroom"):
-            # 群昵称映射：历史内容形如「昵称：正文」，需要 wxid 才能显示头像/资料
-            try:
-                cached_names = (getattr(self, "_roomnames", None) or {}).get(target) \
-                    or self._shared_get("namesCache", target)
-                if not (isinstance(cached_names, dict) and cached_names.get("names")):
-                    self.fetch_roomnames_sync(target, wait=min(3, max(1, wait_sec)))
-            except Exception as error:  # noqa: BLE001
-                logger.warning(f"{self.plugin_name} 读聊天记录补群昵称失败：{error!r}")
         try:
             msgs = self.fetch_history_sync(
                 target, lim, wait=wait_sec, offset=off, since_ms=since_ms) or []
@@ -8490,7 +8492,7 @@ class WxMovieBot(_PluginBase):
                     + ",".join(str(x) for x in sorted(set(need_ids))[:500])
                     + ") LIMIT 500")
                 try:
-                    resp = self.run_sql_sync(raw_sql, wait=4) or {}
+                    resp = self.run_sql_sync(raw_sql, wait=2) or {}
                     result = resp.get("result") if isinstance(resp, dict) else None
                     rows = (result or {}).get("rows") if isinstance(result, dict) else None
                     senders: Dict[int, str] = {}
@@ -8520,6 +8522,49 @@ class WxMovieBot(_PluginBase):
                                 m["senderName"] = str(names_map[wxid])
                 except Exception as error:  # noqa: BLE001
                     logger.warning(f"{self.plugin_name} 查询群消息发送者 wxid 失败：{error!r}")
+        # 头像：img_flag.reserved1（大头像）/ reserved2（小头像），微信头像 CDN URL
+        avatar_users = sorted({
+            str(m.get("sender") or "") for m in adapted
+            if str(m.get("sender") or "") and str(m.get("sender")) != "self"
+        })
+        if not target.endswith("@chatroom"):
+            avatar_users.append(target)
+        if avatar_users:
+            try:
+                av_cache = getattr(self, "_chat_avatars", None)
+                if not isinstance(av_cache, dict):
+                    av_cache = {}
+                    self._chat_avatars = av_cache
+                missing = [u for u in avatar_users if u not in av_cache]
+                if not missing:
+                    for m in adapted:
+                        sender = str(m.get("sender") or "")
+                        av = av_cache.get(sender) or (av_cache.get(target) if not target.endswith("@chatroom") else "")
+                        if av:
+                            m["avatar"] = av
+                    raise StopIteration
+                in_list = ",".join("'" + u.replace("'", "''") + "'" for u in missing[:200])
+                av_sql = (
+                    "SELECT username, COALESCE(NULLIF(reserved1,''), NULLIF(reserved2,''), '') "
+                    "FROM img_flag WHERE username IN (" + in_list + ") LIMIT 200")
+                resp = self.run_sql_sync(av_sql, wait=2) or {}
+                result = resp.get("result") if isinstance(resp, dict) else None
+                rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                avatars: Dict[str, str] = {}
+                for row in rows or []:
+                    if isinstance(row, (list, tuple)) and len(row) >= 2 and row[1]:
+                        avatars[str(row[0])] = str(row[1])
+                av_cache.update(avatars)
+                for m in adapted:
+                    sender = str(m.get("sender") or "")
+                    if sender and sender != "self" and avatars.get(sender):
+                        m["avatar"] = avatars[sender]
+                    elif not target.endswith("@chatroom") and avatars.get(target):
+                        m["avatar"] = avatars[target]
+            except StopIteration:
+                pass
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 查询聊天头像失败：{error!r}")
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 
@@ -8661,6 +8706,86 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.error(f"{self.plugin_name} 控制台发送失败：{error!r}")
             return self._chat_send_error(f"发送失败：{error!r}")
+
+    _CHAT_UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
+
+    def api_chat_upload(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """POST /chat_upload：浏览器本地文件转 base64 上传，返回手机模块可下载的 URL。"""
+        try:
+            import base64
+            import secrets as _secrets
+            from urllib.parse import quote as _quote
+
+            data = self._chat_unwrap_payload(payload)
+            raw = str(data.get("content_base64") or data.get("data_url") or data.get("base64") or "")
+            if raw.startswith("data:"):
+                raw = raw.split(",", 1)[1] if "," in raw else ""
+            if not raw:
+                return {"success": False, "message": "缺少文件内容（content_base64）"}
+            name = str(data.get("name") or data.get("filename") or "file.bin").strip()
+            name = re.sub(r"[^0-9A-Za-z._()\-\u4e00-\u9fff ]+", "_", name)[:120].strip() or "file.bin"
+            try:
+                blob = base64.b64decode(raw, validate=False)
+            except Exception as error:  # noqa: BLE001
+                return {"success": False, "message": f"文件 base64 解码失败：{error!r}"}
+            if not blob:
+                return {"success": False, "message": "上传文件为空"}
+            if len(blob) > 48 * 1024 * 1024:
+                return {"success": False, "message": "上传文件超过 48MB，请改用 URL 发送"}
+            os.makedirs(self._CHAT_UPLOAD_DIR, exist_ok=True)
+            key = _secrets.token_urlsafe(12)
+            path = os.path.join(self._CHAT_UPLOAD_DIR, key + "__" + name)
+            with open(path, "wb") as fh:
+                fh.write(blob)
+            base = str(getattr(self, "_bridge_public_base", "") or "").rstrip("/")
+            if not base:
+                try:
+                    base = str(self.get_data("bridge_public_base") or "").rstrip("/")
+                except Exception:  # noqa: BLE001
+                    base = ""
+            if not base:
+                try:
+                    os.remove(path)
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"success": False, "message": "MoviePilot 尚无桥接回源地址，请先让手机模块轮询一次后再上传"}
+            token, _port = self._host_credential()
+            query = f"key={key}&name={_quote(name)}"
+            if token:
+                query += f"&apikey={token}"
+            url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
+            logger.info(f"{self.plugin_name} 聊天控制台上传文件：{name} {len(blob)}B")
+            return {"success": True, "url": url, "name": name, "size": len(blob), "key": key}
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 聊天控制台上传失败：{error!r}")
+            return {"success": False, "message": f"上传失败：{error!r}"}
+
+    def api_chat_file_get(self, key: str = "", name: str = ""):
+        """GET /chat_file_get：给手机模块下载浏览器上传的文件。"""
+        try:
+            import glob
+            from fastapi.responses import FileResponse
+
+            safe_key = str(key or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", safe_key):
+                from fastapi import HTTPException
+                raise HTTPException(status_code=404, detail="file not found")
+            matches = sorted(glob.glob(os.path.join(self._CHAT_UPLOAD_DIR, safe_key + "__*")))
+            path = matches[0] if matches else ""
+            if not path or not os.path.isfile(path):
+                from fastapi import HTTPException
+                raise HTTPException(status_code=404, detail="file not found")
+            filename = os.path.basename(path).split("__", 1)[-1] or "file.bin"
+            from urllib.parse import quote as _quote
+            logger.info(f"{self.plugin_name} 聊天控制台文件下载：{filename} ({os.path.getsize(path)}B)")
+            return FileResponse(path, media_type="application/octet-stream",
+                                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(filename)}"})
+        except Exception as error:  # noqa: BLE001
+            if error.__class__.__name__ == "HTTPException":
+                raise
+            logger.warning(f"{self.plugin_name} 聊天控制台文件下载失败：{error!r}")
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="file not found")
 
     def api_chat_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """POST /chat_recall：撤回指定 talker 的 msgId（走模块 recall 队列）。"""
