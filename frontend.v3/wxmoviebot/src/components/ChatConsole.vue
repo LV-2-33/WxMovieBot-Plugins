@@ -255,11 +255,11 @@
                         @click="openLightbox(item.previewUrl)"
                       >
                         <img
-                          :src="item.previewUrl"
+                          :src="mediaSrcWithRetry(item.previewUrl, item.uid)"
                           :alt="item.typeLabel || '表情'"
                           class="wxchat-emoji-img"
                           loading="lazy"
-                          @error="markImageFailed(item.uid)"
+                          @error="markImageFailed(item)"
                         />
                       </button>
                     </template>
@@ -272,12 +272,12 @@
                         @click="item.kind === 'video' ? openVideoPlayback(item) : openLightbox(item.previewUrl)"
                       >
                         <img
-                          :src="item.previewUrl"
+                          :src="mediaSrcWithRetry(item.previewUrl, item.uid)"
                           :alt="item.typeLabel"
                           class="wxchat-img"
                           loading="lazy"
                           @load="onMediaLoad"
-                          @error="markImageFailed(item.uid)"
+                          @error="markImageFailed(item)"
                         />
                         <span v-if="item.kind === 'video'" class="wxchat-video-badge">
                           <v-icon size="16" icon="mdi-play-circle" /> 播放视频
@@ -636,6 +636,7 @@ function readStoredRoomMessages(roomId) {
 const dragOver = ref(false)
 const MESSAGE_PAGE_SIZE = 100
 const failedImages = reactive(new Set())
+const imageRetries = reactive({})
 const failedAvatars = reactive(new Set())
 const avatarUrls = reactive({})
 const mediaUrls = reactive({})
@@ -1756,15 +1757,19 @@ async function hydrateMedia(roomId, list) {
         let res = await apiGet(urlPath)
         let payload = unwrapData(res)
         let url = payload?.url || res?.url || ''
-        if (!url && (payload?.pending || res?.pending)) {
-          await new Promise((resolve) => setTimeout(resolve, 1200))
+        for (let attempt = 0; !url && (payload?.pending || res?.pending) && attempt < 3; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 1500))
           if (activeRoomId.value !== roomId) return
           res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=8`)
           payload = unwrapData(res)
           url = payload?.url || res?.url || ''
         }
-        if (url) mediaUrls[key] = url
-        else mediaFailed.add(key)
+        if (url) {
+          mediaUrls[key] = url
+          failedImages.delete(key)
+        } else {
+          mediaFailed.add(key)
+        }
       } catch (e) {
         mediaFailed.add(key)
         console.warn('load message media failed', roomId, m.msgId, e)
@@ -1906,7 +1911,22 @@ function onMediaLoad() {
   if (atBottom.value) scrollToBottom(false)
 }
 
-function markImageFailed(uid) {
+function mediaSrcWithRetry(url, uid) {
+  const n = Number(imageRetries[uid] || 0)
+  if (!n) return url
+  return String(url || '') + (String(url || '').includes('?') ? '&' : '?') + 'retry=' + n
+}
+
+function markImageFailed(item) {
+  const uid = typeof item === 'string' ? item : String(item?.uid || '')
+  if (!uid) return
+  const n = Number(imageRetries[uid] || 0)
+  if (n < 2) {
+    imageRetries[uid] = n + 1
+    failedImages.delete(uid)
+    setTimeout(() => { failedImages.delete(uid) }, 800)
+    return
+  }
   failedImages.add(uid)
 }
 

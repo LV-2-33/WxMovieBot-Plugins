@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.25"
+    plugin_version = "3.23.26"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9303,16 +9303,38 @@ class WxMovieBot(_PluginBase):
                 cache = {}
                 self._chat_emoji_bytes = cache
             hit = cache.get(str(mid))
+            data = None
+            ctype = ""
             if isinstance(hit, tuple) and hit and hit[0]:
                 data, ctype = hit
             else:
-                import urllib.request
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    data = resp.read(16 * 1024 * 1024 + 1)
-                    ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
-                    if len(data) > 16 * 1024 * 1024:
-                        return Response(status_code=413)
+                disk_dir = getattr(self, "_CHAT_UPLOAD_DIR", "") or os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
+                try:
+                    os.makedirs(disk_dir, exist_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                disk = os.path.join(disk_dir, "emoji_%s.bin" % mid)
+                if os.path.isfile(disk) and os.path.getsize(disk) > 0:
+                    try:
+                        with open(disk, "rb") as fh:
+                            data = fh.read()
+                    except Exception:  # noqa: BLE001
+                        data = None
+                if not data:
+                    import urllib.request
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read(16 * 1024 * 1024 + 1)
+                        ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
+                        if len(data) > 16 * 1024 * 1024:
+                            return Response(status_code=413)
+                    try:
+                        tmp = disk + ".tmp.%d" % os.getpid()
+                        with open(tmp, "wb") as fh:
+                            fh.write(data)
+                        os.replace(tmp, disk)
+                    except Exception:  # noqa: BLE001
+                        pass
                 # 微信表情 CDN 常返回 application/octet-stream；按文件头修正 MIME，
                 # 否则浏览器可能把 GIF 当静态/不播放。
                 if data[:6] in (b"GIF87a", b"GIF89a"):
