@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.27"
+    plugin_version = "3.23.28"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8500,6 +8500,7 @@ class WxMovieBot(_PluginBase):
         kind = _chat_kind_of(body_raw, msg_type)
         text = html.unescape(_chat_readable_text(body_raw, msg_type))
         emoji_url = ""
+        emoji_md5 = ""
         emoji_width = 0
         emoji_height = 0
         if kind == "emoji" and "<emoji" in body_raw.lower():
@@ -8515,6 +8516,8 @@ class WxMovieBot(_PluginBase):
                 hm = re.search(r'height\s*=\s*"?(\d+)"?', emoji_xml, re.I)
                 emoji_width = int(wm.group(1)) if wm else 0
                 emoji_height = int(hm.group(1)) if hm else 0
+                md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', emoji_xml, re.I)
+                emoji_md5 = md5m.group(1).lower() if md5m else ""
             except Exception:  # noqa: BLE001
                 emoji_url = ""
         quoted_text = ""
@@ -8542,6 +8545,7 @@ class WxMovieBot(_PluginBase):
             "senderName": sender_name,
             "quoted": quoted_text,
             "emoji_url": emoji_url,
+            "emoji_md5": emoji_md5,
             "emoji_width": emoji_width,
             "emoji_height": emoji_height,
         })
@@ -8630,8 +8634,10 @@ class WxMovieBot(_PluginBase):
                             url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
                         wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
                         hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
+                        md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', exml, re.I)
                         ecache[mid] = {
                             "emoji_url": url,
+                            "emoji_md5": md5m.group(1).lower() if md5m else "",
                             "emoji_width": int(wm.group(1)) if wm else 0,
                             "emoji_height": int(hm.group(1)) if hm else 0,
                         }
@@ -8645,7 +8651,8 @@ class WxMovieBot(_PluginBase):
                         m.update(hit)
                     if str(m.get("emoji_url") or "").startswith("http"):
                         m["emoji_remote_url"] = str(m.get("emoji_url") or "")
-                        m["emoji_url"] = self._chat_emoji_proxy_url(target, m.get("msgId"))
+                        m["emoji_url"] = self._chat_emoji_proxy_url(
+                            target, m.get("msgId"), m.get("emoji_md5") or "")
 
         # 群聊：一次 SQL 同时补回原始发送者 wxid 与头像（img_flag），并缓存避免重复查询。
         if target.endswith("@chatroom"):
@@ -9246,10 +9253,13 @@ class WxMovieBot(_PluginBase):
             return raw[idx:]
         return raw
 
-    def _chat_emoji_proxy_url(self, room: str, msg_id: Any) -> str:
+    def _chat_emoji_proxy_url(self, room: str, msg_id: Any, md5: str = "") -> str:
         from urllib.parse import quote as _quote
         url = ("/api/v1/plugin/WxMovieBot/chat_emoji?room=" + _quote(str(room or ""), safe="")
-               + "&msgId=" + str(msg_id) + "&v=2")
+               + "&msgId=" + str(msg_id) + "&v=3")
+        _m = str(md5 or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{16,64}", _m):
+            url += "&md5=" + _m
         try:
             token, _port = self._host_credential()
             if token:
@@ -9285,42 +9295,76 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 读取表情 URL 失败 msgId={msg_id}: {error!r}")
         return ""
 
-    def api_chat_emoji(self, room: str = "", msgId: int = 0):
-        """GET /chat_emoji：服务端代理微信自定义表情 CDN，避免浏览器 HTTPS 混合内容。"""
+    @staticmethod
+    def _chat_emoji_fix_data(data: bytes, ctype: str = ""):
+        """按文件头修正 MIME；GIF 强制无限循环。"""
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            ctype = "image/gif"
+            pos = data.find(b"NETSCAPE2.0")
+            if pos >= 0 and pos + 15 <= len(data) and data[pos + 11:pos + 13] == b"\x03\x01":
+                ba = bytearray(data)
+                ba[pos + 13] = 0
+                ba[pos + 14] = 0
+                data = bytes(ba)
+        elif data[:8] == b"\x89PNG\r\n\x1a\n":
+            ctype = "image/png"
+        elif data[:3] == b"\xff\xd8\xff":
+            ctype = "image/jpeg"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            ctype = "image/webp"
+        elif not str(ctype or "").startswith("image/"):
+            ctype = "image/jpeg"
+        return data, ctype
+
+    def api_chat_emoji(self, room: str = "", msgId: int = 0, md5: str = ""):
+        """GET /chat_emoji：按 MD5 去重缓存微信自定义表情，避免重复下载同一 GIF。"""
         try:
             from fastapi.responses import Response
+            import hashlib
             try:
                 mid = int(str(msgId or 0))
             except (TypeError, ValueError):
                 mid = 0
             if mid <= 0:
                 return Response(status_code=404)
-            url = self._chat_emoji_remote_url(mid)
-            if not url:
-                return Response(status_code=404)
-            cache = getattr(self, "_chat_emoji_bytes", None)
-            if not isinstance(cache, dict):
-                cache = {}
-                self._chat_emoji_bytes = cache
-            hit = cache.get(str(mid))
+            md5p = str(md5 or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{16,64}", md5p):
+                md5p = ""
+            disk_dir = getattr(self, "_CHAT_UPLOAD_DIR", "") or os.path.join(
+                tempfile.gettempdir(), "wxmoviebot_chat_uploads")
+            try:
+                os.makedirs(disk_dir, exist_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            disk_md5 = os.path.join(disk_dir, "emoji_md5_%s.bin" % md5p) if md5p else ""
             data = None
             ctype = ""
-            if isinstance(hit, tuple) and hit and hit[0]:
-                data, ctype = hit
-            else:
-                disk_dir = getattr(self, "_CHAT_UPLOAD_DIR", "") or os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
+            if disk_md5 and os.path.isfile(disk_md5) and os.path.getsize(disk_md5) > 0:
                 try:
-                    os.makedirs(disk_dir, exist_ok=True)
+                    with open(disk_md5, "rb") as fh:
+                        data = fh.read()
                 except Exception:  # noqa: BLE001
-                    pass
-                disk = os.path.join(disk_dir, "emoji_%s.bin" % mid)
-                if os.path.isfile(disk) and os.path.getsize(disk) > 0:
-                    try:
-                        with open(disk, "rb") as fh:
-                            data = fh.read()
-                    except Exception:  # noqa: BLE001
-                        data = None
-                if not data:
+                    data = None
+            if data is None:
+                url = self._chat_emoji_remote_url(mid)
+                if not url:
+                    return Response(status_code=404)
+                cache = getattr(self, "_chat_emoji_bytes", None)
+                if not isinstance(cache, dict):
+                    cache = {}
+                    self._chat_emoji_bytes = cache
+                hit = cache.get(md5p or str(mid)) or cache.get(str(mid))
+                if isinstance(hit, tuple) and hit and hit[0]:
+                    data, ctype = hit
+                if data is None:
+                    legacy = os.path.join(disk_dir, "emoji_%s.bin" % mid)
+                    if os.path.isfile(legacy) and os.path.getsize(legacy) > 0:
+                        try:
+                            with open(legacy, "rb") as fh:
+                                data = fh.read()
+                        except Exception:  # noqa: BLE001
+                            data = None
+                if data is None:
                     import urllib.request
                     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
                     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -9328,35 +9372,25 @@ class WxMovieBot(_PluginBase):
                         ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
                         if len(data) > 16 * 1024 * 1024:
                             return Response(status_code=413)
-                    try:
-                        tmp = disk + ".tmp.%d" % os.getpid()
+                if not md5p:
+                    md5p = hashlib.md5(data).hexdigest().lower()
+                data, ctype = self._chat_emoji_fix_data(data, ctype)
+                try:
+                    md5_path = os.path.join(disk_dir, "emoji_md5_%s.bin" % md5p)
+                    if not (os.path.isfile(md5_path) and os.path.getsize(md5_path) == len(data)):
+                        tmp = md5_path + ".tmp.%d" % os.getpid()
                         with open(tmp, "wb") as fh:
                             fh.write(data)
-                        os.replace(tmp, disk)
-                    except Exception:  # noqa: BLE001
-                        pass
-                # 微信表情 CDN 常返回 application/octet-stream；按文件头修正 MIME，
-                # 否则浏览器可能把 GIF 当静态/不播放。
-                if data[:6] in (b"GIF87a", b"GIF89a"):
-                    ctype = "image/gif"
-                    # 把 NETSCAPE2.0 的 loop count 固定为 0（无限循环）
-                    pos = data.find(b"NETSCAPE2.0")
-                    if pos >= 0 and pos + 15 <= len(data) and data[pos + 11:pos + 13] == b"\x03\x01":
-                        ba = bytearray(data)
-                        ba[pos + 13] = 0
-                        ba[pos + 14] = 0
-                        data = bytes(ba)
-                elif data[:8] == b"\x89PNG\r\n\x1a\n":
-                    ctype = "image/png"
-                elif data[:3] == b"\xff\xd8\xff":
-                    ctype = "image/jpeg"
-                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-                    ctype = "image/webp"
-                elif not ctype.startswith("image/"):
-                    ctype = "image/jpeg"
+                        os.replace(tmp, md5_path)
+                except Exception:  # noqa: BLE001
+                    pass
+                cache[md5p] = (data, ctype)
                 cache[str(mid)] = (data, ctype)
-            return Response(content=data, media_type=ctype or "image/jpeg",
-                            headers={"Cache-Control": "public, max-age=86400"})
+            else:
+                data, ctype = self._chat_emoji_fix_data(data, ctype)
+            return Response(content=data, media_type=ctype or "image/gif",
+                            headers={"Cache-Control": "public, max-age=86400",
+                                     "X-Emoji-MD5": md5p})
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 表情代理失败 msgId={msgId}: {error!r}")
             try:
