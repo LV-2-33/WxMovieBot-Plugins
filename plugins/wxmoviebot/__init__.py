@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.23"
+    plugin_version = "3.23.24"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9306,9 +9306,28 @@ class WxMovieBot(_PluginBase):
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = resp.read(16 * 1024 * 1024 + 1)
-                    ctype = str(resp.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+                    ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
                     if len(data) > 16 * 1024 * 1024:
                         return Response(status_code=413)
+                # 微信表情 CDN 常返回 application/octet-stream；按文件头修正 MIME，
+                # 否则浏览器可能把 GIF 当静态/不播放。
+                if data[:6] in (b"GIF87a", b"GIF89a"):
+                    ctype = "image/gif"
+                    # 把 NETSCAPE2.0 的 loop count 固定为 0（无限循环）
+                    pos = data.find(b"NETSCAPE2.0")
+                    if pos >= 0 and pos + 15 <= len(data) and data[pos + 11:pos + 13] == b"\x03\x01":
+                        ba = bytearray(data)
+                        ba[pos + 13] = 0
+                        ba[pos + 14] = 0
+                        data = bytes(ba)
+                elif data[:8] == b"\x89PNG\r\n\x1a\n":
+                    ctype = "image/png"
+                elif data[:3] == b"\xff\xd8\xff":
+                    ctype = "image/jpeg"
+                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    ctype = "image/webp"
+                elif not ctype.startswith("image/"):
+                    ctype = "image/jpeg"
                 cache[str(mid)] = (data, ctype)
             return Response(content=data, media_type=ctype or "image/jpeg",
                             headers={"Cache-Control": "public, max-age=86400"})
