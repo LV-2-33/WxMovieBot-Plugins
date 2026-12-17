@@ -432,6 +432,9 @@
       <button type="button" class="wxchat-context-item" @click="copyMessage(actionMenu.item)">
         <v-icon size="16" icon="mdi-content-copy" /><span>复制文本</span>
       </button>
+      <button type="button" class="wxchat-context-item" @click="copyMsgId(actionMenu.item)">
+        <v-icon size="16" icon="mdi-identifier" /><span>复制 msgId</span>
+      </button>
     </div>
 
     <!-- 发送者资料 -->
@@ -2359,6 +2362,16 @@ async function copyText(text) {
 function copyMessage(item) {
   const value = item?.readable || item?.backendText || item?.content || ''
   closeMessageMenu()
+  copyText(value)
+}
+
+function copyMsgId(item) {
+  const value = String(item?.msgId ?? '').trim()
+  closeMessageMenu()
+  if (!value) {
+    showToast('该消息没有 msgId', 'error')
+    return
+  }
   copyText(value)
 }
 
