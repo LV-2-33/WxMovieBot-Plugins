@@ -2884,7 +2884,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.18.1"
+    plugin_version = "3.18.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8469,6 +8469,57 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        # 模块 history 已把群消息前缀换成「群昵称」，拿不到 wxid；再查一次原始 message 行，
+        # 从 "wxid_xxx:正文" 取回发送者 wxid，供头像资料显示与精确 @ 使用。
+        if target.endswith("@chatroom"):
+            need_ids = []
+            for m in adapted:
+                if str(m.get("sender") or "") or not str(m.get("isSend")).lower() in ("false", "0"):
+                    if str(m.get("isSend")).lower() in ("false", "0") and not m.get("sender"):
+                        mid = str(m.get("msgId") or "")
+                        if mid.isdigit():
+                            need_ids.append(int(mid))
+                elif not m.get("sender") and str(m.get("isSend")).lower() in ("false", "0"):
+                    mid = str(m.get("msgId") or "")
+                    if mid.isdigit():
+                        need_ids.append(int(mid))
+            if need_ids:
+                raw_sql = (
+                    "SELECT msgId, content FROM message WHERE talker='"
+                    + target.replace("'", "''") + "' AND msgId IN ("
+                    + ",".join(str(x) for x in sorted(set(need_ids))[:500])
+                    + ") LIMIT 500")
+                try:
+                    resp = self.run_sql_sync(raw_sql, wait=4) or {}
+                    result = resp.get("result") if isinstance(resp, dict) else None
+                    rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                    senders: Dict[int, str] = {}
+                    for row in rows or []:
+                        if not isinstance(row, (list, tuple)) or len(row) < 2:
+                            continue
+                        try:
+                            rid = int(str(row[0]))
+                        except (TypeError, ValueError):
+                            continue
+                        hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", str(row[1] or ""))
+                        if hit:
+                            senders[rid] = hit.group(1)
+                    names_map: Dict[str, Any] = {}
+                    hit_names = (getattr(self, "_roomnames", None) or {}).get(target) or {}
+                    if isinstance(hit_names, dict) and isinstance(hit_names.get("names"), dict):
+                        names_map = hit_names["names"]
+                    for m in adapted:
+                        try:
+                            mid = int(str(m.get("msgId") or "0"))
+                        except (TypeError, ValueError):
+                            continue
+                        wxid = senders.get(mid)
+                        if wxid and not m.get("sender"):
+                            m["sender"] = wxid
+                            if names_map.get(wxid):
+                                m["senderName"] = str(names_map[wxid])
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(f"{self.plugin_name} 查询群消息发送者 wxid 失败：{error!r}")
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 
