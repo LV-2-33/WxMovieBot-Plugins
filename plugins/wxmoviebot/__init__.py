@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.22.5"
+    plugin_version = "3.22.6"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8643,6 +8643,20 @@ class WxMovieBot(_PluginBase):
         # 这里回查原始 message XML 的 <refermsg>，提取真实的引用文字/图片/卡片标题与源消息 id。
         quote_items = [m for m in adapted if m.get("kind") == "quote" or (m.get("quoted") or "") or "（引用：" in str(m.get("content") or "")]
         if quote_items:
+            _quote_cache = getattr(self, "_chat_quote_cache", None)
+            if not isinstance(_quote_cache, dict):
+                _quote_cache = {}
+                self._chat_quote_cache = _quote_cache
+            _pending_quotes = []
+            for _qm in quote_items:
+                _qmid = str(_qm.get("msgId") or "")
+                _qinfo = _quote_cache.get(_qmid)
+                if isinstance(_qinfo, dict):
+                    _qm.update(_qinfo)
+                else:
+                    _pending_quotes.append(_qm)
+            quote_items = _pending_quotes
+        if quote_items:
             try:
                 qids = []
                 for m in quote_items:
@@ -8736,24 +8750,37 @@ class WxMovieBot(_PluginBase):
                         q_mid = local.get("msgId") or 0
                         m["quoted_room"] = q_room
                         m["quoted_msg_id"] = q_mid
+                        _quote_cache[str(mid)] = {
+                            "quoted": m.get("quoted"),
+                            "quoted_kind": info["kind"],
+                            "quoted_room": q_room,
+                            "quoted_msg_id": q_mid,
+                        }
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 解析引用原始消息失败：{error!r}")
         # 私聊：模块历史里的 senderName 常常是 cached_room_name 兜底成 wxid；
         # 用 rcontact 的真实微信昵称（其次备注）覆盖，避免头像后显示 wxid_xxx。
         if not target.endswith("@chatroom"):
             try:
-                safe_room = target.replace("'", "''")
-                nsql = ("SELECT nickname, conRemark FROM rcontact WHERE username='"
-                        + safe_room + "' LIMIT 1")
-                nresp = self.run_sql_sync(nsql, wait=2) or {}
-                nresult = nresp.get("result") if isinstance(nresp, dict) else None
-                nrows = (nresult or {}).get("rows") if isinstance(nresult, dict) else None
-                display_name = ""
-                if nrows and isinstance(nrows[0], (list, tuple)) and nrows[0]:
-                    row = list(nrows[0]) + ["", ""]
-                    display_name = str(row[0] or row[1] or "").strip()
+                _name_cache = getattr(self, "_chat_contact_name_cache", None)
+                if not isinstance(_name_cache, dict):
+                    _name_cache = {}
+                    self._chat_contact_name_cache = _name_cache
+                display_name = str(_name_cache.get(target) or "").strip()
                 if not display_name:
-                    display_name = str(self.cached_room_name(target) or "").strip()
+                    safe_room = target.replace("'", "''")
+                    nsql = ("SELECT nickname, conRemark FROM rcontact WHERE username='"
+                            + safe_room + "' LIMIT 1")
+                    nresp = self.run_sql_sync(nsql, wait=2) or {}
+                    nresult = nresp.get("result") if isinstance(nresp, dict) else None
+                    nrows = (nresult or {}).get("rows") if isinstance(nresult, dict) else None
+                    if nrows and isinstance(nrows[0], (list, tuple)) and nrows[0]:
+                        row = list(nrows[0]) + ["", ""]
+                        display_name = str(row[0] or row[1] or "").strip()
+                    if not display_name:
+                        display_name = str(self.cached_room_name(target) or "").strip()
+                    if display_name and not display_name.startswith("wxid_"):
+                        _name_cache[target] = display_name
                 if display_name and not display_name.startswith("wxid_"):
                     for m in adapted:
                         if not _chat_as_bool(m.get("isSend")):

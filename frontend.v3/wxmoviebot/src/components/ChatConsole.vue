@@ -168,6 +168,11 @@
               <span class="wxchat-inline-error-text">{{ messagesError }}</span>
               <button type="button" class="wxchat-mini-btn" @click="loadMessages()">重试</button>
             </div>
+            <div v-if="messages.length" class="wxchat-load-older">
+              <span v-if="loadingOlder"><v-icon size="14" icon="mdi-loading" class="wxchat-spin" /> 正在加载更早消息…</span>
+              <button v-else-if="hasMoreMessages" type="button" class="wxchat-load-older-btn" @click="loadOlderMessages">加载更早消息</button>
+              <span v-else class="wxchat-load-older-end">已到最早消息</span>
+            </div>
             <template v-for="item in renderedMessages" :key="item.uid">
               <div v-if="item.showDivider" class="wxchat-time-divider"><span>{{ item.dividerLabel }}</span></div>
 
@@ -563,6 +568,11 @@ const talkerInput = ref('')
 const messages = ref([])
 const messagesLoading = ref(false)
 const messagesError = ref('')
+const hasMoreMessages = ref(true)
+const loadingOlder = ref(false)
+const olderError = ref('')
+const roomMessageCache = new Map()
+const MESSAGE_PAGE_SIZE = 100
 const failedImages = reactive(new Set())
 const failedAvatars = reactive(new Set())
 const avatarUrls = reactive({})
@@ -1365,7 +1375,7 @@ async function loadMessages(options = {}) {
   messagesError.value = ''
   if (forceBottom) atBottom.value = true
   try {
-    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_messages?room=${encodeURIComponent(roomId)}&limit=100`)
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_messages?room=${encodeURIComponent(roomId)}&limit=${MESSAGE_PAGE_SIZE}`)
     if (seq !== msgSeq || activeRoomId.value !== roomId) return
     const payload = unwrapData(res)
     let list = []
@@ -1384,6 +1394,8 @@ async function loadMessages(options = {}) {
       return a._order - b._order
     })
     messages.value = normalized
+    hasMoreMessages.value = normalized.length >= MESSAGE_PAGE_SIZE
+    roomMessageCache.set(roomId, { messages: [...normalized], hasMore: hasMoreMessages.value, ts: Date.now() })
     failedImages.clear()
     for (const key of Array.from(failedAvatars)) {
       if (key.startsWith('av:')) failedAvatars.delete(key)
@@ -1403,6 +1415,53 @@ async function loadMessages(options = {}) {
     messagesError.value = `聊天记录加载失败：${errMessage(e)}`
   } finally {
     if (seq === msgSeq) messagesLoading.value = false
+  }
+}
+
+async function loadOlderMessages() {
+  if (loadingOlder.value || messagesLoading.value || !hasMoreMessages.value) return
+  const roomId = activeRoomId.value
+  if (!roomId || !hasApiGet.value) return
+  loadingOlder.value = true
+  olderError.value = ''
+  const el = messageListRef.value
+  const oldHeight = el ? el.scrollHeight : 0
+  const oldTop = el ? el.scrollTop : 0
+  try {
+    const offset = messages.value.length
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_messages?room=${encodeURIComponent(roomId)}&limit=${MESSAGE_PAGE_SIZE}&offset=${offset}`)
+    if (activeRoomId.value !== roomId) return
+    const payload = unwrapData(res)
+    let list = []
+    if (Array.isArray(payload)) list = payload
+    else if (payload && Array.isArray(payload.messages)) list = payload.messages
+    const normalized = list.map((raw, i) => normalizeMessage(raw, i))
+    const seen = new Set(messages.value.map((m) => m.msgId ? String(m.msgId) : `${m.ts}|${m.content}`))
+    const older = normalized.filter((m) => !seen.has(m.msgId ? String(m.msgId) : `${m.ts}|${m.content}`))
+    if (!list.length || !older.length) {
+      hasMoreMessages.value = false
+      return
+    }
+    const merged = [...older, ...messages.value].sort((a, b) => {
+      if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts
+      if (a.ts && !b.ts) return -1
+      if (!a.ts && b.ts) return 1
+      return (a._order || 0) - (b._order || 0)
+    })
+    messages.value = merged
+    if (list.length < MESSAGE_PAGE_SIZE) hasMoreMessages.value = false
+    roomMessageCache.set(roomId, { messages: [...merged], hasMore: hasMoreMessages.value, ts: Date.now() })
+    await nextTick()
+    if (messageListRef.value) {
+      messageListRef.value.scrollTop = oldTop + (messageListRef.value.scrollHeight - oldHeight)
+    }
+    hydrateMedia(roomId, older)
+    hydrateAvatars(roomId, older)
+    hydrateQuotedMedia(roomId, older)
+  } catch (e) {
+    olderError.value = `加载更早消息失败：${errMessage(e)}`
+  } finally {
+    loadingOlder.value = false
   }
 }
 
@@ -1466,7 +1525,7 @@ async function downloadFile(item) {
 }
 
 async function pollNewMessages() {
-  if (pollBusy || messagesLoading.value || sending.value || uploading.value) return
+  if (pollBusy || messagesLoading.value || loadingOlder.value || sending.value || uploading.value) return
   if (typeof document !== 'undefined' && document.hidden) return
   const roomId = activeRoomId.value
   if (!roomId || !hasApiGet.value) return
@@ -1491,6 +1550,7 @@ async function pollNewMessages() {
       return (a._order || 0) - (b._order || 0)
     })
     messages.value = merged
+    roomMessageCache.set(roomId, { messages: [...merged], hasMore: hasMoreMessages.value, ts: Date.now() })
     await nextTick()
     if (atBottom.value) await scrollToBottom(false)
     hydrateMedia(roomId, fresh)
@@ -1616,13 +1676,32 @@ async function refreshAll() {
 watch(activeRoomId, (id) => {
   msgSeq++
   failedImages.clear()
-  messages.value = []
   messagesError.value = ''
+  olderError.value = ''
   messagesLoading.value = false
   sendError.value = ''
   lightboxUrl.value = ''
   atBottom.value = true
-  if (id) loadMessages({ forceBottom: true })
+  if (!id) {
+    messages.value = []
+    hasMoreMessages.value = true
+    return
+  }
+  const cached = roomMessageCache.get(id)
+  if (cached && Array.isArray(cached.messages) && cached.messages.length) {
+    // 先秒开已缓存会话，再静默刷新最新一页
+    messages.value = cached.messages
+    hasMoreMessages.value = Boolean(cached.hasMore)
+    nextTick(() => scrollToBottom(false))
+    hydrateMedia(id, cached.messages)
+    hydrateAvatars(id, cached.messages)
+    hydrateQuotedMedia(id, cached.messages)
+    loadMessages({ silent: true, forceBottom: false })
+  } else {
+    messages.value = []
+    hasMoreMessages.value = true
+    loadMessages({ forceBottom: true })
+  }
 })
 
 function selectRoom(room) {
@@ -1666,6 +1745,9 @@ function onMessagesScroll() {
   const el = messageListRef.value
   if (!el) return
   atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  if (el.scrollTop < 70 && hasMoreMessages.value && !loadingOlder.value && messages.value.length) {
+    loadOlderMessages()
+  }
 }
 
 async function scrollToBottom(smooth = false) {
@@ -2991,7 +3073,7 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   max-height: 260px;
   width: auto;
   height: auto;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: 10px;
   background: var(--p115-bg-inset);
 }
@@ -3832,4 +3914,9 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   width: auto;
   height: auto;
 }
+
+.wxchat-load-older { display: flex; justify-content: center; padding: 4px 0 8px; font-size: 0.7rem; color: var(--p115-text-tertiary); }
+.wxchat-load-older-btn { appearance: none; border: 1px solid var(--p115-border-hairline); background: var(--p115-bg-inset); color: var(--p115-text-secondary); border-radius: 999px; padding: 3px 10px; font: inherit; cursor: pointer; }
+.wxchat-load-older-btn:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+.wxchat-load-older-end { opacity: 0.7; }
 </style>
