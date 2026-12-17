@@ -572,7 +572,8 @@ const mediaFailed = reactive(new Set())
 const fileLoading = reactive(new Set())
 let pollTimer = null
 let pollBusy = false
-let pollRoomsTick = 0
+let roomsTimer = null
+let roomsPollBusy = false
 const recallingUid = ref('')
 let msgSeq = 0
 
@@ -1495,8 +1496,7 @@ async function pollNewMessages() {
     hydrateMedia(roomId, fresh)
     hydrateAvatars(roomId, fresh)
     hydrateQuotedMedia(roomId, fresh)
-    pollRoomsTick += 1
-    if (pollRoomsTick % 4 === 0) loadRooms(true)
+    pollRooms()
   } catch (e) {
     console.warn('poll new messages failed', e)
   } finally {
@@ -1507,6 +1507,24 @@ async function pollNewMessages() {
 function startMessagePolling() {
   if (pollTimer) return
   pollTimer = setInterval(pollNewMessages, 3000)
+}
+
+async function pollRooms() {
+  if (roomsPollBusy || roomsLoading.value) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  roomsPollBusy = true
+  try {
+    await loadRooms(true)
+  } catch (e) {
+    console.warn('poll rooms failed', e)
+  } finally {
+    roomsPollBusy = false
+  }
+}
+
+function startRoomsPolling() {
+  if (roomsTimer) return
+  roomsTimer = setInterval(pollRooms, 3000)
 }
 
 async function hydrateAvatars(roomId, list) {
@@ -2188,6 +2206,7 @@ async function submitForward() {
 onMounted(() => {
   loadRooms()
   startMessagePolling()
+  startRoomsPolling()
 })
 
 onBeforeUnmount(() => {
@@ -2198,6 +2217,10 @@ onBeforeUnmount(() => {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (roomsTimer) {
+    clearInterval(roomsTimer)
+    roomsTimer = null
   }
   if (toastTimer) clearTimeout(toastTimer)
   msgSeq++
