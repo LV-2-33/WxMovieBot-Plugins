@@ -956,6 +956,33 @@ function detectKind(m) {
   return ['text', '文本']
 }
 
+const WECHAT_EMOJI = {
+  '微笑': '😊', '撇嘴': '😒', '色': '😍', '发呆': '😳', '得意': '😎', '流泪': '😭', '害羞': '😳',
+  '闭嘴': '😶', '睡': '😴', '大哭': '😭', '尴尬': '😅', '发怒': '😡', '调皮': '😜', '呲牙': '😁',
+  '惊讶': '😲', '难过': '😞', '酷': '😎', '冷汗': '😰', '抓狂': '😱', '吐': '🤮', '偷笑': '🤭',
+  '愉快': '😄', '白眼': '🙄', '傲慢': '😤', '饥饿': '😋', '困': '😪', '惊恐': '😨', '流汗': '😓',
+  '憨笑': '😄', '悠闲': '😌', '奋斗': '😤', '咒骂': '🤬', '疑问': '❓', '嘘': '🤫', '晕': '😵',
+  '折磨': '😖', '衰': '😩', '骷髅': '☠️', '敲打': '👊', '再见': '👋', '擦汗': '😓', '抠鼻': '👃',
+  '鼓掌': '👏', '糗大了': '😅', '坏笑': '😏', '左哼哼': '😤', '右哼哼': '😤', '哈欠': '🥱',
+  '鄙视': '😒', '委屈': '🥺', '快哭了': '😢', '阴险': '😈', '亲亲': '😘', '吓': '😱', '可怜': '🥺',
+  '菜刀': '🔪', '西瓜': '🍉', '啤酒': '🍺', '篮球': '🏀', '乒乓': '🏓', '咖啡': '☕', '饭': '🍚',
+  '猪头': '🐷', '玫瑰': '🌹', '凋谢': '🥀', '嘴唇': '👄', '爱心': '❤️', '心碎': '💔', '蛋糕': '🎂',
+  '闪电': '⚡', '炸弹': '💣', '刀': '🔪', '足球': '⚽', '瓢虫': '🐞', '便便': '💩', '月亮': '🌙',
+  '太阳': '☀️', '礼物': '🎁', '拥抱': '🤗', '强': '👍', '弱': '👎', '握手': '🤝', '胜利': '✌️',
+  '抱拳': '🙏', '勾引': '👉', '拳头': '👊', '差劲': '👎', '爱你': '😘', 'NO': '🙅', 'OK': '👌',
+  '爱情': '💑', '飞吻': '😘', '跳跳': '🕺', '发抖': '🥶', '怄火': '😤', '转圈': '💫', '磕头': '🙇',
+  '回头': '🔙', '投降': '🏳️', '激动': '🤩', '乱舞': '💃', '献吻': '😘', '左太极': '☯️', '右太极': '☯️',
+  '嘿哈': '😄', '捂脸': '🤦', '奸笑': '😏', '机智': '🧐', '皱眉': '😣', '耶': '✌️', '吃瓜': '🍉',
+  '加油': '💪', '汗': '😓', '天啊': '😱', 'Emm': '🤔', '社会社会': '😎', '旺柴': '🐶', '好的': '👌',
+  '打脸': '🤕', '哇': '😮', '666': '👍', '让我看看': '👀', '叹气': '😮‍💨', '苦涩': '😭', '裂开': '🤯',
+}
+
+function replaceWechatEmoji(text) {
+  const raw = String(text || '')
+  if (!raw || raw.indexOf('[') < 0) return raw
+  return raw.replace(/\[([^\[\]\n]{1,8})\]/g, (whole, name) => WECHAT_EMOJI[name] || whole)
+}
+
 function describeMessage(m) {
   const [kind, typeLabel] = detectKind(m)
   const content = m.content || ''
@@ -1062,11 +1089,11 @@ function describeMessage(m) {
   return {
     kind,
     typeLabel,
-    readable: clipText(readable, 4000),
-    title,
-    subtitle,
-    quoted,
-    mediaText,
+    readable: replaceWechatEmoji(clipText(readable, 4000)),
+    title: replaceWechatEmoji(title),
+    subtitle: replaceWechatEmoji(subtitle),
+    quoted: replaceWechatEmoji(quoted),
+    mediaText: replaceWechatEmoji(mediaText),
     previewUrl,
     duration,
   }
@@ -1093,7 +1120,7 @@ function previewText(raw) {
     if (kind === 'system') return '[系统消息]'
     return '[卡片消息]'
   }
-  return clipText(s.replace(/\s+/g, ' ').trim(), 140)
+  return clipText(replaceWechatEmoji(s.replace(/\s+/g, ' ').trim()), 140)
 }
 
 function isGroupRoom(room) {
