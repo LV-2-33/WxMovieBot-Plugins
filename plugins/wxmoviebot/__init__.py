@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.17"
+    plugin_version = "3.23.18"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8124,7 +8124,7 @@ class WxMovieBot(_PluginBase):
             {"path": "/chat_media", "endpoint": self.api_chat_media,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
             {"path": "/chat_emoji", "endpoint": self.api_chat_emoji,
-             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：代理加载自定义表情图片"},
+             "methods": ["GET"], "auth": "apikey", "summary": "聊天控制台：代理加载自定义表情图片"},
             {"path": "/chat_video", "endpoint": self.api_chat_video,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：获取视频可播放文件"},
             {"path": "/chat_file", "endpoint": self.api_chat_file,
@@ -9258,8 +9258,15 @@ class WxMovieBot(_PluginBase):
 
     def _chat_emoji_proxy_url(self, room: str, msg_id: Any) -> str:
         from urllib.parse import quote as _quote
-        return ("/api/v1/plugin/WxMovieBot/chat_emoji?room=" + _quote(str(room or ""), safe="")
-                + "&msgId=" + str(msg_id))
+        url = ("/api/v1/plugin/WxMovieBot/chat_emoji?room=" + _quote(str(room or ""), safe="")
+               + "&msgId=" + str(msg_id))
+        try:
+            token, _port = self._host_credential()
+            if token:
+                url += "&apikey=" + _quote(str(token), safe="")
+        except Exception:  # noqa: BLE001
+            pass
+        return url
 
     def _chat_emoji_remote_url(self, msg_id: Any) -> str:
         cache = getattr(self, "_chat_emoji_cache", None)
