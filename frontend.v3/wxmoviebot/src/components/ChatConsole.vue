@@ -977,17 +977,10 @@ const WECHAT_EMOJI = {
   '打脸': '🤕', '哇': '😮', '666': '👍', '让我看看': '👀', '叹气': '😮‍💨', '苦涩': '😭', '裂开': '🤯',
 }
 
-const WECHAT_EMOJI_RESERVED = new Set(['图片', '视频', '语音', '文件', '链接', '引用', '表情', '动画表情', '卡片消息', '系统消息', '文本', '其他'])
-
 function replaceWechatEmoji(text) {
   const raw = String(text || '')
   if (!raw || raw.indexOf('[') < 0) return raw
-  return raw.replace(/\[([^\[\]\n]{1,16})\]/g, (whole, name) => {
-    if (WECHAT_EMOJI[name]) return WECHAT_EMOJI[name]
-    if (WECHAT_EMOJI_RESERVED.has(name)) return whole
-    // 微信里还有未收录的旧表情/自定义表情名：统一用通用表情占位，不把 [xxx] 原样显示
-    return '🙂'
-  })
+  return raw.replace(/\[([^\[\]\n]{1,16})\]/g, (whole, name) => WECHAT_EMOJI[name] || whole)
 }
 
 function describeMessage(m) {
