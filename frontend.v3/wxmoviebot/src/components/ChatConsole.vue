@@ -2028,33 +2028,68 @@ async function sendMessage() {
   uploading.value = Boolean(att)
   sendError.value = ''
   try {
-    let payload
     if (att) {
+      // 先发附件；如果输入框同时有文字，附件成功后再单独发一条文字
       const url = await uploadAttachment(att.file, att.name)
-      payload = { talker: roomId, kind: att.kind, content: url, name: att.name, fileName: att.name }
+      const payload = { talker: roomId, kind: att.kind, content: url, name: att.name, fileName: att.name }
       if (att.kind === 'image') payload.image = url
+      const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
+      checkStatus(res)
+      emit('send', payload)
+      clearAttachment()
+
+      if (val) {
+        const textPayload = { talker: roomId, kind: 'text', content: val }
+        let textOk = false
+        let textErr = ''
+        try {
+          const textRes = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, textPayload)
+          checkStatus(textRes)
+          emit('send', textPayload)
+          textOk = true
+        } catch (e) {
+          textErr = errMessage(e)
+        }
+        if (textOk) {
+          sendContent.value = ''
+          showToast('图片/文件和文字已发送', 'success')
+        } else {
+          // 附件已经发出，保留文字让用户重试
+          sendError.value = `图片/文件已发送，文字发送失败：${textErr}`
+          showToast(sendError.value, 'error')
+          await loadMessages({ silent: true })
+          loadRooms(true)
+          return
+        }
+      } else {
+        sendContent.value = ''
+        showToast('文件已提交发送', 'success')
+      }
     } else if (replyQuote.value) {
       const q = replyQuote.value
-      payload = {
+      const payload = {
         talker: roomId,
         kind: 'text',
         content: val,
         quote: { msgId: q.msgId, sender: q.sender, name: q.name, content: q.content },
       }
+      const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
+      checkStatus(res)
+      emit('send', payload)
+      sendContent.value = ''
+      replyQuote.value = null
+      showToast('引用回复已发送', 'success')
     } else {
       const kind = inferUrlKind(val)
-      payload = { talker: roomId, kind, content: val }
+      const payload = { talker: roomId, kind, content: val }
       if (kind === 'image') payload.image = val
       if (kind !== 'text') payload.url = val
+      const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
+      checkStatus(res)
+      emit('send', payload)
+      sendContent.value = ''
+      showToast(payload.kind === 'text' ? '消息已发送' : `已按 ${payload.kind} 发送 URL`, 'success')
     }
-    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, payload)
-    checkStatus(res)
-    emit('send', payload)
-    const quoted = Boolean(replyQuote.value && !att)
-    sendContent.value = ''
-    clearAttachment()
-    if (quoted) replyQuote.value = null
-    showToast(att ? '文件已提交发送' : (quoted ? '引用回复已发送' : (payload.kind === 'text' ? '消息已发送' : `已按 ${payload.kind} 发送 URL`)), 'success')
     await loadMessages({ silent: true })
     loadRooms(true)
   } catch (e) {
