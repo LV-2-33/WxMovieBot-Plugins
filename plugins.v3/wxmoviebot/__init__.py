@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.22.6"
+    plugin_version = "3.22.7"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4540,15 +4540,21 @@ class WxMovieBot(_PluginBase):
         return "\n".join(lines)
 
     def wants_speak_stats(cls, text: str) -> bool:
-        body = str(text or "")
+        """只对明确的「发言排行/统计」请求触发，避免「消息/条」等普通聊天误命中。"""
+        body = str(text or "").strip()
+        if not body:
+            return False
         if any(w in body for w in cls._STATS_HINTS):
             return True
-        # 「谁发言超过 1000 条」「发言多少条」这类也算
-        if any(w in body for w in ("发言", "说话", "说过话", "消息", "发过", "潜水")) and any(
-                w in body for w in ("谁", "多少", "几条", "条", "排行", "统计", "最多", "超过",
-                                    "排名", "没发", "没说过", "从没", "零", "0条", "一条都")):
-            return True
-        return False
+        # 明确的统计句式；不再用裸「消息 + 谁/条/多少」做宽泛匹配
+        patterns = (
+            r"谁(?:最)?(?:发言|说话|话多|消息多|活跃)",
+            r"发言(?:数量|条数|次数|多少|几条|排行|排名|统计|最多|超过)",
+            r"(?:发言|说话|消息).{0,8}(?:排行|排名|统计|最多|谁最|超过\s*\d+)",
+            r"(?:统计|排行|排名).{0,8}(?:发言|说话|消息)",
+            r"活跃度",
+        )
+        return any(re.search(p, body, re.I) for p in patterns)
 
     def fetch_stats_sync(self, talker: str, days: int = 30, top: int = 10,
                          wait: int = 10) -> Dict[str, Any]:
@@ -5858,6 +5864,7 @@ class WxMovieBot(_PluginBase):
             if _ans:
                 return _ans
         if self.wants_speak_stats(content):
+            logger.info(f"{self.plugin_name} STATS 触发：content={content[:80]!r}")
             # 「全部/所有/历史」= 不限时间（但**仍然只统计当前群**，SQL 里带 talker 条件）
             stat_days = self.period_summary_days(content)
             if not stat_days and any(w in content for w in ("全部", "所有", "历史", "一直以来", "开群以来")):
