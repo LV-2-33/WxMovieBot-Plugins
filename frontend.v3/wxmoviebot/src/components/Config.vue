@@ -53,7 +53,7 @@
                 <v-icon size="16" :icon="cat.icon" />
               </span>
               <span class="p115-nav-label">{{ cat.label }}</span>
-              <span class="p115-nav-badge p115-tabular" :class="{ 'p115-nav-badge--live': cat.key === 'chat_console' }">{{ cat.key === 'chat_console' ? '实时' : countCategory(cat) }}</span>
+              <span class="p115-nav-badge p115-tabular">{{ countCategory(cat) }}</span>
             </button>
           </nav>
           <div class="p115-mobile-catbar">
@@ -61,7 +61,7 @@
           </div>
         </aside>
 
-        <main ref="contentPaneRef" class="p115-config-stage" :class="{ 'p115-config-stage--chat': isChatConsole }">
+        <main ref="contentPaneRef" class="p115-config-stage">
           <div v-if="message.text" class="p115-callout mb-4" :class="`p115-callout--${message.type === 'success' ? 'success' : message.type === 'error' ? 'error' : message.type === 'warning' ? 'warn' : 'info'}`">
             <v-icon size="18" :color="message.type === 'error' ? 'error' : message.type === 'success' ? 'success' : 'info'"
                     :icon="message.type === 'success' ? 'mdi-check-circle-outline' : 'mdi-information-outline'" class="mt-0.5 flex-shrink-0" />
@@ -69,9 +69,8 @@
             <button type="button" class="p115-btn p115-btn--ghost p115-btn--icon" @click="message.text = ''"><v-icon size="16" icon="mdi-close" /></button>
           </div>
           <v-skeleton-loader v-if="loading" type="article, actions" class="bg-transparent" />
-          <div v-else class="p115-stage-inner" :class="{ 'p115-stage-inner--chat': isChatConsole }">
-            <ChatConsole v-if="isChatConsole" :api="api" />
-            <div v-if="!isChatConsole && visibleGroups.length === 0" class="p115-settings-section">
+          <div v-else class="p115-stage-inner">
+            <div v-if="visibleGroups.length === 0" class="p115-settings-section">
               <div class="p115-bezel"><div class="p115-bezel-core p115-settings-padded">没有匹配的配置项</div></div>
             </div>
             <div v-for="group in visibleGroups" :key="group.id" :id="'group-' + group.id" class="p115-section-stack">
@@ -202,7 +201,6 @@ import { useThemeAdapter } from './composables/useThemeAdapter.js'
 import AppleSettingsGroup from './ui/AppleSettingsGroup.vue'
 import AppleSettingsRow from './ui/AppleSettingsRow.vue'
 import AppleSegmentedControl from './ui/AppleSegmentedControl.vue'
-import ChatConsole from './ChatConsole.vue'
 import '../styles/apple-theme.css'
 
 const props = defineProps({
@@ -226,7 +224,6 @@ const ignoreList = ref([])
 const ignoreLoading = ref(false)
 const fixedQa = ref({ custom: [], voiceCustom: [], builtin: [] })
 const fixedQaLoading = ref(false)
-const isChatConsole = computed(() => mainCategory.value === 'chat_console' && !searchQuery.value.trim())
 
 const fieldGroups = computed(() => {
   const out = []

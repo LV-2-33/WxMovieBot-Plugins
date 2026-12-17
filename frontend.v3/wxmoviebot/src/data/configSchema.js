@@ -175,13 +175,6 @@ export const categories = [
     ]
   },
   {
-    "key": "chat_console",
-    "label": "聊天",
-    "icon": "mdi-wechat",
-    "color": "#22c55e",
-    "groups": []
-  },
-  {
     "key": "permission",
     "label": "权限与忽略",
     "icon": "mdi-shield-account-outline",

@@ -173,9 +173,15 @@
               </div>
 
               <div v-else class="wxchat-msg" :class="item.isSend ? 'wxchat-msg--self' : 'wxchat-msg--other'">
-                <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(item.senderLabel, item.sender)">
+                <button
+                  type="button"
+                  class="wxchat-avatar wxchat-avatar--sm wxchat-avatar-btn"
+                  :style="avatarStyle(item.senderLabel, item.sender)"
+                  :title="`查看 ${item.senderLabel} 资料`"
+                  @click.stop="openSenderProfile(item)"
+                >
                   {{ initialOf(item.senderLabel) }}
-                </span>
+                </button>
                 <div class="wxchat-msg-main">
                   <div class="wxchat-msg-meta">
                     <span class="wxchat-sender">{{ item.senderLabel }}</span>
@@ -192,9 +198,25 @@
                       <v-icon size="12" :icon="recallingUid === item.uid ? 'mdi-loading' : 'mdi-undo-variant'" :class="{ 'wxchat-spin': recallingUid === item.uid }" />
                       <span>撤回</span>
                     </button>
+                    <button
+                      type="button"
+                      class="wxchat-more-btn"
+                      title="消息操作（长按消息也可打开）"
+                      aria-label="消息操作"
+                      @click.stop="openMessageMenu(item, $event)"
+                    >
+                      <v-icon size="15" icon="mdi-dots-horizontal" />
+                    </button>
                   </div>
 
-                  <div class="wxchat-bubble" :class="[`wxchat-bubble--${item.kind}`, { 'wxchat-bubble--own': item.isSend }]">
+                  <div
+                    class="wxchat-bubble"
+                    :class="[`wxchat-bubble--${item.kind}`, { 'wxchat-bubble--own': item.isSend }]"
+                    @contextmenu.prevent="openMessageMenu(item, $event)"
+                    @touchstart.passive="onMessageTouchStart(item, $event)"
+                    @touchend="onMessageTouchEnd"
+                    @touchmove="onMessageTouchEnd"
+                  >
                     <!-- 图片 / 视频预览 -->
                     <template v-if="(item.kind === 'image' || item.kind === 'video') && item.previewUrl && !failedImages.has(item.uid)">
                       <button
@@ -326,6 +348,92 @@
       </div>
     </section>
 
+    <!-- 消息右键/长按操作菜单 -->
+    <div v-if="actionMenu.show" class="wxchat-menu-mask" @click="closeMessageMenu" @contextmenu.prevent="closeMessageMenu"></div>
+    <div
+      v-if="actionMenu.show"
+      class="wxchat-context-menu"
+      :style="{ left: actionMenu.x + 'px', top: actionMenu.y + 'px' }"
+      @click.stop
+    >
+      <button v-if="isVoiceMessage(actionMenu.item)" type="button" class="wxchat-context-item" @click="voiceToMp3(actionMenu.item)">
+        <v-icon size="16" icon="mdi-download" /><span>语音转 MP3（下载）</span>
+      </button>
+      <button type="button" class="wxchat-context-item" @click="openForwardDialog('forwardquote', actionMenu.item)">
+        <v-icon size="16" icon="mdi-format-quote-open-outline" /><span>引用转发</span>
+      </button>
+      <button type="button" class="wxchat-context-item" @click="openForwardDialog('forwardmsg', actionMenu.item)">
+        <v-icon size="16" icon="mdi-forward" /><span>转发消息</span>
+      </button>
+      <button type="button" class="wxchat-context-item" @click="copyMessage(actionMenu.item)">
+        <v-icon size="16" icon="mdi-content-copy" /><span>复制文本</span>
+      </button>
+    </div>
+
+    <!-- 发送者资料 -->
+    <div v-if="profile.show" class="wxchat-modal-mask" @click="profile.show = false">
+      <div class="wxchat-profile-card" @click.stop>
+        <div class="wxchat-profile-head">
+          <span class="wxchat-avatar wxchat-avatar--lg" :style="avatarStyle(profile.name, profile.sender)">{{ initialOf(profile.name) }}</span>
+          <div class="wxchat-profile-title">
+            <div class="wxchat-profile-name">{{ profile.name || '未知用户' }}</div>
+            <div class="wxchat-profile-sub">{{ profile.isSelf ? '我（bot 账号）' : (profile.isGroup ? '群成员' : '聊天对象') }}</div>
+          </div>
+          <button type="button" class="wxchat-modal-close" title="关闭" @click="profile.show = false"><v-icon size="18" icon="mdi-close" /></button>
+        </div>
+        <div class="wxchat-profile-rows">
+          <div class="wxchat-profile-row"><span>wxid</span><code>{{ profile.sender || '（微信未返回）' }}</code></div>
+          <div class="wxchat-profile-row"><span>昵称</span><span>{{ profile.name || '-' }}</span></div>
+          <div class="wxchat-profile-row"><span>微信昵称</span><span>{{ profile.senderName || '-' }}</span></div>
+          <div class="wxchat-profile-row"><span>所在会话</span><span>{{ profile.roomName || profile.roomId }}</span></div>
+          <div class="wxchat-profile-row"><span>会话类型</span><span>{{ profile.isGroup ? '群聊' : '私聊' }}</span></div>
+        </div>
+        <div class="wxchat-profile-actions">
+          <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="!profile.sender" @click="copyText(profile.sender)">复制 wxid</button>
+          <button type="button" class="p115-btn p115-btn--primary p115-btn--sm" @click="profile.show = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 选择转发目标 -->
+    <div v-if="forwardDialog.show" class="wxchat-modal-mask" @click="closeForwardDialog">
+      <div class="wxchat-forward-card" @click.stop>
+        <div class="wxchat-profile-head">
+          <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(forwardDialog.kind === 'forwardquote' ? '引用转发' : '转发', '')">{{ forwardDialog.kind === 'forwardquote' ? '引' : '转' }}</span>
+          <div class="wxchat-profile-title">
+            <div class="wxchat-profile-name">{{ forwardDialog.kind === 'forwardquote' ? '引用转发到…' : '转发消息到…' }}</div>
+            <div class="wxchat-profile-sub">选择会话，或直接输入 wxid / 群 ID</div>
+          </div>
+          <button type="button" class="wxchat-modal-close" title="关闭" @click="closeForwardDialog"><v-icon size="18" icon="mdi-close" /></button>
+        </div>
+        <input v-model="forwardDialog.query" type="text" class="wxchat-search-input wxchat-forward-search" placeholder="搜索会话名称 / ID" />
+        <div class="wxchat-forward-list">
+          <button
+            v-for="room in filteredForwardRooms"
+            :key="room.id"
+            type="button"
+            class="wxchat-forward-room"
+            :class="{ 'wxchat-forward-room--active': forwardDialog.target === room.id }"
+            @click="forwardDialog.target = room.id"
+          >
+            <span class="wxchat-avatar wxchat-avatar--sm" :style="avatarStyle(room.name, room.id)">{{ initialOf(room.name || room.id) }}</span>
+            <span class="wxchat-forward-room-text">
+              <span class="wxchat-forward-room-name">{{ room.name || room.id }}</span>
+              <span class="wxchat-forward-room-id">{{ room.id }}</span>
+            </span>
+          </button>
+          <div v-if="!filteredForwardRooms.length" class="wxchat-list-state">没有匹配会话，可直接在下方输入目标 id</div>
+        </div>
+        <input v-model="forwardDialog.target" type="text" class="wxchat-search-input wxchat-forward-target" placeholder="目标会话 id（wxid_xxx / xxx@chatroom / filehelper）" />
+        <div class="wxchat-profile-actions">
+          <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" @click="closeForwardDialog">取消</button>
+          <button type="button" class="p115-btn p115-btn--primary p115-btn--sm" :disabled="!forwardDialog.target.trim() || forwardDialog._sending" @click="submitForward">
+            <v-icon v-if="forwardDialog._sending" size="14" icon="mdi-loading" class="wxchat-spin" /><span>确认转发</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 图片大图预览 -->
     <div v-if="lightboxUrl" class="wxchat-lightbox" title="点击关闭" @click="lightboxUrl = ''">
       <button type="button" class="wxchat-lightbox-close" title="关闭预览" @click.stop="lightboxUrl = ''">
@@ -379,6 +487,11 @@ const sendError = ref('')
 
 const lightboxUrl = ref('')
 
+const actionMenu = reactive({ show: false, x: 0, y: 0, item: null })
+const profile = reactive({ show: false, name: '', sender: '', senderName: '', roomName: '', roomId: '', isGroup: false, isSelf: false })
+const forwardDialog = reactive({ show: false, kind: '', item: null, target: '', query: '', _sending: false })
+let longPressTimer = null
+
 const toast = reactive({ show: false, text: '', type: 'info' })
 let toastTimer = null
 
@@ -412,21 +525,6 @@ const SEND_KINDS = [
     value: 'filevoice', label: '文件转语音',
     placeholder: '文件卡片 XML、音频本地路径/URL，或源文件消息 msgId',
     hint: '服务端入队 kind=filevoice：把文件/音频转为微信语音发送到当前会话。',
-  },
-  {
-    value: 'voicemp3', label: '语音转MP3',
-    placeholder: '源语音消息的 msgId / msgSvrId（数字），或语音消息 XML',
-    hint: '按 msgId/XML 找到源语音并转为 MP3 文件发送。',
-  },
-  {
-    value: 'forwardquote', label: '转发引用',
-    placeholder: '被引用消息的 msgId / msgSvrId（数字），或消息 XML',
-    hint: '按 msgId/XML 取源消息引用并原样转发到当前会话。',
-  },
-  {
-    value: 'forwardmsg', label: '转发消息',
-    placeholder: '源消息的 msgId / msgSvrId（数字），或消息 XML',
-    hint: '把指定历史消息原样转发到当前会话；不要求先引用。',
   },
 ]
 
@@ -1003,7 +1101,9 @@ const renderedMessages = computed(() => {
       prevTs = ts
       prevDay = day
     }
-    const senderLabel = m.isSend ? (m.senderName || '我') : (m.senderName || m.sender || '对方')
+    const senderLabel = m.isSend
+      ? (m.senderName || '我')
+      : (m.senderName || (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方')))
     return {
       ...m,
       ...view,
@@ -1013,6 +1113,12 @@ const renderedMessages = computed(() => {
       dividerLabel,
     }
   })
+})
+
+const filteredForwardRooms = computed(() => {
+  const q = String(forwardDialog.query || '').trim().toLowerCase()
+  if (!q) return rooms.value.slice(0, 50)
+  return rooms.value.filter((r) => `${r.name || ''} ${r.id || ''}`.toLowerCase().includes(q)).slice(0, 50)
 })
 
 const canSend = computed(() => {
@@ -1345,6 +1451,135 @@ async function recallMessage(item) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 消息操作 / 资料 / 转发                                               */
+/* ------------------------------------------------------------------ */
+function isVoiceMessage(item) {
+  return Boolean(item && (item.kind === 'voice' || Number(item.baseType) === 34 || Number(item.type) === 34))
+}
+
+function openMessageMenu(item, event) {
+  if (!item) return
+  clearTimeout(longPressTimer)
+  longPressTimer = null
+  const vw = window.innerWidth || 1200
+  const vh = window.innerHeight || 800
+  const ev = event || {}
+  const point = ev.touches?.[0] || ev.changedTouches?.[0] || {}
+  const x = Math.min(Math.max(8, Number(ev.clientX ?? point.clientX ?? vw / 2)), vw - 190)
+  const y = Math.min(Math.max(8, Number(ev.clientY ?? point.clientY ?? vh / 2)), vh - 210)
+  actionMenu.item = item
+  actionMenu.x = x
+  actionMenu.y = y
+  actionMenu.show = true
+}
+
+function closeMessageMenu() {
+  actionMenu.show = false
+  actionMenu.item = null
+}
+
+function onMessageTouchStart(item, event) {
+  clearTimeout(longPressTimer)
+  const point = event?.touches?.[0] || {}
+  longPressTimer = setTimeout(() => openMessageMenu(item, { clientX: point.clientX, clientY: point.clientY }), 480)
+}
+
+function onMessageTouchEnd() {
+  clearTimeout(longPressTimer)
+  longPressTimer = null
+}
+
+function openSenderProfile(item) {
+  if (!item) return
+  profile.show = true
+  profile.name = item.senderLabel || item.senderName || ''
+  profile.sender = String(item.sender || '')
+  profile.senderName = String(item.senderName || '')
+  profile.roomName = activeRoom.value?.name || ''
+  profile.roomId = activeRoomId.value
+  profile.isGroup = Boolean(activeRoom.value?.isGroup)
+  profile.isSelf = Boolean(item.isSend)
+}
+
+async function copyText(text) {
+  const value = String(text || '').trim()
+  if (!value) return
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(value)
+    else throw new Error('no clipboard')
+    showToast('已复制', 'success')
+  } catch (e) {
+    showToast('复制失败：浏览器不允许访问剪贴板', 'error')
+  }
+}
+
+function copyMessage(item) {
+  const value = item?.readable || item?.backendText || item?.content || ''
+  closeMessageMenu()
+  copyText(value)
+}
+
+async function voiceToMp3(item) {
+  closeMessageMenu()
+  if (!item?.hasMsgId || !hasApiPost.value) { showToast('当前消息不支持转 MP3 或接口不可用', 'error'); return }
+  const roomId = activeRoomId.value
+  if (!roomId) return
+  try {
+    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, { talker: roomId, kind: 'voicemp3', msgId: item.msgId })
+    checkStatus(res)
+    showToast('已提交语音转 MP3，稍后文件会发到当前会话', 'success')
+    setTimeout(() => { if (activeRoomId.value === roomId) loadMessages({ silent: true }) }, 2500)
+  } catch (e) {
+    showToast(`语音转 MP3 失败：${errMessage(e)}`, 'error')
+  }
+}
+
+function openForwardDialog(kind, item) {
+  closeMessageMenu()
+  if (!item?.hasMsgId) { showToast('该消息没有 msgId，无法转发', 'error'); return }
+  forwardDialog.show = true
+  forwardDialog.kind = kind
+  forwardDialog.item = item
+  forwardDialog.target = ''
+  forwardDialog.query = ''
+  forwardDialog._sending = false
+}
+
+function closeForwardDialog() {
+  if (forwardDialog._sending) return
+  forwardDialog.show = false
+  forwardDialog.item = null
+  forwardDialog.target = ''
+  forwardDialog.query = ''
+}
+
+async function submitForward() {
+  const target = String(forwardDialog.target || '').trim()
+  const item = forwardDialog.item
+  if (!target || !item || !hasApiPost.value) return
+  forwardDialog._sending = true
+  try {
+    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, {
+      talker: target,
+      kind: forwardDialog.kind,
+      msgId: item.msgId,
+    })
+    checkStatus(res)
+    showToast(`已提交${forwardDialog.kind === 'forwardquote' ? '引用转发' : '转发'}到 ${target}`, 'success')
+    const wasCurrent = target === activeRoomId.value
+    forwardDialog._sending = false
+    forwardDialog.show = false
+    forwardDialog.item = null
+    if (wasCurrent) loadMessages({ silent: true })
+    else setTimeout(() => loadRooms(true), 2000)
+  } catch (e) {
+    showToast(`转发失败：${errMessage(e)}`, 'error')
+  } finally {
+    forwardDialog._sending = false
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 生命周期                                                             */
 /* ------------------------------------------------------------------ */
 onMounted(() => {
@@ -1352,6 +1587,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(longPressTimer)
+  longPressTimer = null
   if (toastTimer) clearTimeout(toastTimer)
   msgSeq++
 })
@@ -2672,4 +2909,110 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
     font-size: 0.74rem;
   }
 }
+
+/* ---------------- 消息操作 / 资料 / 转发 ---------------- */
+.wxchat-avatar-btn {
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+.wxchat-avatar-btn:hover { filter: brightness(1.08); box-shadow: 0 0 0 2px rgba(91, 207, 250, 0.35); }
+.wxchat-more-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--p115-text-tertiary);
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.wxchat-more-btn:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+.wxchat-menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: transparent;
+}
+.wxchat-context-menu {
+  position: fixed;
+  z-index: 51;
+  min-width: 176px;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--p115-bg-card, #fff);
+  border: 1px solid var(--p115-border-hairline);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wxchat-context-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--p115-text-primary);
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.wxchat-context-item:hover { background: var(--p115-bg-hover); }
+.wxchat-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.wxchat-profile-card,
+.wxchat-forward-card {
+  width: min(420px, 100%);
+  max-height: min(78vh, 620px);
+  overflow: auto;
+  border-radius: 16px;
+  padding: 16px;
+  background: var(--p115-bg-card, #fff);
+  border: 1px solid var(--p115-border-hairline);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.26);
+  box-sizing: border-box;
+  color: var(--p115-text-primary);
+}
+.wxchat-profile-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.wxchat-avatar--lg { width: 52px; height: 52px; min-width: 52px; font-size: 1.1rem; }
+.wxchat-profile-title { flex: 1; min-width: 0; }
+.wxchat-profile-name { font-size: 0.96rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wxchat-profile-sub { margin-top: 2px; font-size: 0.74rem; color: var(--p115-text-secondary); }
+.wxchat-modal-close {
+  appearance: none; border: none; background: transparent; color: var(--p115-text-secondary);
+  cursor: pointer; width: 30px; height: 30px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
+}
+.wxchat-modal-close:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
+.wxchat-profile-rows { display: flex; flex-direction: column; gap: 7px; padding: 10px 0; }
+.wxchat-profile-row { display: flex; align-items: flex-start; gap: 10px; font-size: 0.78rem; line-height: 1.5; }
+.wxchat-profile-row > span:first-child { width: 68px; flex-shrink: 0; color: var(--p115-text-tertiary); }
+.wxchat-profile-row code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+.wxchat-profile-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--p115-border-hairline); }
+.wxchat-forward-search { width: 100%; height: 34px; margin: 4px 0 8px; border: 1px solid var(--p115-border-hairline); border-radius: 9px; background: var(--p115-bg-inset); padding: 0 10px; color: var(--p115-text-primary); outline: none; box-sizing: border-box; }
+.wxchat-forward-target { width: 100%; height: 34px; margin: 8px 0; border: 1px solid var(--p115-border-hairline); border-radius: 9px; background: var(--p115-bg-inset); padding: 0 10px; color: var(--p115-text-primary); outline: none; box-sizing: border-box; }
+.wxchat-forward-list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.wxchat-forward-room { appearance: none; border: 1px solid transparent; background: transparent; border-radius: 9px; padding: 6px 7px; display: flex; align-items: center; gap: 9px; cursor: pointer; text-align: left; width: 100%; color: var(--p115-text-primary); }
+.wxchat-forward-room:hover { background: var(--p115-bg-hover); }
+.wxchat-forward-room--active { background: var(--p115-bg-seg-pill, rgba(91,207,250,.16)); border-color: var(--p115-border-accent); }
+.wxchat-forward-room-text { min-width: 0; display: flex; flex-direction: column; }
+.wxchat-forward-room-name { font-size: 0.8rem; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wxchat-forward-room-id { font-size: 0.68rem; color: var(--p115-text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

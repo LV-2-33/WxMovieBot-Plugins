@@ -2884,7 +2884,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.17.0"
+    plugin_version = "3.18.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8434,6 +8434,15 @@ class WxMovieBot(_PluginBase):
             wait_sec = 8
         message = ""
         msgs: List[Any] = []
+        if target.endswith("@chatroom"):
+            # 群昵称映射：历史内容形如「昵称：正文」，需要 wxid 才能显示头像/资料
+            try:
+                cached_names = (getattr(self, "_roomnames", None) or {}).get(target) \
+                    or self._shared_get("namesCache", target)
+                if not (isinstance(cached_names, dict) and cached_names.get("names")):
+                    self.fetch_roomnames_sync(target, wait=min(3, max(1, wait_sec)))
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 读聊天记录补群昵称失败：{error!r}")
         try:
             msgs = self.fetch_history_sync(
                 target, lim, wait=wait_sec, offset=off, since_ms=since_ms) or []
