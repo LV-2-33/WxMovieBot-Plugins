@@ -296,6 +296,11 @@ def _chat_kind_of(content: Any, msg_type: Any = 0) -> str:
     """返回消息种类（text/image/voice/video/file/quote/link/...）。"""
     raw = str(content or "").strip()
     base = _chat_base_type(msg_type)
+    try:
+        if int(float(str(msg_type).strip())) == 1090519089:
+            return "file"
+    except (TypeError, ValueError):
+        pass
     xml = _chat_xml_snippet(raw)
     if xml:
         low = xml.lower()
@@ -2883,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.21.6"
+    plugin_version = "3.22.0"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8067,6 +8072,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
             {"path": "/chat_video", "endpoint": self.api_chat_video,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：获取视频可播放文件"},
+            {"path": "/chat_file", "endpoint": self.api_chat_file,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：获取收到的文件下载"},
             {"path": "/wxbridge/media_upload_raw", "endpoint": self.api_wxbridge_media_upload_raw,
              "methods": ["POST"], "auth": "apikey", "summary": "模块流式上传视频文件"},
             {"path": "/chat_avatar", "endpoint": self.api_chat_avatar,
@@ -8446,7 +8453,7 @@ class WxMovieBot(_PluginBase):
             if _gn:
                 sender_name = str(_gn)
         kind = _chat_kind_of(body_raw, msg_type)
-        text = _chat_readable_text(body_raw, msg_type)
+        text = html.unescape(_chat_readable_text(body_raw, msg_type))
         quoted_text = ""
         # 模块 history 把引用压成「回复正文（引用：原文）」纯文本；拆开供 UI 在气泡下方展示
         if "（引用：" in text:
@@ -9119,6 +9126,61 @@ class WxMovieBot(_PluginBase):
         return {"success": True, "url": "", "pending": True,
                 "message": "媒体正在由手机模块下载/解密，稍后重试"}
 
+    _CHAT_FILE_CACHE_KEY = "chat_file_cache"
+
+    def _chat_file_cache_load(self) -> Dict[str, str]:
+        cache = getattr(self, "_chat_file_cache", None)
+        if isinstance(cache, dict):
+            return cache
+        try:
+            raw = self.get_data(self._CHAT_FILE_CACHE_KEY)
+            cache = dict(raw) if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            cache = {}
+        self._chat_file_cache = cache
+        return cache
+
+    def api_chat_file(self, room: str = "", msgId: int = 0, wait: int = 3) -> Dict[str, Any]:
+        """GET /chat_file：让模块下载收到的文件并回传可下载 URL。"""
+        target = str(room or "").strip()
+        try:
+            mid = int(str(msgId or 0))
+        except (TypeError, ValueError):
+            mid = 0
+        if not target or mid <= 0:
+            return {"success": False, "message": "缺少 room/msgId", "url": ""}
+        key = f"{target}#{mid}"
+        cache = self._chat_file_cache_load()
+        url = str(cache.get(key) or "")
+        if url:
+            return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
+        try:
+            wait_sec = max(1, min(int(wait or 3), 15))
+        except (TypeError, ValueError):
+            wait_sec = 3
+        try:
+            import json as _json
+            self._bridge_enqueue(target, _json.dumps({"msgId": mid}, ensure_ascii=False, separators=(",", ":")), kind="file_get")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发文件读取失败：{error!r}", "url": ""}
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            try:
+                shared_now = self.get_data(self._CHAT_FILE_CACHE_KEY)
+                if isinstance(shared_now, dict):
+                    self._chat_file_cache = shared_now
+                    url = str(shared_now.get(key) or "")
+                    if url:
+                        return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
+            except Exception:  # noqa: BLE001
+                pass
+            cache = self._chat_file_cache_load()
+            url = str(cache.get(key) or "")
+            if url:
+                return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
+        return {"success": True, "url": "", "pending": True, "message": "文件正在从手机下载，请稍候"}
+
     _CHAT_VIDEO_CACHE_KEY = "chat_video_cache"
 
     def _chat_video_cache_load(self) -> Dict[str, str]:
@@ -9133,8 +9195,10 @@ class WxMovieBot(_PluginBase):
         self._chat_video_cache = cache
         return cache
 
-    async def api_wxbridge_media_upload_raw(self, request: Request, room: str = "", msgId: int = 0):
-        """POST /wxbridge/media_upload_raw：模块流式上传视频，保存为可播放 mp4。"""
+    async def api_wxbridge_media_upload_raw(self, request: Request, room: str = "",
+                                             msgId: int = 0, kind: str = "video_play",
+                                             name: str = "video.mp4"):
+        """POST /wxbridge/media_upload_raw：模块流式上传视频文件/收到的文件。"""
         try:
             import hashlib
             import tempfile
@@ -9146,8 +9210,10 @@ class WxMovieBot(_PluginBase):
                 mid = 0
             if not target or mid <= 0:
                 return {"success": False, "message": "缺少 room/msgId"}
-            key_hash = hashlib.sha1(f"{target}#{mid}#video_play".encode("utf-8")).hexdigest()[:16]
-            video_key = "video_" + key_hash
+            is_file = str(kind or "").lower() == "file"
+            key_hash = hashlib.sha1(
+                f"{target}#{mid}#{'file_get' if is_file else 'video_play'}".encode("utf-8")).hexdigest()[:16]
+            video_key = ("file_" if is_file else "video_") + key_hash
             upload_dir = getattr(self, "_CHAT_UPLOAD_DIR", "")
             if not upload_dir:
                 upload_dir = os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
@@ -9158,7 +9224,12 @@ class WxMovieBot(_PluginBase):
                         os.remove(os.path.join(upload_dir, old_name))
                     except Exception:  # noqa: BLE001
                         pass
-            fname = video_key + "__video.mp4"
+            if is_file:
+                safe_name = os.path.basename(str(name or "file.bin").replace("\\", "/"))
+                safe_name = re.sub(r"[\\/:*?\"<>|]+", "_", safe_name).strip() or "file.bin"
+                fname = video_key + "__" + safe_name[:160]
+            else:
+                fname = video_key + "__video.mp4"
             path = os.path.join(upload_dir, fname)
             total = 0
             with open(path, "wb") as fh:
@@ -9182,21 +9253,34 @@ class WxMovieBot(_PluginBase):
                 return {"success": False, "message": "缺少桥接回源地址"}
             token, _port = self._host_credential()
             from urllib.parse import quote as _quote
-            query = f"key={video_key}&name={_quote('video.mp4')}"
+            file_name = fname.split("__", 1)[-1]
+            query = f"key={video_key}&name={_quote(file_name)}"
             if token:
                 query += f"&apikey={token}"
             url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
-            cache = self._chat_video_cache_load()
-            cache[f"{target}#{mid}"] = url
-            if len(cache) > 300:
-                for old_key in list(cache.keys())[:100]:
-                    cache.pop(old_key, None)
-            try:
-                self.save_data(self._CHAT_VIDEO_CACHE_KEY, cache)
-            except Exception:  # noqa: BLE001
-                pass
-            logger.info(f"{self.plugin_name} 视频文件已回传：{target} msgId={mid} {total}B")
-            return {"success": True, "url": url, "size": total}
+            if is_file:
+                cache = self._chat_file_cache_load()
+                cache[f"{target}#{mid}"] = url
+                if len(cache) > 300:
+                    for old_key in list(cache.keys())[:100]:
+                        cache.pop(old_key, None)
+                try:
+                    self.save_data(self._CHAT_FILE_CACHE_KEY, cache)
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.info(f"{self.plugin_name} 文件下载已回传：{target} msgId={mid} {file_name} {total}B")
+            else:
+                cache = self._chat_video_cache_load()
+                cache[f"{target}#{mid}"] = url
+                if len(cache) > 300:
+                    for old_key in list(cache.keys())[:100]:
+                        cache.pop(old_key, None)
+                try:
+                    self.save_data(self._CHAT_VIDEO_CACHE_KEY, cache)
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.info(f"{self.plugin_name} 视频文件已回传：{target} msgId={mid} {total}B")
+            return {"success": True, "url": url, "size": total, "name": file_name}
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 视频文件回传失败：{error!r}")
             return {"success": False, "message": str(error)}

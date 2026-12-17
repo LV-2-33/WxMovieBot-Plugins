@@ -263,13 +263,25 @@
                     </div>
 
                     <!-- 文件 -->
-                    <div v-else-if="item.kind === 'file'" class="wxchat-file">
+                    <div
+                      v-else-if="item.kind === 'file'"
+                      class="wxchat-file wxchat-file--downloadable"
+                      role="button"
+                      tabindex="0"
+                      :title="`点击下载 ${item.title || item.readable || '文件'}`"
+                      @click="downloadFile(item)"
+                      @keydown.enter="downloadFile(item)"
+                    >
                       <span class="wxchat-file-icon"><v-icon size="20" icon="mdi-file-outline" /></span>
                       <div class="wxchat-file-body">
                         <div class="wxchat-file-title">{{ item.title || item.readable || '文件' }}</div>
                         <div v-if="item.subtitle" class="wxchat-file-sub">{{ item.subtitle }}</div>
                         <div v-if="item.mediaText && item.mediaText !== item.title" class="wxchat-media-path">{{ item.mediaText }}</div>
                       </div>
+                      <span class="wxchat-file-download">
+                        <v-icon size="16" :icon="item.fileLoading ? 'mdi-loading' : 'mdi-download'" :class="{ 'wxchat-spin': item.fileLoading }" />
+                        <span>{{ item.fileLoading ? '下载中' : '下载' }}</span>
+                      </span>
                     </div>
 
                     <!-- 引用 / 链接 / 卡片 -->
@@ -557,6 +569,10 @@ const avatarUrls = reactive({})
 const mediaUrls = reactive({})
 const mediaLoading = reactive(new Set())
 const mediaFailed = reactive(new Set())
+const fileLoading = reactive(new Set())
+let pollTimer = null
+let pollBusy = false
+let pollRoomsTick = 0
 const recallingUid = ref('')
 let msgSeq = 0
 
@@ -999,7 +1015,7 @@ function describeMessage(m) {
     mediaText = clipText(m.url || attrSrc || plain || '')
     readable = clipText(backendText || mediaText || xmlTitle || xmlDes || '')
   } else if (kind === 'file') {
-    title = clipText(xmlTitle || (xml ? '' : plain) || backendText || '文件', 180)
+    title = clipText(xmlTitle || backendText || (xml ? '' : plain) || '文件', 180)
     subtitle = clipText(xmlDes || '', 180)
     mediaText = clipText(xmlUrl || m.url || '')
     readable = title
@@ -1219,12 +1235,14 @@ const renderedMessages = computed(() => {
     const quotedImageUrl = (m.quotedKind === 'image' || m.quotedKind === 'video') && qKey
       ? (mediaUrls[qKey] || '')
       : ''
+    const fileKey = m.hasMsgId && activeRoomId.value ? `${activeRoomId.value}|${m.msgId}` : ''
     return {
       ...m,
       ...view,
       previewUrl,
       quotedImageUrl,
       mediaLoading: mediaIsLoading,
+      fileLoading: Boolean(fileKey && fileLoading.has(fileKey)),
       senderLabel,
       avatar,
       timeLabel: ts ? formatClock(ts) : '',
@@ -1406,6 +1424,83 @@ async function hydrateQuotedMedia(roomId, list) {
       mediaLoading.delete(qKey)
     }
   }
+}
+
+async function downloadFile(item) {
+  if (!item || !item.hasMsgId) { showToast('文件消息缺少 msgId，无法下载', 'error'); return }
+  const roomId = activeRoomId.value
+  if (!roomId || !hasApiGet.value) return
+  const key = `${roomId}|${item.msgId}`
+  if (fileLoading.has(key)) return
+  fileLoading.add(key)
+  try {
+    let url = ''
+    for (let i = 0; i < 80; i++) {
+      const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_file?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(item.msgId)}&wait=2`)
+      const data = unwrapData(res)
+      url = data?.url || res?.url || ''
+      if (url) break
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+    }
+    if (!url) throw new Error('手机没有返回文件（可能文件已过期或本地不存在）')
+    const a = document.createElement('a')
+    a.href = url
+    a.download = item.title || item.readable || `file_${item.msgId}`
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    showToast(`开始下载：${item.title || item.readable || ''}`, 'success')
+  } catch (e) {
+    showToast(`文件下载失败：${errMessage(e)}`, 'error')
+  } finally {
+    fileLoading.delete(key)
+  }
+}
+
+async function pollNewMessages() {
+  if (pollBusy || messagesLoading.value || sending.value || uploading.value) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  const roomId = activeRoomId.value
+  if (!roomId || !hasApiGet.value) return
+  pollBusy = true
+  try {
+    const lastTs = messages.value.reduce((mx, m) => Math.max(mx, Number(m.ts) || 0), 0)
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_messages?room=${encodeURIComponent(roomId)}&limit=50&since=${lastTs || 0}`)
+    if (activeRoomId.value !== roomId) return
+    const payload = unwrapData(res)
+    let list = []
+    if (Array.isArray(payload)) list = payload
+    else if (payload && Array.isArray(payload.messages)) list = payload.messages
+    if (!Array.isArray(list) || !list.length) return
+    const normalized = list.map((raw, i) => normalizeMessage(raw, i))
+    const seen = new Set(messages.value.map((m) => m.msgId ? String(m.msgId) : `${m.ts}|${m.content}`))
+    const fresh = normalized.filter((m) => !seen.has(m.msgId ? String(m.msgId) : `${m.ts}|${m.content}`))
+    if (!fresh.length) return
+    const merged = [...messages.value, ...fresh].sort((a, b) => {
+      if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts
+      if (a.ts && !b.ts) return -1
+      if (!a.ts && b.ts) return 1
+      return (a._order || 0) - (b._order || 0)
+    })
+    messages.value = merged
+    await nextTick()
+    if (atBottom.value) await scrollToBottom(false)
+    hydrateMedia(roomId, fresh)
+    hydrateAvatars(roomId, fresh)
+    hydrateQuotedMedia(roomId, fresh)
+    pollRoomsTick += 1
+    if (pollRoomsTick % 4 === 0) loadRooms(true)
+  } catch (e) {
+    console.warn('poll new messages failed', e)
+  } finally {
+    pollBusy = false
+  }
+}
+
+function startMessagePolling() {
+  if (pollTimer) return
+  pollTimer = setInterval(pollNewMessages, 3000)
 }
 
 async function hydrateAvatars(roomId, list) {
@@ -2086,6 +2181,7 @@ async function submitForward() {
 /* ------------------------------------------------------------------ */
 onMounted(() => {
   loadRooms()
+  startMessagePolling()
 })
 
 onBeforeUnmount(() => {
@@ -2093,6 +2189,10 @@ onBeforeUnmount(() => {
   longPressTimer = null
   clearTimeout(avatarPressTimer)
   avatarPressTimer = null
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
   if (toastTimer) clearTimeout(toastTimer)
   msgSeq++
 })
@@ -3665,4 +3765,12 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   padding: 20px; color: #cbd5e1; font-size: 0.82rem; text-align: center;
 }
 .wxchat-video-error { color: #fca5a5; }
+
+.wxchat-file--downloadable { cursor: pointer; }
+.wxchat-file--downloadable:hover { background: var(--p115-bg-hover); }
+.wxchat-file-download {
+  flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border-radius: 7px;
+  font-size: 0.7rem; color: var(--p115-blue, #3b82f6); background: rgba(59, 130, 246, 0.1);
+}
+.wxchat-bubble--own .wxchat-file-download { color: #0b3b1c; background: rgba(11, 47, 18, 0.1); }
 </style>
