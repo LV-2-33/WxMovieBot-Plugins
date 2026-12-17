@@ -577,6 +577,30 @@ const hasMoreMessages = ref(true)
 const loadingOlder = ref(false)
 const olderError = ref('')
 const roomMessageCache = new Map()
+const ROOMS_STORAGE_KEY = 'wxchat_rooms_v1'
+const ACTIVE_ROOM_STORAGE_KEY = 'wxchat_active_room_v1'
+const MSG_STORAGE_PREFIX = 'wxchat_msgs_v1:'
+function readStoredJson(key) {
+  try {
+    const raw = window.localStorage.getItem(key)
+    return raw ? JSON.parse(raw) : null
+  } catch (e) { return null }
+}
+function writeStoredJson(key, value) {
+  try { window.localStorage.setItem(key, JSON.stringify(value)) } catch (e) { /* ignore quota */ }
+}
+function rememberRoomMessages(roomId, list, hasMore) {
+  if (!roomId) return
+  const messagesCopy = Array.isArray(list) ? [...list] : []
+  roomMessageCache.set(roomId, { messages: messagesCopy, hasMore: Boolean(hasMore), ts: Date.now() })
+  writeStoredJson(MSG_STORAGE_PREFIX + roomId, { messages: messagesCopy.slice(-100), hasMore: Boolean(hasMore), ts: Date.now() })
+}
+function readStoredRoomMessages(roomId) {
+  if (!roomId) return null
+  const data = readStoredJson(MSG_STORAGE_PREFIX + roomId)
+  if (!data || !Array.isArray(data.messages) || !data.messages.length) return null
+  return data
+}
 const dragOver = ref(false)
 const MESSAGE_PAGE_SIZE = 100
 const failedImages = reactive(new Set())
@@ -1368,6 +1392,10 @@ async function loadRooms(silent = false) {
     roomsError.value = '当前环境未注入 api.get，无法读取会话列表'
     return
   }
+  if (!silent && !rooms.value.length) {
+    const cachedRooms = readStoredJson(ROOMS_STORAGE_KEY)
+    if (Array.isArray(cachedRooms) && cachedRooms.length) rooms.value = cachedRooms
+  }
   if (!silent) roomsLoading.value = true
   roomsError.value = ''
   roomsNotice.value = ''
@@ -1383,6 +1411,12 @@ async function loadRooms(silent = false) {
     const normalized = list.map((r, i) => normalizeRoom(r, i)).filter(Boolean)
     normalized.sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0) || a._idx - b._idx)
     rooms.value = normalized
+    writeStoredJson(ROOMS_STORAGE_KEY, normalized.slice(0, 80))
+    if (!activeRoomId.value) {
+      const savedActive = String(readStoredJson(ACTIVE_ROOM_STORAGE_KEY) || '')
+      const foundRoom = normalized.find((r) => r.id === savedActive)
+      if (foundRoom) selectRoom(foundRoom)
+    }
     if (!normalized.length) {
       const notice = payload?.message || res?.message || ''
       roomsNotice.value = notice ? String(notice) : ''
@@ -1428,7 +1462,7 @@ async function loadMessages(options = {}) {
     })
     messages.value = normalized
     hasMoreMessages.value = normalized.length >= MESSAGE_PAGE_SIZE
-    roomMessageCache.set(roomId, { messages: [...normalized], hasMore: hasMoreMessages.value, ts: Date.now() })
+    rememberRoomMessages(roomId, normalized, hasMoreMessages.value)
     failedImages.clear()
     for (const key of Array.from(failedAvatars)) {
       if (key.startsWith('av:')) failedAvatars.delete(key)
@@ -1483,7 +1517,7 @@ async function loadOlderMessages() {
     })
     messages.value = merged
     if (list.length < MESSAGE_PAGE_SIZE) hasMoreMessages.value = false
-    roomMessageCache.set(roomId, { messages: [...merged], hasMore: hasMoreMessages.value, ts: Date.now() })
+    rememberRoomMessages(roomId, merged, hasMoreMessages.value)
     await nextTick()
     if (messageListRef.value) {
       messageListRef.value.scrollTop = oldTop + (messageListRef.value.scrollHeight - oldHeight)
@@ -1583,7 +1617,7 @@ async function pollNewMessages() {
       return (a._order || 0) - (b._order || 0)
     })
     messages.value = merged
-    roomMessageCache.set(roomId, { messages: [...merged], hasMore: hasMoreMessages.value, ts: Date.now() })
+    rememberRoomMessages(roomId, merged, hasMoreMessages.value)
     await nextTick()
     if (atBottom.value) await scrollToBottom(false)
     hydrateMedia(roomId, fresh)
@@ -1708,6 +1742,7 @@ async function refreshAll() {
 /* ------------------------------------------------------------------ */
 watch(activeRoomId, (id) => {
   msgSeq++
+  writeStoredJson(ACTIVE_ROOM_STORAGE_KEY, id || '')
   failedImages.clear()
   messagesError.value = ''
   olderError.value = ''
@@ -1720,7 +1755,14 @@ watch(activeRoomId, (id) => {
     hasMoreMessages.value = true
     return
   }
-  const cached = roomMessageCache.get(id)
+  let cached = roomMessageCache.get(id)
+  if (!cached || !Array.isArray(cached.messages) || !cached.messages.length) {
+    const stored = readStoredRoomMessages(id)
+    if (stored) {
+      cached = stored
+      roomMessageCache.set(id, stored)
+    }
+  }
   if (cached && Array.isArray(cached.messages) && cached.messages.length) {
     // 先秒开已缓存会话，再静默刷新最新一页
     messages.value = cached.messages
@@ -1740,6 +1782,7 @@ watch(activeRoomId, (id) => {
 function selectRoom(room) {
   if (!room || !room.id) return
   activeRoomSnapshot.value = room
+  writeStoredJson(ACTIVE_ROOM_STORAGE_KEY, room.id)
   if (activeRoomId.value === room.id) {
     loadMessages({ silent: false })
   } else {
