@@ -3805,4 +3805,31 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 
 .wxchat-card-title { white-space: pre-wrap; word-break: break-word; }
 .wxchat-quote-below-text { white-space: pre-wrap; word-break: break-word; }
+
+/* 图片/视频消息：气泡按图片实际尺寸收缩，避免竖图/小图右侧底部出现留白 */
+.wxchat-bubble--image,
+.wxchat-bubble--video {
+  padding: 0;
+  width: fit-content;
+  max-width: min(270px, 100%);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 10px;
+}
+.wxchat-bubble--image .wxchat-img-wrap,
+.wxchat-bubble--video .wxchat-img-wrap {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.wxchat-bubble--image .wxchat-img,
+.wxchat-bubble--video .wxchat-img {
+  max-width: min(260px, 100%);
+  max-height: 260px;
+  width: auto;
+  height: auto;
+}
 </style>
