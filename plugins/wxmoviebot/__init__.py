@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.21"
+    plugin_version = "3.23.22"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7668,7 +7668,7 @@ class WxMovieBot(_PluginBase):
                         image: str = "", msg_id: int = 0,
                         quote: Optional[Dict[str, Any]] = None,
                         file_name: str = "") -> Dict[str, Any]:
-        if kind in ("recall", "hint_stop"):
+        if kind in ("recall", "hint_stop", "mark_read"):
             pass  # 动作类命令不做内容去重
         elif kind == "video":
             if self._dedupe_hit(talker, "VID:" + content):
@@ -8072,6 +8072,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：发送文本/图片/语音/视频/文件"},
             {"path": "/chat_recall", "endpoint": self.api_chat_recall,
              "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：撤回指定消息"},
+            {"path": "/chat_mark_read", "endpoint": self.api_chat_mark_read,
+             "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：一键已读（清未读与@提示）"},
             {"path": "/chat_upload", "endpoint": self.api_chat_upload,
              "methods": ["POST"], "auth": "bear", "summary": "聊天控制台：上传本地文件（JSON base64）"},
             {"path": "/chat_file_get", "endpoint": self.api_chat_file_get,
@@ -9706,6 +9708,19 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
         return {"success": True, "contact": info}
+
+    def api_chat_mark_read(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
+        """POST /chat_mark_read：一键已读；talker 为空=所有未读会话（含 @ 提示）。"""
+        try:
+            data = self._chat_unwrap_payload(payload)
+            talker = str(data.get("talker") or data.get("room") or "").strip()
+            if talker and not _RE_WECHAT_TALKER.match(talker):
+                return self._chat_send_error(f"talker 不合法：{talker[:40]!r}")
+            result = self._bridge_enqueue(talker, "", kind="mark_read")
+            return {"success": True, "message": "已提交一键已读", **result, "data": result}
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 一键已读失败：{error!r}")
+            return {"success": False, "message": f"一键已读失败：{error!r}", "data": {}}
 
     def api_chat_recall(self, payload: Optional[dict] = Body(default=None)) -> Dict[str, Any]:
         """POST /chat_recall：撤回指定 talker 的 msgId（走模块 recall 队列）。"""

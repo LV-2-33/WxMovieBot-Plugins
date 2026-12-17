@@ -21,15 +21,26 @@
             <div class="wxchat-brand-sub">微信会话 · 后台收发</div>
           </div>
         </div>
-        <button
-          type="button"
-          class="p115-btn p115-btn--subtle p115-btn--sm p115-btn--icon"
-          title="刷新会话列表"
-          :disabled="roomsLoading"
-          @click="refreshAll"
-        >
-          <v-icon size="16" icon="mdi-refresh" :class="{ 'wxchat-spin': roomsLoading }" />
-        </button>
+        <div class="wxchat-rooms-actions">
+          <button
+            type="button"
+            class="p115-btn p115-btn--subtle p115-btn--sm"
+            title="一键已读：清除所有未读和 @ 提示（不进入会话）"
+            :disabled="markingRead"
+            @click="markAllRead"
+          >
+            <v-icon size="15" icon="mdi-check-all" /><span class="d-none d-sm-inline">一键已读</span>
+          </button>
+          <button
+            type="button"
+            class="p115-btn p115-btn--subtle p115-btn--sm p115-btn--icon"
+            title="刷新会话列表"
+            :disabled="roomsLoading"
+            @click="refreshAll"
+          >
+            <v-icon size="16" icon="mdi-refresh" :class="{ 'wxchat-spin': roomsLoading }" />
+          </button>
+        </div>
       </header>
 
       <div class="wxchat-search">
@@ -582,6 +593,7 @@ const hasApiPost = computed(() => !!(props.api && typeof props.api.post === 'fun
 /* ------------------------------------------------------------------ */
 const rooms = ref([])
 const roomsLoading = ref(false)
+const markingRead = ref(false)
 const roomsError = ref('')
 const roomsNotice = ref('')
 const roomQuery = ref('')
@@ -1755,6 +1767,25 @@ async function hydrateMedia(roomId, list) {
   }
   const workers = Math.min(4, pending.length)
   await Promise.all(Array.from({ length: workers }, () => worker()))
+}
+
+async function markAllRead() {
+  if (markingRead.value) return
+  if (!hasApiPost.value) { showToast('当前环境未注入 api.post，无法一键已读', 'error'); return }
+  markingRead.value = true
+  try {
+    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_mark_read`, {})
+    checkStatus(res)
+    showToast('已提交一键已读，正在清除所有未读和 @ 提示', 'success')
+    setTimeout(() => {
+      loadRooms(true)
+      if (activeRoomId.value) loadMessages({ silent: true })
+    }, 700)
+  } catch (e) {
+    showToast(`一键已读失败：${errMessage(e)}`, 'error')
+  } finally {
+    markingRead.value = false
+  }
 }
 
 async function refreshAll() {
@@ -4118,4 +4149,6 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 .wxchat-bubble--emoji { padding: 0; border: none; background: transparent; box-shadow: none; }
 .wxchat-emoji-wrap { display: block; margin: 0; padding: 0; border: none; background: transparent; cursor: zoom-in; }
 .wxchat-emoji-img { display: block; width: auto; height: auto; max-width: min(160px, 100%); max-height: 160px; object-fit: contain; border-radius: 6px; }
+
+.wxchat-rooms-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 </style>
