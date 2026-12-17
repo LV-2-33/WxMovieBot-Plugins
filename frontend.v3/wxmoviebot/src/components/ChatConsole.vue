@@ -258,7 +258,6 @@
                           :src="mediaSrcWithRetry(item.previewUrl, item.uid)"
                           :alt="item.typeLabel || '表情'"
                           class="wxchat-emoji-img"
-                          loading="lazy"
                           @error="markImageFailed(item)"
                         />
                       </button>
@@ -275,7 +274,6 @@
                           :src="mediaSrcWithRetry(item.previewUrl, item.uid)"
                           :alt="item.typeLabel"
                           class="wxchat-img"
-                          loading="lazy"
                           @load="onMediaLoad"
                           @error="markImageFailed(item)"
                         />
