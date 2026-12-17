@@ -1334,8 +1334,12 @@ async function loadMessages(options = {}) {
       return a._order - b._order
     })
     messages.value = normalized
+    failedImages.clear()
+    for (const key of Array.from(failedAvatars)) {
+      if (key.startsWith('av:')) failedAvatars.delete(key)
+    }
     for (const key of Array.from(mediaFailed)) {
-      if (key.startsWith(roomId + '|')) mediaFailed.delete(key)
+      if (key.startsWith(roomId + '|') || key.startsWith('q:')) mediaFailed.delete(key)
     }
     await nextTick()
     if (seq === msgSeq && activeRoomId.value === roomId && (forceBottom || atBottom.value)) {
