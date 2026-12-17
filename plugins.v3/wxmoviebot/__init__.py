@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.18"
+    plugin_version = "3.23.19"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7256,13 +7256,9 @@ class WxMovieBot(_PluginBase):
         body = str(text or "").strip()
         if not (self._ai_block_admin and body and _ADMIN_INTENT_RE.search(body)):
             return False
-        # 「怎么重启」「为什么重启」这类讨论/提问不是管理命令
-        if re.search(r"(怎么|如何|为什么|为啥|咋|怎样|能不能|可不可以|是不是|会不会|要不要|该不该|哪里|哪个|谁|什么时候)[^，。.!?！？]{0,10}(重启|关机|停机|reboot|restart|shutdown|poweroff)", body, re.I):
-            return False
-        # 含系统动作词但不是请求式开头（例如“那怎么重启几遍就好了”）也不拦
-        if re.search(r"(重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s)", body, re.I) and not re.search(
-                r"^(?:[/!]|请|帮我|给我|帮忙|麻烦|把|你|立即|马上|现在|执行|运行|重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s|shell|bash|ssh\s|rm\s+-|删除|安装插件|卸载插件|重载插件|reload\s+plugin|修改|计划任务|crontab|工作流)", body, re.I):
-            return False
+        # 重启/关机类管理命令必须带 / 前缀；不带 / 的普通聊天一律不触发
+        if re.search(r"(重启|关机|停机|reboot|restart|shutdown|poweroff)", body, re.I):
+            return bool(re.match(r"^/(?:重启服务|重启|关机|停机|reboot|restart|shutdown|poweroff)(?:\s|$)", body, re.I))
         return True
 
     def refusal_retry_mode(self) -> str:
