@@ -405,7 +405,12 @@ def _chat_readable_text(content: Any, msg_type: Any = 0) -> str:
         raw = _RE_CHAT_TAG.sub(" ", plain)
     raw = _RE_CHAT_PERCENT_PREFIX.sub("", raw)
     raw = _RE_CHAT_SENDER_PREFIX.sub("", raw)
-    raw = re.sub(r"\s+", " ", raw).strip()
+    # 保留聊天正文里的换行；只压缩行内空白，不要把整条消息压成一行
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw = re.sub(r"[ \t\u3000]+", " ", raw)
+    raw = re.sub(r"\n[ \t]+", "\n", raw)
+    raw = re.sub(r"\n{3,}", "\n\n", raw)
+    raw = raw.strip()
     return raw or by_type.get(base, "[非文本消息]")
 
 
@@ -2888,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.22.3"
+    plugin_version = "3.22.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

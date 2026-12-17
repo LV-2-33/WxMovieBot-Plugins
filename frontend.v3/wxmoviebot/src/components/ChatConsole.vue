@@ -3802,4 +3802,7 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   font-size: 0.7rem; color: var(--p115-blue, #3b82f6); background: rgba(59, 130, 246, 0.1);
 }
 .wxchat-bubble--own .wxchat-file-download { color: #0b3b1c; background: rgba(11, 47, 18, 0.1); }
+
+.wxchat-card-title { white-space: pre-wrap; word-break: break-word; }
+.wxchat-quote-below-text { white-space: pre-wrap; word-break: break-word; }
 </style>
