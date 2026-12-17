@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.21.3"
+    plugin_version = "3.21.4"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9048,6 +9048,15 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 媒体预览回传失败：{error!r}")
             return {"success": False, "message": str(error)}
 
+    @staticmethod
+    def _chat_public_media_url(url: Any) -> str:
+        """浏览器使用同源相对 URL，避免 MoviePilot 为 HTTPS 时 http://绝对地址被混合内容拦截。"""
+        raw = str(url or "").strip()
+        idx = raw.find("/api/v1/plugin/")
+        if idx >= 0:
+            return raw[idx:]
+        return raw
+
     def api_chat_media(self, room: str = "", msgId: int = 0, kind: str = "image",
                        wait: int = 18) -> Dict[str, Any]:
         """GET /chat_media：优先缓存；否则让模块下载图片/视频缩略图并回传。"""
@@ -9063,7 +9072,7 @@ class WxMovieBot(_PluginBase):
         cache_key = f"{target}#{mid}"
         url = str(cache.get(cache_key) or "")
         if url:
-            return {"success": True, "url": url, "cached": True}
+            return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
         try:
             wait_sec = max(2, min(int(wait or 18), 25))
         except (TypeError, ValueError):
@@ -9084,18 +9093,18 @@ class WxMovieBot(_PluginBase):
                     self._chat_media_cache = shared_now
                     url = str(shared_now.get(cache_key) or "")
                     if url:
-                        return {"success": True, "url": url, "cached": False}
+                        return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
             except Exception:  # noqa: BLE001
                 pass
             cache = self._chat_media_cache_load()
             url = str(cache.get(cache_key) or "")
             if url:
-                return {"success": True, "url": url, "cached": False}
+                return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
         try:
             shared = self.get_data(self._CHAT_MEDIA_CACHE_KEY)
             if isinstance(shared, dict) and shared.get(cache_key):
                 self._chat_media_cache = dict(shared)
-                return {"success": True, "url": str(shared[cache_key]), "cached": False}
+                return {"success": True, "url": self._chat_public_media_url(shared[cache_key]), "cached": False}
         except Exception:  # noqa: BLE001
             pass
         return {"success": True, "url": "", "pending": True,
@@ -9137,7 +9146,7 @@ class WxMovieBot(_PluginBase):
         cache = self._chat_avatar_cache_load()
         url = str(cache.get(target) or "")
         if url:
-            return {"success": True, "url": url, "cached": True}
+            return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
         url = self._chat_avatar_from_db(target)
         if url:
             cache[target] = url
@@ -9145,7 +9154,7 @@ class WxMovieBot(_PluginBase):
                 self.save_data(self._CHAT_AVATAR_CACHE_KEY, cache)
             except Exception:  # noqa: BLE001
                 pass
-            return {"success": True, "url": url, "cached": True}
+            return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
         try:
             wait_sec = max(2, min(int(wait or 8), 20))
         except (TypeError, ValueError):
@@ -9163,13 +9172,13 @@ class WxMovieBot(_PluginBase):
                     self._chat_avatar_cache = shared_now
                     url = str(shared_now.get(target) or "")
                     if url:
-                        return {"success": True, "url": url, "cached": False}
+                        return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
             except Exception:  # noqa: BLE001
                 pass
             cache = self._chat_avatar_cache_load()
             url = str(cache.get(target) or "")
             if url:
-                return {"success": True, "url": url, "cached": False}
+                return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
         return {"success": True, "url": "", "pending": True,
                 "message": "手机模块暂未返回头像"}
 
@@ -9232,7 +9241,7 @@ class WxMovieBot(_PluginBase):
             pass
         try:
             arr = self.api_chat_avatar(wxid=target, wait=8)
-            info["avatar"] = str(arr.get("url") or "")
+            info["avatar"] = self._chat_public_media_url(str(arr.get("url") or ""))
         except Exception:  # noqa: BLE001
             pass
         return {"success": True, "contact": info}

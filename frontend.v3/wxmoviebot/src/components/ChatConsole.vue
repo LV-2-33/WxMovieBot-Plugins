@@ -433,7 +433,6 @@
           <div class="wxchat-profile-row"><span>备注</span><span>{{ profile.loading ? '读取中…' : (profile.remark || '-') }}</span></div>
           <div class="wxchat-profile-row"><span>微信号</span><span>{{ profile.loading ? '读取中…' : (profile.alias || '-') }}</span></div>
           <div class="wxchat-profile-row"><span>来源</span><span>{{ profile.loading ? '读取中…' : (profile.source || '-') }}</span></div>
-          <div class="wxchat-profile-row"><span>认证/实名</span><span>{{ profile.loading ? '读取中…' : (profile.verifyFlag ? ('已认证（verifyFlag=' + profile.verifyFlag + '）') : '本地微信库无实名信息') }}</span></div>
           <div v-if="profile.domainList" class="wxchat-profile-row"><span>域名</span><span>{{ profile.domainList }}</span></div>
           <div v-if="profile.email" class="wxchat-profile-row"><span>邮箱</span><span>{{ profile.email }}</span></div>
           <div v-if="profile.mobile" class="wxchat-profile-row"><span>手机</span><span>{{ profile.mobile }}</span></div>
