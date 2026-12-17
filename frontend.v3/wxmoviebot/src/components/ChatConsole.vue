@@ -1,5 +1,9 @@
 <template>
-  <div class="wxchat" :class="{ 'wxchat--has-room': !!activeRoomId }">
+  <div class="wxchat" :class="{ 'wxchat--has-room': !!activeRoomId }" @dragenter.prevent="onComposerDragOver" @dragover.prevent="onComposerDragOver" @dragleave="onComposerDragLeave" @drop.prevent="onComposerDrop">
+    <div v-if="dragOver" class="wxchat-drop-mask" aria-hidden="true">
+      <v-icon size="34" icon="mdi-file-upload-outline" />
+      <div>松开鼠标，添加文件到输入框</div>
+    </div>
     <transition name="wxchat-toast">
       <div v-if="toast.show" class="wxchat-toast" :class="`wxchat-toast--${toast.type}`" role="status">
         <v-icon size="15" :icon="toast.type === 'error' ? 'mdi-alert-circle-outline' : 'mdi-check-circle-outline'" />
@@ -573,6 +577,7 @@ const hasMoreMessages = ref(true)
 const loadingOlder = ref(false)
 const olderError = ref('')
 const roomMessageCache = new Map()
+const dragOver = ref(false)
 const MESSAGE_PAGE_SIZE = 100
 const failedImages = reactive(new Set())
 const failedAvatars = reactive(new Set())
@@ -1913,6 +1918,34 @@ function acceptFile(file) {
   attachment.value = { file, name: file.name || fallbackName, size: file.size || 0, kind, kindLabel, preview }
   sendError.value = ''
   return true
+}
+
+function hasDraggedFiles(e) {
+  const dt = e?.dataTransfer
+  if (!dt) return false
+  if (dt.files && dt.files.length) return true
+  return Array.from(dt.types || []).includes('Files')
+}
+
+function onComposerDragOver(e) {
+  if (!hasDraggedFiles(e)) return
+  dragOver.value = true
+  try { e.dataTransfer.dropEffect = 'copy' } catch (ignored) { /* noop */ }
+}
+
+function onComposerDragLeave(e) {
+  if (e?.currentTarget && e.currentTarget.contains(e.relatedTarget)) return
+  dragOver.value = false
+}
+
+function onComposerDrop(e) {
+  dragOver.value = false
+  const files = Array.from(e?.dataTransfer?.files || [])
+  const file = files[0]
+  if (!file) return
+  if (acceptFile(file)) {
+    showToast('已添加文件，点发送即可发送', 'success')
+  }
 }
 
 function onFileSelected(e) {
@@ -3939,4 +3972,6 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 .wxchat-load-older-btn { appearance: none; border: 1px solid var(--p115-border-hairline); background: var(--p115-bg-inset); color: var(--p115-text-secondary); border-radius: 999px; padding: 3px 10px; font: inherit; cursor: pointer; }
 .wxchat-load-older-btn:hover { background: var(--p115-bg-hover); color: var(--p115-text-primary); }
 .wxchat-load-older-end { opacity: 0.7; }
+
+.wxchat-drop-mask { position: absolute; inset: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; pointer-events: none; border: 2px dashed rgba(74, 222, 128, 0.8); border-radius: 14px; background: rgba(15, 23, 42, 0.72); color: #e5f8e9; font-size: 0.9rem; font-weight: 600; }
 </style>
