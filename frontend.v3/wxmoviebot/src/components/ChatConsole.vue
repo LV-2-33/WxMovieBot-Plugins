@@ -181,8 +181,12 @@
                   type="button"
                   class="wxchat-avatar wxchat-avatar--sm wxchat-avatar-btn"
                   :style="avatarStyle(item.senderLabel, item.sender)"
-                  :title="`查看 ${item.senderLabel} 资料`"
-                  @click.stop="openSenderProfile(item)"
+                  :title="`查看 ${item.senderLabel} 资料（长按 @TA）`"
+                  @click.stop="onAvatarClick(item)"
+                  @touchstart.passive="onAvatarTouchStart(item, $event)"
+                  @touchend="onAvatarTouchEnd"
+                  @touchmove="onAvatarTouchEnd"
+                  @contextmenu.prevent="mentionSender(item)"
                 >
                   <img v-if="item.avatar && !failedAvatars.has('msg:' + item.uid)" :src="item.avatar" alt="" class="wxchat-avatar-img" @error="markAvatarFailed('msg:' + item.uid)" />
                   <template v-else>{{ initialOf(item.senderLabel) }}</template>
@@ -428,10 +432,16 @@
           <div class="wxchat-profile-row"><span>微信昵称</span><span>{{ profile.loading ? '读取中…' : (profile.wechatNickname || '-') }}</span></div>
           <div class="wxchat-profile-row"><span>备注</span><span>{{ profile.loading ? '读取中…' : (profile.remark || '-') }}</span></div>
           <div class="wxchat-profile-row"><span>微信号</span><span>{{ profile.loading ? '读取中…' : (profile.alias || '-') }}</span></div>
+          <div class="wxchat-profile-row"><span>来源</span><span>{{ profile.loading ? '读取中…' : (profile.source || '-') }}</span></div>
+          <div class="wxchat-profile-row"><span>认证/实名</span><span>{{ profile.loading ? '读取中…' : (profile.verifyFlag ? ('已认证（verifyFlag=' + profile.verifyFlag + '）') : '本地微信库无实名信息') }}</span></div>
+          <div v-if="profile.domainList" class="wxchat-profile-row"><span>域名</span><span>{{ profile.domainList }}</span></div>
+          <div v-if="profile.email" class="wxchat-profile-row"><span>邮箱</span><span>{{ profile.email }}</span></div>
+          <div v-if="profile.mobile" class="wxchat-profile-row"><span>手机</span><span>{{ profile.mobile }}</span></div>
           <div class="wxchat-profile-row"><span>所在会话</span><span>{{ profile.roomName || profile.roomId }}</span></div>
           <div class="wxchat-profile-row"><span>会话类型</span><span>{{ profile.isGroup ? '群聊' : '私聊' }}</span></div>
         </div>
         <div class="wxchat-profile-actions">
+          <button v-if="profile.isGroup && !profile.isSelf" type="button" class="p115-btn p115-btn--primary p115-btn--sm" @click="mentionProfile">@TA</button>
           <button type="button" class="p115-btn p115-btn--subtle p115-btn--sm" :disabled="!profile.sender" @click="copyText(profile.sender)">复制 wxid</button>
           <button type="button" class="p115-btn p115-btn--primary p115-btn--sm" @click="profile.show = false">关闭</button>
         </div>
@@ -541,9 +551,11 @@ const attachment = ref(null)
 const uploading = ref(false)
 
 const actionMenu = reactive({ show: false, x: 0, y: 0, item: null })
-const profile = reactive({ show: false, name: '', sender: '', senderName: '', wechatNickname: '', remark: '', alias: '', groupNickname: '', roomName: '', roomId: '', isGroup: false, isSelf: false, avatar: '', loading: false })
+const profile = reactive({ show: false, name: '', sender: '', senderName: '', wechatNickname: '', remark: '', alias: '', groupNickname: '', roomName: '', roomId: '', isGroup: false, isSelf: false, avatar: '', loading: false, source: '', verifyFlag: 0, domainList: '', labels: '', email: '', mobile: '', uin: '' })
 const forwardDialog = reactive({ show: false, kind: '', item: null, target: '', query: '', _sending: false })
 let longPressTimer = null
+let avatarPressTimer = null
+let avatarLongPressed = false
 
 const toast = reactive({ show: false, text: '', type: 'info' })
 let toastTimer = null
@@ -1759,6 +1771,57 @@ function onMessageTouchEnd() {
   longPressTimer = null
 }
 
+function mentionName(name) {
+  const nm = String(name || '').trim()
+  if (!nm) return
+  const mention = `@${nm} `
+  const cur = sendContent.value
+  if (!cur.includes(mention)) {
+    const sep = cur && !/[\s\n]$/.test(cur) && !cur.endsWith('@') ? ' ' : ''
+    sendContent.value = cur + sep + mention
+  }
+  nextTick(() => composerInputRef.value?.focus())
+  showToast(`已 @${nm}`, 'success')
+}
+
+function mentionSender(item) {
+  clearTimeout(avatarPressTimer)
+  avatarPressTimer = null
+  if (!item || item.isSend) return
+  if (!activeRoom.value?.isGroup) {
+    showToast('私聊无需 @', 'info')
+    return
+  }
+  mentionName(item.senderName || item.senderLabel || '')
+}
+
+function mentionProfile() {
+  mentionName(profile.groupNickname || profile.name || '')
+  profile.show = false
+}
+
+function onAvatarTouchStart(item, event) {
+  avatarLongPressed = false
+  clearTimeout(avatarPressTimer)
+  avatarPressTimer = setTimeout(() => {
+    avatarLongPressed = true
+    mentionSender(item)
+  }, 500)
+}
+
+function onAvatarTouchEnd() {
+  clearTimeout(avatarPressTimer)
+  avatarPressTimer = null
+}
+
+function onAvatarClick(item) {
+  if (avatarLongPressed) {
+    avatarLongPressed = false
+    return
+  }
+  openSenderProfile(item)
+}
+
 async function openSenderProfile(item) {
   if (!item) return
   const sender = String(item.sender || '')
@@ -1775,6 +1838,13 @@ async function openSenderProfile(item) {
   profile.isGroup = Boolean(activeRoom.value?.isGroup)
   profile.isSelf = Boolean(item.isSend)
   profile.avatar = String(item.avatar || avatarUrls[sender] || '')
+  profile.source = ''
+  profile.verifyFlag = 0
+  profile.domainList = ''
+  profile.labels = ''
+  profile.email = ''
+  profile.mobile = ''
+  profile.uin = ''
   profile.loading = false
   if (item.isSend || !sender.startsWith('wxid_') || !hasApiGet.value) return
   profile.loading = true
@@ -1786,6 +1856,13 @@ async function openSenderProfile(item) {
     profile.wechatNickname = String(c.nickname || '')
     profile.remark = String(c.remark || '')
     profile.alias = String(c.alias || '')
+    profile.source = String(c.source || '')
+    profile.verifyFlag = Number(c.verifyFlag || 0)
+    profile.domainList = String(c.domainList || '')
+    profile.labels = String(c.labels || '')
+    profile.email = String(c.email || '')
+    profile.mobile = String(c.mobile || '')
+    profile.uin = String(c.uin || '')
     profile.groupNickname = String(c.groupNickname || profile.groupNickname || '')
     if (!profile.isGroup && (c.remark || c.nickname)) {
       profile.name = String(c.remark || c.nickname)
@@ -1912,6 +1989,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(longPressTimer)
   longPressTimer = null
+  clearTimeout(avatarPressTimer)
+  avatarPressTimer = null
   if (toastTimer) clearTimeout(toastTimer)
   msgSeq++
 })

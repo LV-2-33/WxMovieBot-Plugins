@@ -2883,7 +2883,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.21.1"
+    plugin_version = "3.21.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9076,7 +9076,17 @@ class WxMovieBot(_PluginBase):
             return {"success": False, "message": f"下发媒体读取失败：{error!r}", "url": ""}
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
-            time.sleep(0.3)
+            time.sleep(0.25)
+            # 多 worker：模块可能把回传落在另一个进程，必须每轮读共享数据刷新
+            try:
+                shared_now = self.get_data(self._CHAT_MEDIA_CACHE_KEY)
+                if isinstance(shared_now, dict):
+                    self._chat_media_cache = shared_now
+                    url = str(shared_now.get(cache_key) or "")
+                    if url:
+                        return {"success": True, "url": url, "cached": False}
+            except Exception:  # noqa: BLE001
+                pass
             cache = self._chat_media_cache_load()
             url = str(cache.get(cache_key) or "")
             if url:
@@ -9146,7 +9156,16 @@ class WxMovieBot(_PluginBase):
             return {"success": False, "message": f"下发头像读取失败：{error!r}", "url": ""}
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
-            time.sleep(0.25)
+            time.sleep(0.2)
+            try:
+                shared_now = self.get_data(self._CHAT_AVATAR_CACHE_KEY)
+                if isinstance(shared_now, dict):
+                    self._chat_avatar_cache = shared_now
+                    url = str(shared_now.get(target) or "")
+                    if url:
+                        return {"success": True, "url": url, "cached": False}
+            except Exception:  # noqa: BLE001
+                pass
             cache = self._chat_avatar_cache_load()
             url = str(cache.get(target) or "")
             if url:
@@ -9161,23 +9180,48 @@ class WxMovieBot(_PluginBase):
             return {"success": False, "message": "缺少 wxid", "contact": {}}
         info: Dict[str, Any] = {
             "wxid": target, "nickname": "", "remark": "", "alias": "",
-            "groupNickname": "", "avatar": "",
+            "groupNickname": "", "avatar": "", "source": "", "verifyFlag": 0,
+            "domainList": "", "labels": "", "descWordingId": "",
+            "email": "", "mobile": "", "uin": "",
         }
         try:
             safe = target.replace("'", "''")
-            sql = ("SELECT username, nickname, conRemark, alias FROM rcontact "
+            sql = ("SELECT username, nickname, conRemark, alias, domainList, verifyFlag, "
+                   "contactLabelIds, descWordingId, sourceExtInfo FROM rcontact "
                    "WHERE username='" + safe + "' LIMIT 1")
             resp = self.run_sql_sync(sql, wait=2) or {}
             result = resp.get("result") if isinstance(resp, dict) else None
             rows = (result or {}).get("rows") if isinstance(result, dict) else None
             if rows and isinstance(rows[0], (list, tuple)) and rows[0]:
-                row = list(rows[0]) + [""] * 4
+                row = list(rows[0]) + [""] * 9
                 info["wxid"] = str(row[0] or target)
                 info["nickname"] = str(row[1] or "")
                 info["remark"] = str(row[2] or "")
                 info["alias"] = str(row[3] or "")
+                info["domainList"] = str(row[4] or "")
+                try:
+                    info["verifyFlag"] = int(str(row[5] or "0"))
+                except (TypeError, ValueError):
+                    info["verifyFlag"] = 0
+                info["labels"] = str(row[6] or "")
+                info["descWordingId"] = str(row[7] or "")
+                info["source"] = str(row[8] or "")
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 查询联系人资料失败：{error!r}")
+        try:
+            safe = target.replace("'", "''")
+            esql = ("SELECT Uin, Email, Mobile FROM contact_ext WHERE username='"
+                    + safe + "' LIMIT 1")
+            eresp = self.run_sql_sync(esql, wait=2) or {}
+            eresult = eresp.get("result") if isinstance(eresp, dict) else None
+            erows = (eresult or {}).get("rows") if isinstance(eresult, dict) else None
+            if erows and isinstance(erows[0], (list, tuple)):
+                erow = list(erows[0]) + [""] * 3
+                info["uin"] = str(erow[0] or "")
+                info["email"] = str(erow[1] or "")
+                info["mobile"] = str(erow[2] or "")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             room_id = str(room or "").strip()
             if room_id:
