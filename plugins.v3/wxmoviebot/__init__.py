@@ -1004,12 +1004,6 @@ _ACTION_RESULT_RE = re.compile(
     r"已入库|整理完成|已整理|已删除订阅|已取消订阅)",
     re.IGNORECASE,
 )
-_ADMIN_INTENT_RE = re.compile(
-    r"(重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s|"
-    r"执行(命令|脚本)|运行(命令|脚本)|shell|bash|ssh\s|rm\s+-|删除(文件|目录|配置)|"
-    r"安装插件|卸载插件|重载插件|reload\s+plugin|修改(系统)?配置|计划任务|crontab|工作流)",
-    re.IGNORECASE,
-)
 _REFUSAL_RE = re.compile(
     r"(sorry[,，]?\s*i\s*(can'?t|cannot|am unable to)\s*(respond|answer|help)"
     r"|i'?m sorry[,，]?\s*(but\s*)?i\s*(can'?t|cannot)"
@@ -2893,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.19"
+    plugin_version = "3.23.21"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3149,7 +3143,6 @@ class WxMovieBot(_PluginBase):
             _fail_silent = False
         self._ai_fail_silent = _fail_silent
         self._auto_session_reset = self._as_bool(cfg.get("auto_session_reset"), True)
-        self._ai_block_admin = self._as_bool(cfg.get("ai_block_admin"), True)
         self._suppress_ai_action = self._as_bool(cfg.get("suppress_ai_action_result"), True)
         self._patch_thread_id_compat()
         try:
@@ -7253,13 +7246,8 @@ class WxMovieBot(_PluginBase):
                     and self._member_blocked_re.search(text))
 
     def is_admin_intent(self, text: str) -> bool:
-        body = str(text or "").strip()
-        if not (self._ai_block_admin and body and _ADMIN_INTENT_RE.search(body)):
-            return False
-        # 重启/关机类管理命令必须带 / 前缀；不带 / 的普通聊天一律不触发
-        if re.search(r"(重启|关机|停机|reboot|restart|shutdown|poweroff)", body, re.I):
-            return bool(re.match(r"^/(?:重启服务|重启|关机|停机|reboot|restart|shutdown|poweroff)(?:\s|$)", body, re.I))
-        return True
+        # 管理类意图拦截已移除；保留兼容空方法
+        return False
 
     def refusal_retry_mode(self) -> str:
         """拒答重试策略（off / same / two_stage）。"""
@@ -10584,7 +10572,6 @@ class WxMovieBot(_PluginBase):
             "drop_stale_answer": False,
             "ai_fail_silent": False,
             "auto_session_reset": True,
-            "ai_block_admin": True,
             "suppress_ai_action_result": True,
             "notice_dedupe_seconds": 30,
             "admin_talkers": "",

@@ -15,6 +15,9 @@
           </div>
         </div>
         <div class="d-flex align-center gap-2 flex-shrink-0">
+          <button type="button" class="p115-btn p115-btn--primary p115-btn--sm" title="返回聊天控制台" @click="$emit('switch')">
+            <v-icon size="15" icon="mdi-arrow-left" /><span class="d-none d-sm-inline">返回聊天</span>
+          </button>
           <button v-if="isDirty" type="button" class="p115-btn p115-btn--subtle p115-btn--sm" title="放弃当前修改并恢复至上次加载状态" @click="resetToLoaded">
             <v-icon size="15" icon="mdi-restore" /><span class="d-none d-sm-inline">还原更改</span>
           </button>

@@ -71,7 +71,6 @@ export const categories = [
           "ai_refusal_retry",
           "ai_refusal_retry_mode",
           "ai_fail_silent",
-          "ai_block_admin",
           "suppress_ai_action_result",
           "admin_block_reply"
         ]
@@ -522,10 +521,6 @@ export const fields = {
   "auto_session_reset": {
     "type": "switch",
     "label": "AI 失败/空回答时自动换新会话"
-  },
-  "ai_block_admin": {
-    "type": "switch",
-    "label": "拦截管理类意图（非管理员）"
   },
   "drop_stale_answer": {
     "type": "switch",
@@ -990,7 +985,6 @@ export const defaults = {
   "drop_stale_answer": false,
   "ai_fail_silent": false,
   "auto_session_reset": true,
-  "ai_block_admin": true,
   "suppress_ai_action_result": true,
   "notice_dedupe_seconds": 30,
   "admin_talkers": "",
