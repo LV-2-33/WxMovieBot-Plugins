@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.19.0"
+    plugin_version = "3.19.1"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8471,100 +8471,68 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
-        # 模块 history 已把群消息前缀换成「群昵称」，拿不到 wxid；再查一次原始 message 行，
-        # 从 "wxid_xxx:正文" 取回发送者 wxid，供头像资料显示与精确 @ 使用。
+        # 群聊：一次 SQL 同时补回原始发送者 wxid 与头像（img_flag），并缓存避免重复查询。
         if target.endswith("@chatroom"):
-            need_ids = []
+            incoming_ids = []
             for m in adapted:
-                if str(m.get("sender") or "") or not str(m.get("isSend")).lower() in ("false", "0"):
-                    if str(m.get("isSend")).lower() in ("false", "0") and not m.get("sender"):
-                        mid = str(m.get("msgId") or "")
-                        if mid.isdigit():
-                            need_ids.append(int(mid))
-                elif not m.get("sender") and str(m.get("isSend")).lower() in ("false", "0"):
+                if not _chat_as_bool(m.get("isSend")):
                     mid = str(m.get("msgId") or "")
                     if mid.isdigit():
-                        need_ids.append(int(mid))
-            if need_ids:
-                raw_sql = (
-                    "SELECT msgId, content FROM message WHERE talker='"
-                    + target.replace("'", "''") + "' AND msgId IN ("
-                    + ",".join(str(x) for x in sorted(set(need_ids))[:500])
-                    + ") LIMIT 500")
-                try:
-                    resp = self.run_sql_sync(raw_sql, wait=2) or {}
-                    result = resp.get("result") if isinstance(resp, dict) else None
-                    rows = (result or {}).get("rows") if isinstance(result, dict) else None
-                    senders: Dict[int, str] = {}
-                    for row in rows or []:
-                        if not isinstance(row, (list, tuple)) or len(row) < 2:
-                            continue
-                        try:
-                            rid = int(str(row[0]))
-                        except (TypeError, ValueError):
-                            continue
-                        hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", str(row[1] or ""))
-                        if hit:
-                            senders[rid] = hit.group(1)
-                    names_map: Dict[str, Any] = {}
-                    hit_names = (getattr(self, "_roomnames", None) or {}).get(target) or {}
-                    if isinstance(hit_names, dict) and isinstance(hit_names.get("names"), dict):
-                        names_map = hit_names["names"]
-                    for m in adapted:
-                        try:
-                            mid = int(str(m.get("msgId") or "0"))
-                        except (TypeError, ValueError):
-                            continue
-                        wxid = senders.get(mid)
-                        if wxid and not m.get("sender"):
-                            m["sender"] = wxid
-                            if names_map.get(wxid):
-                                m["senderName"] = str(names_map[wxid])
-                except Exception as error:  # noqa: BLE001
-                    logger.warning(f"{self.plugin_name} 查询群消息发送者 wxid 失败：{error!r}")
-        # 头像：img_flag.reserved1（大头像）/ reserved2（小头像），微信头像 CDN URL
-        avatar_users = sorted({
-            str(m.get("sender") or "") for m in adapted
-            if str(m.get("sender") or "") and str(m.get("sender")) != "self"
-        })
-        if not target.endswith("@chatroom"):
-            avatar_users.append(target)
-        if avatar_users:
-            try:
-                av_cache = getattr(self, "_chat_avatars", None)
-                if not isinstance(av_cache, dict):
-                    av_cache = {}
-                    self._chat_avatars = av_cache
-                missing = [u for u in avatar_users if u not in av_cache]
-                if not missing:
-                    for m in adapted:
-                        sender = str(m.get("sender") or "")
-                        av = av_cache.get(sender) or (av_cache.get(target) if not target.endswith("@chatroom") else "")
-                        if av:
-                            m["avatar"] = av
-                    raise StopIteration
-                in_list = ",".join("'" + u.replace("'", "''") + "'" for u in missing[:200])
-                av_sql = (
-                    "SELECT username, COALESCE(NULLIF(reserved1,''), NULLIF(reserved2,''), '') "
-                    "FROM img_flag WHERE username IN (" + in_list + ") LIMIT 200")
-                resp = self.run_sql_sync(av_sql, wait=2) or {}
-                result = resp.get("result") if isinstance(resp, dict) else None
-                rows = (result or {}).get("rows") if isinstance(result, dict) else None
-                avatars: Dict[str, str] = {}
-                for row in rows or []:
-                    if isinstance(row, (list, tuple)) and len(row) >= 2 and row[1]:
-                        avatars[str(row[0])] = str(row[1])
-                av_cache.update(avatars)
+                        incoming_ids.append(int(mid))
+            if incoming_ids:
+                raw_cache = getattr(self, "_chat_raw_cache", None)
+                if not isinstance(raw_cache, dict):
+                    raw_cache = {}
+                    self._chat_raw_cache = raw_cache
+                keys = [f"{target}#{mid}" for mid in sorted(set(incoming_ids))[:500]]
+                missing = [int(k.rsplit("#", 1)[1]) for k in keys if k not in raw_cache]
+                if missing:
+                    raw_sql = (
+                        "SELECT m.msgId, m.content, "
+                        "COALESCE(NULLIF(i.reserved1,''), NULLIF(i.reserved2,''), '') AS avatar "
+                        "FROM message m LEFT JOIN img_flag i ON i.username = "
+                        "CASE WHEN m.content LIKE 'wxid_%:%' "
+                        "THEN substr(m.content,1,instr(m.content,':')-1) ELSE '' END "
+                        "WHERE m.talker='" + target.replace("'", "''") + "' AND m.msgId IN ("
+                        + ",".join(str(x) for x in missing) + ") LIMIT 500")
+                    try:
+                        resp = self.run_sql_sync(raw_sql, wait=2) or {}
+                        result = resp.get("result") if isinstance(resp, dict) else None
+                        rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                        for row in rows or []:
+                            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                                continue
+                            try:
+                                rid = int(str(row[0]))
+                            except (TypeError, ValueError):
+                                continue
+                            raw_text = str(row[1] or "")
+                            hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", raw_text)
+                            raw_cache[f"{target}#{rid}"] = {
+                                "sender": hit.group(1) if hit else "",
+                                "avatar": str(row[2] or "") if len(row) > 2 else "",
+                            }
+                    except Exception as error:  # noqa: BLE001
+                        logger.warning(f"{self.plugin_name} 查询群消息发送者/头像失败：{error!r}")
+                names_map: Dict[str, Any] = {}
+                hit_names = (getattr(self, "_roomnames", None) or {}).get(target) or {}
+                if isinstance(hit_names, dict) and isinstance(hit_names.get("names"), dict):
+                    names_map = hit_names["names"]
                 for m in adapted:
-                    sender = str(m.get("sender") or "")
-                    if sender and sender != "self" and avatars.get(sender):
-                        m["avatar"] = avatars[sender]
-                    elif not target.endswith("@chatroom") and avatars.get(target):
-                        m["avatar"] = avatars[target]
-            except StopIteration:
-                pass
-            except Exception as error:  # noqa: BLE001
-                logger.warning(f"{self.plugin_name} 查询聊天头像失败：{error!r}")
+                    if _chat_as_bool(m.get("isSend")):
+                        continue
+                    mid = str(m.get("msgId") or "")
+                    info = raw_cache.get(f"{target}#{mid}") if mid.isdigit() else None
+                    if not isinstance(info, dict):
+                        continue
+                    wxid = str(info.get("sender") or "")
+                    avatar = str(info.get("avatar") or "")
+                    if wxid and not m.get("sender"):
+                        m["sender"] = wxid
+                    if wxid and names_map.get(wxid):
+                        m["senderName"] = str(names_map[wxid])
+                    if avatar:
+                        m["avatar"] = avatar
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 

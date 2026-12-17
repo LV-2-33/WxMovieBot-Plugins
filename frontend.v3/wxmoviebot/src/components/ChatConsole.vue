@@ -1139,10 +1139,12 @@ const renderedMessages = computed(() => {
     const senderLabel = m.isSend
       ? (m.senderName || '我')
       : (m.senderName || (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方')))
+    const avatar = m.avatar || (!m.isSend && activeRoom.value && !activeRoom.value.isGroup ? activeRoom.value.avatar : '')
     return {
       ...m,
       ...view,
       senderLabel,
+      avatar,
       timeLabel: ts ? formatClock(ts) : '',
       showDivider,
       dividerLabel,
