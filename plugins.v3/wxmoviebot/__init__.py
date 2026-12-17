@@ -2888,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.22.1"
+    plugin_version = "3.22.2"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8733,6 +8733,28 @@ class WxMovieBot(_PluginBase):
                         m["quoted_msg_id"] = q_mid
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 解析引用原始消息失败：{error!r}")
+        # 私聊：模块历史里的 senderName 常常是 cached_room_name 兜底成 wxid；
+        # 用 rcontact 的真实微信昵称（其次备注）覆盖，避免头像后显示 wxid_xxx。
+        if not target.endswith("@chatroom"):
+            try:
+                safe_room = target.replace("'", "''")
+                nsql = ("SELECT nickname, conRemark FROM rcontact WHERE username='"
+                        + safe_room + "' LIMIT 1")
+                nresp = self.run_sql_sync(nsql, wait=2) or {}
+                nresult = nresp.get("result") if isinstance(nresp, dict) else None
+                nrows = (nresult or {}).get("rows") if isinstance(nresult, dict) else None
+                display_name = ""
+                if nrows and isinstance(nrows[0], (list, tuple)) and nrows[0]:
+                    row = list(nrows[0]) + ["", ""]
+                    display_name = str(row[0] or row[1] or "").strip()
+                if not display_name:
+                    display_name = str(self.cached_room_name(target) or "").strip()
+                if display_name and not display_name.startswith("wxid_"):
+                    for m in adapted:
+                        if not _chat_as_bool(m.get("isSend")):
+                            m["senderName"] = display_name
+            except Exception as error:  # noqa: BLE001
+                logger.warning(f"{self.plugin_name} 查询私聊昵称失败：{error!r}")
         data = {"room": target, "messages": adapted, "count": len(adapted)}
         return {"success": True, **data, "message": message, "data": data}
 

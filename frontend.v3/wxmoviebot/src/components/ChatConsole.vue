@@ -1221,9 +1221,13 @@ const renderedMessages = computed(() => {
       prevTs = ts
       prevDay = day
     }
+    const rawSenderName = String(m.senderName || '').trim()
+    const senderNameBad = !rawSenderName || /^wxid_/i.test(rawSenderName) || rawSenderName === String(m.sender || '')
     const senderLabel = m.isSend
-      ? (m.senderName || '我')
-      : (m.senderName || (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方')))
+      ? (rawSenderName || '我')
+      : (senderNameBad
+        ? (activeRoom.value?.isGroup ? (m.sender || '群成员') : (activeRoom.value?.name || m.sender || '对方'))
+        : rawSenderName)
     const senderWxid = String(m.sender || '')
     const avatar = (senderWxid ? avatarUrls[senderWxid] : '') || m.avatar || (!m.isSend && activeRoom.value && !activeRoom.value.isGroup ? activeRoom.value.avatar : '')
     const mediaKey = m.hasMsgId && activeRoomId.value ? `${activeRoomId.value}|${m.msgId}` : ''
