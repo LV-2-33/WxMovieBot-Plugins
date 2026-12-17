@@ -231,8 +231,8 @@
                       <button
                         type="button"
                         class="wxchat-img-wrap"
-                        :title="item.kind === 'video' ? '点击查看视频封面' : '点击查看大图'"
-                        @click="openLightbox(item.previewUrl)"
+                        :title="item.kind === 'video' ? '播放视频' : '点击查看大图'"
+                        @click="item.kind === 'video' ? openVideoPlayback(item) : openLightbox(item.previewUrl)"
                       >
                         <img
                           :src="item.previewUrl"
@@ -243,7 +243,7 @@
                           @error="markImageFailed(item.uid)"
                         />
                         <span v-if="item.kind === 'video'" class="wxchat-video-badge">
-                          <v-icon size="15" icon="mdi-play" /> 视频
+                          <v-icon size="16" icon="mdi-play-circle" /> 播放视频
                         </span>
                       </button>
                     </template>
@@ -486,6 +486,32 @@
       </div>
     </div>
 
+    <!-- 视频播放 -->
+    <div v-if="videoModal.show" class="wxchat-video-mask" @click="closeVideoPlayback">
+      <div class="wxchat-video-box" @click.stop>
+        <div class="wxchat-video-head">
+          <span class="wxchat-video-title">{{ videoModal.title || '视频' }}</span>
+          <button type="button" class="wxchat-modal-close" title="关闭" @click="closeVideoPlayback"><v-icon size="18" icon="mdi-close" /></button>
+        </div>
+        <div v-if="videoModal.error" class="wxchat-video-error">
+          <v-icon size="22" icon="mdi-alert-circle-outline" /><span>{{ videoModal.error }}</span>
+        </div>
+        <div v-else-if="!videoModal.url" class="wxchat-video-loading">
+          <v-icon size="26" icon="mdi-loading" class="wxchat-spin" />
+          <span>正在从手机获取视频文件，请稍候…</span>
+        </div>
+        <video
+          v-else
+          :src="videoModal.url"
+          class="wxchat-video-player"
+          controls
+          autoplay
+          playsinline
+          @error="onVideoError"
+        ></video>
+      </div>
+    </div>
+
     <!-- 图片大图预览 -->
     <div v-if="lightboxUrl" class="wxchat-lightbox" title="点击关闭" @click="lightboxUrl = ''">
       <button type="button" class="wxchat-lightbox-close" title="关闭预览" @click.stop="lightboxUrl = ''">
@@ -543,6 +569,8 @@ const sending = ref(false)
 const sendError = ref('')
 
 const lightboxUrl = ref('')
+const videoModal = reactive({ show: false, room: '', msgId: '', url: '', loading: false, error: '', title: '' })
+let videoSeq = 0
 const fileInputRef = ref(null)
 const composerInputRef = ref(null)
 const replyQuote = ref(null)
@@ -1359,7 +1387,7 @@ async function hydrateQuotedMedia(roomId, list) {
   if (!hasApiGet.value || !roomId) return
   const targets = (list || []).filter((m) => {
     return (m.quotedKind === 'image' || m.quotedKind === 'video') && m.quotedMsgId
-  }).slice(-12)
+  })
   for (const m of targets) {
     const qRoom = m.quotedRoom || roomId
     const qKey = `q:${qRoom}|${m.quotedMsgId}`
@@ -1417,34 +1445,45 @@ async function hydrateMedia(roomId, list) {
     const base = Number(m.type) & 0xffff
     const isMedia = kind === 'image' || kind === 'video' || base === 3 || base === 43
     return isMedia && m.hasMsgId && m.msgId !== ''
-  }).slice(-16)
-  for (const m of targets) {
-    if (activeRoomId.value !== roomId) return
+  })
+  const pending = targets.filter((m) => {
     const key = `${roomId}|${m.msgId}`
-    if (mediaUrls[key] || mediaLoading.has(key) || mediaFailed.has(key)) continue
-    const kind = (String(m.kindHint || '').toLowerCase() === 'video' || (Number(m.type) & 0xffff) === 43) ? 'video' : 'image'
-    mediaLoading.add(key)
-    try {
-      const urlPath = `plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=18`
-      let res = await apiGet(urlPath)
-      let payload = unwrapData(res)
-      let url = payload?.url || res?.url || ''
-      if (!url && (payload?.pending || res?.pending)) {
-        await new Promise((resolve) => setTimeout(resolve, 1800))
-        if (activeRoomId.value !== roomId) return
-        res = await apiGet(urlPath)
-        payload = unwrapData(res)
-        url = payload?.url || res?.url || ''
+    return !mediaUrls[key] && !mediaLoading.has(key) && !mediaFailed.has(key)
+  })
+  if (!pending.length) return
+  let next = 0
+  async function worker() {
+    while (next < pending.length) {
+      if (activeRoomId.value !== roomId) return
+      const m = pending[next++]
+      const key = `${roomId}|${m.msgId}`
+      if (mediaUrls[key] || mediaLoading.has(key) || mediaFailed.has(key)) continue
+      const kind = (String(m.kindHint || '').toLowerCase() === 'video' || (Number(m.type) & 0xffff) === 43) ? 'video' : 'image'
+      mediaLoading.add(key)
+      try {
+        const urlPath = `plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=8`
+        let res = await apiGet(urlPath)
+        let payload = unwrapData(res)
+        let url = payload?.url || res?.url || ''
+        if (!url && (payload?.pending || res?.pending)) {
+          await new Promise((resolve) => setTimeout(resolve, 1200))
+          if (activeRoomId.value !== roomId) return
+          res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_media?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(m.msgId)}&kind=${kind}&wait=4`)
+          payload = unwrapData(res)
+          url = payload?.url || res?.url || ''
+        }
+        if (url) mediaUrls[key] = url
+        else mediaFailed.add(key)
+      } catch (e) {
+        mediaFailed.add(key)
+        console.warn('load message media failed', roomId, m.msgId, e)
+      } finally {
+        mediaLoading.delete(key)
       }
-      if (url) mediaUrls[key] = url
-      else mediaFailed.add(key)
-    } catch (e) {
-      mediaFailed.add(key)
-      console.warn('load message media failed', roomId, m.msgId, e)
-    } finally {
-      mediaLoading.delete(key)
     }
   }
+  const workers = Math.min(4, pending.length)
+  await Promise.all(Array.from({ length: workers }, () => worker()))
 }
 
 async function refreshAll() {
@@ -1532,6 +1571,66 @@ function markImageFailed(uid) {
 
 function openLightbox(url) {
   if (url) lightboxUrl.value = url
+}
+
+function closeVideoPlayback() {
+  videoSeq++
+  videoModal.show = false
+  videoModal.url = ''
+  videoModal.loading = false
+  videoModal.error = ''
+}
+
+async function pollVideoPlayback(seq, attempt = 0) {
+  if (!videoModal.show || seq !== videoSeq) return
+  const room = videoModal.room
+  const msgId = videoModal.msgId
+  if (!room || !msgId) return
+  try {
+    const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_video?room=${encodeURIComponent(room)}&msgId=${encodeURIComponent(msgId)}&wait=2`)
+    if (!videoModal.show || seq !== videoSeq) return
+    const data = unwrapData(res)
+    const url = data?.url || res?.url || ''
+    if (url) {
+      videoModal.url = url
+      videoModal.loading = false
+      return
+    }
+    if (attempt < 90) {
+      setTimeout(() => pollVideoPlayback(seq, attempt + 1), 1500)
+    } else {
+      videoModal.loading = false
+      videoModal.error = '视频获取超时：手机本地可能没有完整视频文件'
+    }
+  } catch (e) {
+    if (!videoModal.show || seq !== videoSeq) return
+    if (attempt < 90) {
+      setTimeout(() => pollVideoPlayback(seq, attempt + 1), 1800)
+    } else {
+      videoModal.loading = false
+      videoModal.error = `视频获取失败：${errMessage(e)}`
+    }
+  }
+}
+
+function openVideoPlayback(item) {
+  if (!item || !item.hasMsgId) return
+  const seq = ++videoSeq
+  videoModal.show = true
+  videoModal.room = activeRoomId.value
+  videoModal.msgId = item.msgId
+  videoModal.url = ''
+  videoModal.loading = true
+  videoModal.error = ''
+  videoModal.title = `视频 ${item.msgId}`
+  pollVideoPlayback(seq, 0)
+}
+
+function onVideoError() {
+  if (videoModal.url) {
+    videoModal.loading = false
+    videoModal.error = '视频无法播放：可能是编码不支持（如 HEVC）或文件尚未完整上传'
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3530,4 +3629,40 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
   border-radius: 6px;
   object-fit: cover;
 }
+
+/* ---------------- 视频播放 ---------------- */
+.wxchat-video-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.wxchat-video-box {
+  width: min(880px, 100%);
+  max-height: 90vh;
+  background: #0f1115;
+  color: #fff;
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+}
+.wxchat-video-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 12px; font-size: 0.8rem; color: #e5e7eb; border-bottom: 1px solid rgba(255,255,255,0.08);
+}
+.wxchat-video-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wxchat-video-box .wxchat-modal-close { color: #9ca3af; }
+.wxchat-video-player { display: block; width: 100%; max-height: calc(90vh - 48px); background: #000; outline: none; }
+.wxchat-video-loading, .wxchat-video-error {
+  min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  padding: 20px; color: #cbd5e1; font-size: 0.82rem; text-align: center;
+}
+.wxchat-video-error { color: #fca5a5; }
 </style>
