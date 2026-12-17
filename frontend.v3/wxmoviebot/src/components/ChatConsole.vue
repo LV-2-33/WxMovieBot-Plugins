@@ -235,8 +235,25 @@
                     @touchend="onMessageTouchEnd"
                     @touchmove="onMessageTouchEnd"
                   >
+                    <!-- 自定义表情（type=47 emoji） -->
+                    <template v-if="item.kind === 'emoji' && item.previewUrl && !failedImages.has(item.uid)">
+                      <button
+                        type="button"
+                        class="wxchat-emoji-wrap"
+                        title="点击查看大图"
+                        @click="openLightbox(item.previewUrl)"
+                      >
+                        <img
+                          :src="item.previewUrl"
+                          :alt="item.typeLabel || '表情'"
+                          class="wxchat-emoji-img"
+                          loading="lazy"
+                          @error="markImageFailed(item.uid)"
+                        />
+                      </button>
+                    </template>
                     <!-- 图片 / 视频预览 -->
-                    <template v-if="(item.kind === 'image' || item.kind === 'video') && item.previewUrl && !failedImages.has(item.uid)">
+                    <template v-else-if="(item.kind === 'image' || item.kind === 'video') && item.previewUrl && !failedImages.has(item.uid)">
                       <button
                         type="button"
                         class="wxchat-img-wrap"
@@ -1106,6 +1123,8 @@ function describeMessage(m) {
     mediaText = clipText(xmlUrl || m.url || '', 300)
     readable = title
   } else if (kind === 'emoji') {
+    const emojiSrc = String(m.emojiUrl || m.emoji_url || '').trim()
+    if (emojiSrc) previewUrl = emojiSrc
     readable = backendText || plain || xmlTitle || (xml ? cleanXmlText(content) : '') || '[表情]'
   } else if (kind === 'text' || kind === 'other') {
     readable = backendText || plain || (xml ? (xmlTitle || xmlDes || cleanXmlText(content)) : '') || (kind === 'other' ? `[${typeLabel}]` : '')
@@ -1242,6 +1261,9 @@ function normalizeMessage(raw, idx) {
     image,
     url,
     avatar,
+    emojiUrl: String(m.emoji_url ?? m.emojiUrl ?? '').trim(),
+    emojiWidth: Number(m.emoji_width ?? m.emojiWidth ?? 0) || 0,
+    emojiHeight: Number(m.emoji_height ?? m.emojiHeight ?? 0) || 0,
   }
 }
 
@@ -4092,4 +4114,8 @@ defineExpose({ refreshAll, loadRooms, loadMessages })
 .wxchat-load-older-end { opacity: 0.7; }
 
 .wxchat-drop-mask { position: absolute; inset: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; pointer-events: none; border: 2px dashed rgba(74, 222, 128, 0.8); border-radius: 14px; background: rgba(15, 23, 42, 0.72); color: #e5f8e9; font-size: 0.9rem; font-weight: 600; }
+
+.wxchat-bubble--emoji { padding: 0; border: none; background: transparent; box-shadow: none; }
+.wxchat-emoji-wrap { display: block; margin: 0; padding: 0; border: none; background: transparent; cursor: zoom-in; }
+.wxchat-emoji-img { display: block; width: auto; height: auto; max-width: min(160px, 100%); max-height: 160px; object-fit: contain; border-radius: 6px; }
 </style>

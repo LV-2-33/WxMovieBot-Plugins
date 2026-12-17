@@ -2893,7 +2893,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.13"
+    plugin_version = "3.23.14"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -7253,7 +7253,17 @@ class WxMovieBot(_PluginBase):
                     and self._member_blocked_re.search(text))
 
     def is_admin_intent(self, text: str) -> bool:
-        return bool(self._ai_block_admin and text and _ADMIN_INTENT_RE.search(text))
+        body = str(text or "").strip()
+        if not (self._ai_block_admin and body and _ADMIN_INTENT_RE.search(body)):
+            return False
+        # 「怎么重启」「为什么重启」这类讨论/提问不是管理命令
+        if re.search(r"(怎么|如何|为什么|为啥|咋|怎样|能不能|可不可以|是不是|会不会|要不要|该不该|哪里|哪个|谁|什么时候)[^，。.!?！？]{0,10}(重启|关机|停机|reboot|restart|shutdown|poweroff)", body, re.I):
+            return False
+        # 含系统动作词但不是请求式开头（例如“那怎么重启几遍就好了”）也不拦
+        if re.search(r"(重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s)", body, re.I) and not re.search(
+                r"^(?:[/!]|请|帮我|给我|帮忙|麻烦|把|你|立即|马上|现在|执行|运行|重启|关机|停机|reboot|restart|shutdown|poweroff|systemctl|docker\s|shell|bash|ssh\s|rm\s+-|删除|安装插件|卸载插件|重载插件|reload\s+plugin|修改|计划任务|crontab|工作流)", body, re.I):
+            return False
+        return True
 
     def refusal_retry_mode(self) -> str:
         """拒答重试策略（off / same / two_stage）。"""
@@ -8497,6 +8507,24 @@ class WxMovieBot(_PluginBase):
                 sender_name = str(_gn)
         kind = _chat_kind_of(body_raw, msg_type)
         text = html.unescape(_chat_readable_text(body_raw, msg_type))
+        emoji_url = ""
+        emoji_width = 0
+        emoji_height = 0
+        if kind == "emoji" and "<emoji" in body_raw.lower():
+            try:
+                emoji_xml = html.unescape(body_raw)
+                em = re.search(r'cdnurl\s*=\s*"([^"]+)"', emoji_xml, re.I) \
+                    or re.search(r'thumburl\s*=\s*"([^"]+)"', emoji_xml, re.I) \
+                    or re.search(r'externurl\s*=\s*"([^"]+)"', emoji_xml, re.I)
+                if em:
+                    emoji_url = html.unescape(em.group(1)).strip()
+                    emoji_url = emoji_url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                wm = re.search(r'width\s*=\s*"?(\d+)"?', emoji_xml, re.I)
+                hm = re.search(r'height\s*=\s*"?(\d+)"?', emoji_xml, re.I)
+                emoji_width = int(wm.group(1)) if wm else 0
+                emoji_height = int(hm.group(1)) if hm else 0
+            except Exception:  # noqa: BLE001
+                emoji_url = ""
         quoted_text = ""
         # 模块 history 把引用压成「回复正文（引用：原文）」纯文本；拆开供 UI 在气泡下方展示
         if "（引用：" in text:
@@ -8521,6 +8549,9 @@ class WxMovieBot(_PluginBase):
             "sender": sender,
             "senderName": sender_name,
             "quoted": quoted_text,
+            "emoji_url": emoji_url,
+            "emoji_width": emoji_width,
+            "emoji_height": emoji_height,
         })
         return out
 
