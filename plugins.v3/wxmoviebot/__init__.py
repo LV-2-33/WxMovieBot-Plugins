@@ -2887,7 +2887,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.29"
+    plugin_version = "3.23.30"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9597,7 +9597,7 @@ class WxMovieBot(_PluginBase):
                 logger.info(f"{self.plugin_name} 文件下载已回传：{target} msgId={mid} {file_name} {total}B")
             else:
                 cache = self._chat_video_cache_load()
-                cache[f"{target}#{mid}#v2"] = url
+                cache[f"{target}#{mid}#v3"] = url
                 if len(cache) > 300:
                     for old_key in list(cache.keys())[:100]:
                         cache.pop(old_key, None)
@@ -9620,7 +9620,7 @@ class WxMovieBot(_PluginBase):
             mid = 0
         if not target or mid <= 0:
             return {"success": False, "message": "缺少 room/msgId", "url": ""}
-        key = f"{target}#{mid}#v2"
+        key = f"{target}#{mid}#v3"
         cache = self._chat_video_cache_load()
         url = str(cache.get(key) or "")
         if url:
