@@ -40,6 +40,7 @@ WxMovieBot —— 把手机上的微信桥（WxBridge）接成 MoviePilot 的正
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import html
 import json
@@ -55,6 +56,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 _RE_HISTORY = re.compile(r"\[\[HISTORY:(\d{1,3})\]\]")
@@ -1403,6 +1405,8 @@ class WxBridgeModule(_ModuleBase):
             logger.info(f"{plugin.plugin_name} 非管理员请求清空记忆，忽略：{talker}")
             return None
 
+        if plugin.qqfarm_commands_enabled() and plugin.handle_qqfarm_command(payload, content):
+            return None
         if plugin.emby_commands_enabled() and plugin.handle_emby_command(payload, content):
             return None
 
@@ -2887,7 +2891,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.30"
+    plugin_version = "3.23.31"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3356,6 +3360,25 @@ class WxMovieBot(_PluginBase):
                 logger.warning(f"{self.plugin_name} 停旧轮换线程失败：{error!r}")
         self._emby = EmbySignup(self)
         self._emby.start()
+
+        # ---- QQ 农场（直接放在插件进程内，不单独起 adapter）
+        self._qqfarm_enabled = self._as_bool(cfg.get("qqfarm_enabled"), False)
+        self._qqfarm_url = str(cfg.get("qqfarm_url") or "http://192.168.10.2:3007").rstrip("/")
+        self._qqfarm_admin_username = str(cfg.get("qqfarm_admin_username") or "").strip()
+        self._qqfarm_admin_password = str(cfg.get("qqfarm_admin_password") or "")
+        self._qqfarm_group_allow = self._as_bool(cfg.get("qqfarm_group_allow"), False)
+        self._qqfarm_unbind_admin_only = self._as_bool(cfg.get("qqfarm_unbind_admin_only"), True)
+        old_qf = getattr(self, "_qqfarm", None)
+        if old_qf is not None:
+            try:
+                old_qf.stop()
+            except Exception:
+                pass
+        self._qqfarm = None
+        try:
+            self._qqfarm = QqFarmSignup(self)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 加载 QQ 农场模块失败：{error!r}")
 
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 初始化：enabled={self._enabled} "
@@ -7220,6 +7243,20 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001 - 排队消息处理失败只记日志
             logger.error(f"{self.plugin_name} 重放排队消息失败：{error!r}")
 
+    def qqfarm_commands_enabled(self) -> bool:
+        return bool(getattr(self, "_qqfarm_enabled", False)
+                    and getattr(self, "_qqfarm", None) is not None)
+
+    def handle_qqfarm_command(self, payload: Dict[str, Any], text: str) -> bool:
+        signup = getattr(self, "_qqfarm", None)
+        if signup is None or not getattr(self, "_qqfarm_enabled", False):
+            return False
+        try:
+            return signup.handle_command(payload, text)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} QQ农场命令处理异常：{error!r}")
+            return True
+
     def emby_signup(self) -> Optional[EmbySignup]:
         return getattr(self, "_emby", None)
 
@@ -10696,6 +10733,12 @@ class WxMovieBot(_PluginBase):
             "emby_rotate_minutes": 5,
             "emby_group_allow": True,
             "emby_login_url": "",
+            "qqfarm_enabled": False,
+            "qqfarm_url": "http://192.168.10.2:3007",
+            "qqfarm_admin_username": "",
+            "qqfarm_admin_password": "",
+            "qqfarm_group_allow": False,
+            "qqfarm_unbind_admin_only": True,
             "share_parse": True,
             "share_parse_cover": False,
             "share_quote": True,
@@ -10924,3 +10967,595 @@ class WxMovieBot(_PluginBase):
                         "text": line}}]}]}
             for line in lines
         ]
+
+# ---- QQ farm integration (same plugin module, same pattern as EmbySignup) ----
+class _FarmError(Exception):
+    pass
+
+
+class QqFarmSignup:
+    """QQ 农场扫码、绑定、状态查询和账号认领。"""
+
+    BINDINGS_KEY = "qqfarm_bindings"
+    SESSIONS_KEY = "qqfarm_sessions"
+
+    def __init__(self, plugin: Any):
+        self.plugin = plugin
+        self._lock = threading.RLock()
+        self._token = ""
+        self._token_at = 0.0
+        self._stop = threading.Event()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+        try:
+            self._load_sessions()
+        except Exception:
+            self._sessions = {}
+
+    # ------------------------------------------------------------------ 基础
+    def _cfg(self, name: str, default: Any = "") -> Any:
+        return getattr(self.plugin, name, default)
+
+    def _url(self) -> str:
+        return str(self._cfg("_qqfarm_url", "http://192.168.10.2:3007") or "").rstrip("/")
+
+    def _save_data(self, key: str, value: Any) -> None:
+        self.plugin.save_data(key, value)
+
+    def _get_data(self, key: str, default: Any) -> Any:
+        try:
+            value = self.plugin.get_data(key)
+            return value if value is not None else default
+        except Exception:
+            return default
+
+    def _load_sessions(self) -> None:
+        raw = self._get_data(self.SESSIONS_KEY, {})
+        self._sessions = raw if isinstance(raw, dict) else {}
+
+    def _save_sessions(self) -> None:
+        self._save_data(self.SESSIONS_KEY, self._sessions)
+
+    def _bindings(self) -> Dict[str, Any]:
+        raw = self._get_data(self.BINDINGS_KEY, {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_bindings(self, bindings: Dict[str, Any]) -> None:
+        self._save_data(self.BINDINGS_KEY, bindings)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ------------------------------------------------------------------ HTTP
+    def _request(self, method: str, path: str, body: Optional[dict] = None,
+                 timeout: int = 20, auth: bool = True) -> dict:
+        headers = {"Accept": "application/json"}
+        if auth:
+            token = self._admin_token()
+            if token:
+                headers["x-admin-token"] = token
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self._url() + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() or b""
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                payload = {"error": raw.decode("utf-8", "replace")[:300]}
+            payload.setdefault("_http_status", exc.code)
+            return payload
+        except Exception as exc:
+            raise _FarmError(f"连不上 QQ 农场：{type(exc).__name__}: {exc}") from exc
+        try:
+            return json.loads(raw.decode("utf-8", "replace")) if raw else {}
+        except ValueError:
+            return {"_raw": raw.decode("utf-8", "replace")[:1000]}
+
+    def _admin_token(self) -> str:
+        with self._lock:
+            if self._token and time.time() - self._token_at < 1800:
+                return self._token
+            user = str(self._cfg("_qqfarm_admin_username", "") or "")
+            password = str(self._cfg("_qqfarm_admin_password", "") or "")
+            if not user or not password:
+                return ""
+            payload = self._request(
+                "POST", "/api/login",
+                {"username": user, "password": password},
+                timeout=15, auth=False,
+            )
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            token = str(data.get("token") or payload.get("token") or "").strip()
+            if not token:
+                raise _FarmError("QQ 农场管理员登录失败：没有返回 token")
+            self._token, self._token_at = token, time.time()
+            return token
+
+    @staticmethod
+    def _data(payload: dict) -> dict:
+        data = payload.get("data")
+        if isinstance(data, dict):
+            return data
+        data = payload.get("Data")
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _ok(payload: dict) -> bool:
+        if payload.get("ok") is True or payload.get("Success") is True:
+            return True
+        return "_http_status" not in payload
+
+    def _accounts(self) -> List[dict]:
+        payload = self._request("GET", "/api/accounts")
+        if not self._ok(payload):
+            raise _FarmError(str(payload.get("error") or payload.get("Message") or "读取农场账号失败"))
+        data = self._data(payload)
+        accounts = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+        return [a for a in accounts if isinstance(a, dict)]
+
+    def _account(self, account_id: str) -> Optional[dict]:
+        return next((a for a in self._accounts() if str(a.get("id")) == str(account_id)), None)
+
+    # ------------------------------------------------------------------ 状态
+    @staticmethod
+    def _login_state(account: dict) -> tuple[str, str]:
+        if account.get("disabled"):
+            return "disabled", "已停用"
+        if account.get("needsWxRescan"):
+            return "wx_needs_rescan", "微信登录失效，需要重新扫码"
+        exp = account.get("wxCredentialExpiresAt")
+        if exp and int(exp) * 1000 < int(time.time() * 1000):
+            return "wx_expired", "微信登录凭证已过期"
+        if account.get("connected") and account.get("running"):
+            return "active", "正常"
+        if account.get("recovery"):
+            return "recovering", "正在恢复连接"
+        return "offline", "离线"
+
+    @staticmethod
+    def _summary(account: dict) -> dict:
+        account_id = str(account.get("id") or account.get("accountId") or "")
+        name = str(account.get("name") or account.get("nick") or account_id)
+        state, text = QqFarmSignup._login_state(account)
+        return {
+            "account_id": account_id,
+            "display_name": name,
+            "login_state": state,
+            "status_text": text,
+            "connected": bool(account.get("connected")),
+            "running": bool(account.get("running")),
+            "wxid": str(account.get("wxid") or ""),
+        }
+
+    def _binding(self, wxid: str) -> Optional[dict]:
+        rec = self._bindings().get(wxid)
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def _binding_by_account(self, account_id: str) -> Optional[tuple[str, dict]]:
+        for wxid, rec in self._bindings().items():
+            if str((rec or {}).get("farm_account_id") or "") == str(account_id):
+                return str(wxid), dict(rec)
+        return None
+
+    # ------------------------------------------------------------------ 二维码
+    def _start_qr(self, wxid: str, talker: str) -> dict:
+        payload = self._request(
+            "POST", "/api/proxy", {"action": "getqr"}, timeout=90
+        )
+        if not self._ok(payload):
+            raise _FarmError(str(payload.get("Message") or payload.get("msg")
+                                 or payload.get("error") or "获取微信二维码失败"))
+        data = self._data(payload)
+        upstream_uuid = str(data.get("Uuid") or data.get("uuid") or "").strip()
+        qr_b64 = str(data.get("QrBase64") or data.get("qrBase64") or "").strip()
+        if not upstream_uuid or not qr_b64:
+            raise _FarmError("上游未返回微信二维码或会话 ID")
+        sid = uuid.uuid4().hex
+        t = int(time.time())
+        expires = t + 300
+        try:
+            raw_exp = int(data.get("ExpiresAt") or 0)
+            if raw_exp > 0:
+                expires = max(t + 60, min(t + 3600, raw_exp // 1000))
+        except Exception:
+            pass
+        now = int(time.time())
+        rec = {
+            "session_id": sid,
+            "upstream_uuid": upstream_uuid,
+            "owner_wxid": wxid,
+            "owner_talker": talker,
+            "state": "waiting",
+            "qr_b64": qr_b64,
+            "created_at": now,
+            "expires_at": expires,
+            "first_scanned_at": 0,
+            "claimed_at": 0,
+            "wxid": "",
+            "nickname": "",
+            "avatar": "",
+            "account_id": "",
+        }
+        with self._lock:
+            self._sessions[sid] = rec
+            self._save_sessions()
+        return rec
+
+    def _send_qr(self, talker: str, rec: dict) -> None:
+        """把上游 base64 二维码写入插件上传目录，再按现有文件 URL 发送到微信。"""
+        b64 = str(rec.get("qr_b64") or "")
+        try:
+            raw = base64.b64decode(b64.split(",", 1)[-1])
+        except Exception:
+            raw = b""
+        if not raw:
+            self.plugin.enqueue_for_wechat(talker, "二维码生成失败，请重试")
+            return
+        try:
+            upload_dir = str(getattr(self.plugin, "_CHAT_UPLOAD_DIR", "") or "")
+            if not upload_dir:
+                raise RuntimeError("upload dir unavailable")
+            os.makedirs(upload_dir, exist_ok=True)
+            key = "qr_" + uuid.uuid4().hex[:20]
+            name = "qr.png"
+            path = os.path.join(upload_dir, key + "__" + name)
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            base = str(getattr(self.plugin, "_bridge_public_base", "") or "").rstrip("/")
+            if not base:
+                try:
+                    base = str(self.plugin.get_data("bridge_public_base") or "").rstrip("/")
+                except Exception:
+                    base = ""
+            if not base:
+                self.plugin.enqueue_for_wechat(talker, "二维码已生成，但 MoviePilot 还没有桥接回源地址")
+                return
+            token, _port = self.plugin._host_credential()
+            query = f"key={key}&name={urllib.parse.quote(name)}"
+            if token:
+                query += "&apikey=" + urllib.parse.quote(str(token))
+            url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
+            self.plugin.enqueue_image_for_wechat(talker, url)
+            self.plugin.enqueue_for_wechat(talker, "请用微信扫一扫上面的二维码，并在手机上确认登录。")
+        except Exception as exc:
+            self.plugin.enqueue_for_wechat(talker, f"二维码发送失败：{exc}")
+
+    def _check_qr(self, rec: dict) -> dict:
+        payload = self._request(
+            "POST", "/api/proxy",
+            {"action": "checkqr", "uuid": rec.get("upstream_uuid")},
+            timeout=90,
+        )
+        data = self._data(payload)
+        acct = data.get("acctSectResp") or data.get("AcctSectResp") or {}
+        if isinstance(acct, dict) and acct:
+            wxid = str(acct.get("userName") or acct.get("wxid") or acct.get("Wxid") or "").strip()
+            if wxid:
+                return {
+                    "status": "confirmed",
+                    "wxid": wxid,
+                    "nickname": str(acct.get("nickName") or acct.get("nickname") or "微信用户"),
+                    "avatar": str(acct.get("avatar") or acct.get("headImgUrl") or ""),
+                }
+        st = data.get("status") if data.get("status") is not None else payload.get("status")
+        if st in (0, "0", "waiting"):
+            return {"status": "waiting"}
+        if st in (1, "1", "scanned", "confirming"):
+            return {"status": "scanned"}
+        if st in (2, "2", "confirmed"):
+            return {"status": "confirmed"}
+        error = str(payload.get("Message") or payload.get("msg") or payload.get("error") or "")
+        return {"status": "error", "error": error}
+
+    def _create_account(self, rec: dict, data: dict) -> tuple[str, str]:
+        wxid = str(data.get("wxid") or "").strip()
+        nickname = str(data.get("nickname") or "微信用户").strip()
+        avatar = str(data.get("avatar") or "")
+        payload = self._request(
+            "POST", "/api/proxy",
+            {"action": "jslogin", "wxid": wxid, "sessionId": rec.get("upstream_uuid")},
+            timeout=90,
+        )
+        code_data = self._data(payload)
+        farm_code = str(code_data.get("code") or code_data.get("Code") or "").strip()
+        if not farm_code:
+            raise _FarmError("换取农场 Code 失败：" +
+                             str(payload.get("Message") or payload.get("error") or "无 Code"))
+        account_name = nickname or ("微信账号" + str(int(time.time())))
+        created = self._request(
+            "POST", "/api/accounts",
+            {
+                "platform": "wx", "loginType": "wx_qr", "wxid": wxid,
+                "name": account_name, "avatar": avatar, "code": farm_code,
+                "wxSessionId": rec.get("upstream_uuid"),
+            },
+            timeout=90,
+        )
+        if not self._ok(created):
+            raise _FarmError("创建农场账号失败：" +
+                             str(created.get("error") or created.get("Message") or created))
+        result = self._data(created)
+        accounts = result.get("accounts") if isinstance(result.get("accounts"), list) else []
+        account_id = ""
+        for account in accounts:
+            if isinstance(account, dict) and str(account.get("wxid") or "") == wxid:
+                account_id = str(account.get("id") or "")
+                break
+        if not account_id:
+            startup = created.get("startup") if isinstance(created.get("startup"), dict) else {}
+            account_id = str(startup.get("accountId") or "")
+        if not account_id and accounts:
+            account_id = str((accounts[-1] or {}).get("id") or "")
+        if not account_id:
+            raise _FarmError("上游创建成功但没有返回账号 ID")
+        return account_id, account_name
+
+    def _poll_loop(self, sid: str) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                rec = self._sessions.get(sid)
+                if not rec or rec.get("state") in ("complete", "cancelled", "failed"):
+                    return
+                rec = dict(rec)
+            try:
+                check = self._check_qr(rec)
+                status = check.get("status")
+                with self._lock:
+                    live = self._sessions.get(sid)
+                    if not live:
+                        return
+                    now = int(time.time())
+                    if now >= int(live.get("expires_at") or 0) and live.get("state") not in ("qr_expired",):
+                        live["state"] = "qr_expired"
+                        live["qr_expired_at"] = now
+                        self._save_sessions()
+                    if status in ("scanned", "confirmed") and not live.get("first_scanned_at"):
+                        live["first_scanned_at"] = now
+                        live["claimed_at"] = now
+                        live["state"] = "claimed"
+                        self._save_sessions()
+                    if status == "confirmed" and check.get("wxid"):
+                        live.update({
+                            "owner_wxid": live.get("owner_wxid") or rec.get("owner_wxid"),
+                            "first_scanned_at": live.get("first_scanned_at") or now,
+                            "claimed_at": live.get("claimed_at") or now,
+                            "state": "claimed",
+                            "wxid": check.get("wxid") or "",
+                            "nickname": check.get("nickname") or "",
+                            "avatar": check.get("avatar") or "",
+                        })
+                        self._save_sessions()
+                        try:
+                            account_id, name = self._create_account(live, check)
+                        except Exception as exc:
+                            live["state"] = "failed"
+                            live["error"] = str(exc)
+                            self._save_sessions()
+                            self.plugin.enqueue_for_wechat(
+                                str(live.get("owner_talker") or ""), f"QQ 农场创建账号失败：{exc}"
+                            )
+                            return
+                        # 账号唯一性检查
+                        conflict = self._binding_by_account(account_id)
+                        owner = str(live.get("owner_wxid") or "")
+                        if conflict and conflict[0] != owner:
+                            live["state"] = "failed"
+                            live["error"] = "account already bound"
+                            self._save_sessions()
+                            self.plugin.enqueue_for_wechat(
+                                str(live.get("owner_talker") or ""),
+                                "QQ 农场账号已绑定其他微信，本次登录不写入绑定。",
+                            )
+                            return
+                        bindings = self._bindings()
+                        bindings[owner] = {
+                            "wxid": owner,
+                            "talker": live.get("owner_talker") or owner,
+                            "service": "qqfarm",
+                            "farm_account_id": account_id,
+                            "display_name": name,
+                            "state": "active",
+                            "first_scanned_at": live.get("first_scanned_at") or now,
+                            "claimed_at": live.get("claimed_at") or now,
+                            "bound_at": now,
+                            "bound_by": "self",
+                            "status": "active",
+                            "login_state": "active",
+                        }
+                        self._save_bindings(bindings)
+                        live["account_id"] = account_id
+                        live["nickname"] = name
+                        live["state"] = "complete"
+                        self._save_sessions()
+                        self.plugin.enqueue_for_wechat(
+                            str(live.get("owner_talker") or ""),
+                            f"✅ QQ 农场绑定成功\n账号 ID：{account_id}\n昵称：{name}",
+                        )
+                        return
+                    if status == "error" and live.get("state") == "qr_expired":
+                        # 二维码过期不丢登录；继续等上游迟到结果。
+                        self._save_sessions()
+            except Exception as exc:
+                with self._lock:
+                    live = self._sessions.get(sid)
+                    if live:
+                        live["last_error"] = str(exc)
+                        self._save_sessions()
+            if self._stop.wait(2.0):
+                return
+
+    # ------------------------------------------------------------------ 命令
+    @staticmethod
+    def _parse(content: str) -> Optional[tuple[str, List[str]]]:
+        raw = str(content or "").strip().replace("／", "/")
+        if not raw.startswith("/"):
+            return None
+        parts = raw.split()
+        aliases = {
+            "/农场绑定": "bind", "/农场重登": "relogin",
+            "/农场解绑": "unbind", "/农场状态": "status",
+            "/农场收益": "income", "/农场升级": "upgrade",
+            "/农场未绑定": "unbound", "/农场认领": "claim",
+            "/取消登录": "cancel",
+        }
+        action = aliases.get(parts[0].casefold())
+        return (action, parts[1:]) if action else None
+
+    def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
+        parsed = self._parse(content)
+        if parsed is None:
+            return False
+        action, args = parsed
+        talker = str(payload.get("talker") or "").strip()
+        sender = str(payload.get("sender") or "").strip()
+        wxid = sender or talker
+        is_group = bool(payload.get("isGroup")) or talker.endswith("@chatroom")
+        is_admin = False
+        try:
+            is_admin = bool(self.plugin.is_admin_talker(talker, sender))
+        except Exception:
+            pass
+        if is_group and not bool(self._cfg("_qqfarm_group_allow", False)) and action in (
+            "bind", "relogin", "unbind", "claim", "cancel"
+        ):
+            self.plugin.enqueue_for_wechat(talker, "QQ 农场绑定/解绑请在私聊操作。")
+            return True
+        try:
+            if action in ("bind", "relogin"):
+                if self._binding(wxid):
+                    self.plugin.enqueue_for_wechat(
+                        talker, f"本微信已绑定 QQ 农场 {self._binding(wxid).get('farm_account_id')}，先 /农场解绑。"
+                    )
+                    return True
+                rec = self._start_qr(wxid, talker)
+                self.plugin.enqueue_for_wechat(talker, "正在生成微信登录二维码…")
+                self._send_qr(talker, rec)
+                t = threading.Thread(target=self._poll_loop, args=(rec["session_id"],), daemon=True)
+                t.start()
+                return True
+            if action == "cancel":
+                with self._lock:
+                    active = [s for s in self._sessions.values()
+                              if s.get("owner_wxid") == wxid and s.get("state") not in ("complete", "failed")]
+                    for s in active:
+                        s["state"] = "cancelled"
+                    self._save_sessions()
+                self.plugin.enqueue_for_wechat(talker, "已取消当前 QQ 农场扫码。" if active else "没有待取消的 QQ 农场扫码。")
+                return True
+            if action == "unbind":
+                rec = self._binding(wxid)
+                if not rec:
+                    self.plugin.enqueue_for_wechat(talker, "本微信还没有绑定 QQ 农场。")
+                    return True
+                account_id = str(rec.get("farm_account_id") or "")
+                if not is_admin and bool(self._cfg("_qqfarm_unbind_admin_only", True)):
+                    self.plugin.enqueue_for_wechat(talker, "解绑需要管理员操作。")
+                    return True
+                payload_delete = self._request("DELETE", f"/api/accounts/{urllib.parse.quote(account_id)}")
+                if not self._ok(payload_delete):
+                    self.plugin.enqueue_for_wechat(talker, f"QQ 农场解绑失败：{payload_delete.get('error') or '上游删除失败'}")
+                    return True
+                with self._lock:
+                    bindings = self._bindings()
+                    bindings.pop(wxid, None)
+                    self._save_bindings(bindings)
+                self.plugin.enqueue_for_wechat(talker, f"✅ 已解绑并删除本地 QQ 农场账号：{account_id}")
+                return True
+            if action == "status":
+                rec = self._binding(wxid)
+                if not rec:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场：未绑定（发送 /农场绑定）")
+                    return True
+                account = self._account(str(rec.get("farm_account_id") or ""))
+                if not account:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场：绑定账号已不在上游")
+                    return True
+                s = self._summary(account)
+                self.plugin.enqueue_for_wechat(
+                    talker,
+                    f"QQ 农场状态\n账号：{s['account_id']} / {s['display_name']}\n登录：{s['status_text']}",
+                )
+                return True
+            if action == "unbound":
+                accounts = self._accounts()
+                bound = {str((r or {}).get("farm_account_id") or "") for r in self._bindings().values()}
+                rows = [self._summary(a) for a in accounts
+                        if str(a.get("id") or "") not in bound]
+                if not rows:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场没有未绑定账号。")
+                    return True
+                lines = ["QQ 农场未绑定账号", ""]
+                lines += [f"{i}. {s['account_id']} / {s['display_name']} / {s['status_text']}"
+                          for i, s in enumerate(rows, 1)]
+                self.plugin.enqueue_for_wechat(talker, "\n".join(lines))
+                return True
+            if action == "claim":
+                if not args:
+                    self.plugin.enqueue_for_wechat(talker, "用法：/农场认领 <农场账号ID>")
+                    return True
+                account_id = args[0].strip()
+                if self._binding(wxid):
+                    self.plugin.enqueue_for_wechat(talker, "本微信已绑定 QQ 农场，先 /农场解绑。")
+                    return True
+                with self._lock:
+                    conflict = self._binding_by_account(account_id)
+                    if conflict:
+                        self.plugin.enqueue_for_wechat(talker, "该 QQ 农场账号已被其他微信绑定。")
+                        return True
+                    account = self._account(account_id)
+                    if not account:
+                        self.plugin.enqueue_for_wechat(talker, "没有找到该 QQ 农场账号。")
+                        return True
+                    b = self._bindings()
+                    b[wxid] = {
+                        "wxid": wxid, "talker": talker, "service": "qqfarm",
+                        "farm_account_id": account_id,
+                        "display_name": str(account.get("name") or account.get("nick") or account_id),
+                        "state": "claimed", "bound_at": int(time.time()),
+                        "bound_by": "self", "status": "claimed",
+                        "login_state": self._login_state(account)[0],
+                    }
+                    self._save_bindings(b)
+                self.plugin.enqueue_for_wechat(talker, f"✅ 已认领 QQ 农场账号：{account_id}")
+                return True
+            if action in ("income", "upgrade"):
+                rec = self._binding(wxid)
+                if not rec:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场：未绑定")
+                    return True
+                account = self._account(str(rec.get("farm_account_id") or ""))
+                if not account:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场账号不存在。")
+                    return True
+                if action == "upgrade":
+                    level = account.get("level")
+                    exp = account.get("exp", account.get("experience"))
+                    next_exp = account.get("nextExp", account.get("next_level_exp"))
+                    if level is None:
+                        self.plugin.enqueue_for_wechat(talker, "QQ 农场升级进度：上游暂未提供等级/经验字段。")
+                    else:
+                        self.plugin.enqueue_for_wechat(
+                            talker, f"QQ 农场升级进度\n账号：{rec.get('farm_account_id')}\n等级：{level}\n经验：{exp}/{next_exp}")
+                    return True
+                # 当前先尝试从账号快照字段读今日收益；后续按事件采集接入。
+                income = account.get("todayIncome") or account.get("today_income")
+                if isinstance(income, dict):
+                    self.plugin.enqueue_for_wechat(
+                        talker, f"QQ 农场今日收益：净收益 {income.get('net', '—')}，毛收益 {income.get('gross', '—')}，支出 {income.get('expense', '—')}")
+                else:
+                    self.plugin.enqueue_for_wechat(talker, "QQ 农场今日收益：暂无已确认统计数据。")
+                return True
+        except _FarmError as exc:
+            self.plugin.enqueue_for_wechat(talker, f"QQ 农场操作失败：{exc}")
+            return True
+        except Exception as exc:
+            self.plugin.enqueue_for_wechat(talker, f"QQ 农场操作异常：{type(exc).__name__}: {exc}")
+            return True
+        return True

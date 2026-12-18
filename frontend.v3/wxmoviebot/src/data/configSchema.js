@@ -263,6 +263,25 @@ export const categories = [
         ]
       }
     ]
+  },
+  {
+    "key": "qqfarm",
+    "label": "QQ农场",
+    "icon": "mdi-sprout-outline",
+    "color": "#22c55e",
+    "groups": [
+      {
+        "key": "QQ农场账号命令",
+        "fields": [
+          "qqfarm_enabled",
+          "qqfarm_url",
+          "qqfarm_admin_username",
+          "qqfarm_admin_password",
+          "qqfarm_group_allow",
+          "qqfarm_unbind_admin_only"
+        ]
+      }
+    ]
   }
 ];
 
@@ -877,6 +896,33 @@ export const fields = {
     "label": "登录地址（发给用户的那个，如 https://emby.example.com）",
     "placeholder": "留空 = 用 MoviePilot 媒体服务器里的地址"
   },
+  "qqfarm_enabled": {
+    "type": "switch",
+    "label": "启用 QQ 农场命令"
+  },
+  "qqfarm_url": {
+    "type": "text",
+    "label": "qq-farm-evolution 地址",
+    "placeholder": "http://192.168.10.2:3007"
+  },
+  "qqfarm_admin_username": {
+    "type": "text",
+    "label": "QQ 农场管理员用户名",
+    "placeholder": "farm_admin"
+  },
+  "qqfarm_admin_password": {
+    "type": "text",
+    "label": "QQ 农场管理员密码",
+    "password": true
+  },
+  "qqfarm_group_allow": {
+    "type": "switch",
+    "label": "群聊允许农场绑定/解绑"
+  },
+  "qqfarm_unbind_admin_only": {
+    "type": "switch",
+    "label": "仅管理员可解绑 QQ 农场"
+  },
   "bridge_enabled": {
     "type": "switch",
     "label": "允许收发"
@@ -1003,6 +1049,12 @@ export const defaults = {
   "emby_rotate_minutes": 5,
   "emby_group_allow": true,
   "emby_login_url": "",
+  "qqfarm_enabled": false,
+  "qqfarm_url": "http://192.168.10.2:3007",
+  "qqfarm_admin_username": "",
+  "qqfarm_admin_password": "",
+  "qqfarm_group_allow": false,
+  "qqfarm_unbind_admin_only": true,
   "share_parse": true,
   "share_parse_cover": false,
   "share_quote": true,
