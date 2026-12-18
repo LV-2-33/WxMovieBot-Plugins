@@ -588,7 +588,8 @@ def test_api_client_tolerates_direct_and_wrapped_shapes():
     bot._request = wrapped_request
     assert bot.config("acc_1")["tasks"]["keepalive"]["cron"]
     fans = bot.fans("acc_1", refresh=True)
-    assert fans == [{"room_id": 100, "name": "主播A", "level": None, "rank": None}]
+    assert fans == [{"room_id": 100, "name": "主播A", "level": None,
+                     "rank": None, "intimacy": "", "today": 0}]
     logs = bot.logs("acc_1")
     assert logs[0]["message"] == "ok"
 

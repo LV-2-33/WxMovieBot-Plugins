@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.43"
+    plugin_version = "3.23.44"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12119,6 +12119,8 @@ class DouyuBot:
             "name": str(name).strip() or f"主播{room_id}",
             "level": raw.get("level"),
             "rank": raw.get("rank"),
+            "intimacy": raw.get("intimacy", raw.get("intimacyText", "")),
+            "today": raw.get("today", raw.get("todayIntimacy", 0)),
         }
 
     @classmethod
@@ -12566,6 +12568,8 @@ class DouyuBot:
         head = parts[0]
         if head == "/斗鱼":
             return "menu", parts[1:]
+        if head == "/斗鱼粉丝牌":
+            return "fans", parts[1:]
         if head == "/斗鱼登录":
             return "login", parts[1:]
         if head == "/斗鱼解绑":
@@ -12928,6 +12932,9 @@ class DouyuBot:
             if action == "unknown":
                 self._send(talker, "斗鱼命令已精简：发 /斗鱼 打开菜单，或发 /斗鱼登录 扫码。")
                 return True
+            if action == "fans":
+                self._cmd_fans(ctx)
+                return True
             if action == "login":
                 self._start_login(ctx)
                 return True
@@ -12996,6 +13003,70 @@ class DouyuBot:
             self._store_menu(state, wxid, talker)
         if reply:
             self._send(talker, reply)
+
+    @staticmethod
+    def _fmt_experience(value: Any) -> str:
+        if value is None or str(value).strip() == "":
+            return "上游未提供"
+        text = str(value).strip().replace(",", "")
+        try:
+            num = float(text)
+            if num == int(num):
+                return f"{int(num):,}"
+            return f"{num:,.1f}"
+        except (TypeError, ValueError):
+            return str(value).strip()
+
+    @classmethod
+    def _fan_experience(cls, fan: Dict[str, Any]) -> Tuple[str, str, str]:
+        raw = str(fan.get("intimacy") or "").strip()
+        current_s, needed_s = (raw.split("/", 1) + [""])[:2] if "/" in raw else (raw, "")
+        current_s = cls._fmt_experience(current_s)
+        needed_s = cls._fmt_experience(needed_s) if needed_s else "上游未提供"
+        if current_s != "上游未提供" and needed_s != "上游未提供":
+            try:
+                remaining = float(str(fan.get("intimacy") or "").split("/", 1)[1].replace(",", "")) - \
+                    float(str(fan.get("intimacy") or "").split("/", 1)[0].replace(",", ""))
+                remaining_s = cls._fmt_experience(max(0.0, remaining))
+            except (IndexError, TypeError, ValueError):
+                remaining_s = "上游未提供"
+        else:
+            remaining_s = "上游未提供"
+        return current_s, needed_s, remaining_s
+
+    def _render_fans(self, ctx: Dict[str, Any]) -> str:
+        rec = self._binding(ctx["wxid"])
+        if not rec or not rec.get("account_id"):
+            return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。"
+        account_id = str(rec.get("account_id") or "")
+        try:
+            fans = self.fans(account_id, refresh=True)
+        except _DouyuError as exc:
+            return f"读取粉丝牌失败：{exc}"
+        if not fans:
+            return "没有读取到粉丝牌列表。"
+        lines = [f"🐟 斗鱼粉丝牌（共 {len(fans)} 个）", ""]
+        for fan in fans:
+            name = str(fan.get("name") or fan.get("room_id") or "未知主播")
+            room_id = fan.get("room_id", "—")
+            level = fan.get("level")
+            current, needed, remaining = self._fan_experience(fan)
+            today = self._fmt_experience(fan.get("today"))
+            rank = fan.get("rank")
+            lines += [
+                f"{name}（房间 {room_id}）",
+                f"等级：{level if level is not None else '上游未提供'}",
+                f"当前经验：{current}",
+                f"升级所需经验：{needed}",
+                f"还差经验：{remaining}",
+                f"今日经验：{today}",
+                f"排名：{rank if rank is not None else '上游未提供'}",
+                "",
+            ]
+        return "\n".join(lines).rstrip()
+
+    def _cmd_fans(self, ctx: Dict[str, Any]) -> None:
+        self._send(ctx["talker"], self._render_fans(ctx))
 
     def _cmd_unbind(self, ctx: Dict[str, Any]) -> None:
         talker = ctx["talker"]
@@ -13078,7 +13149,7 @@ class DouyuBot:
         for idx, (task, label) in enumerate(labels, 1):
             val = states.get(task) if states is not None else None
             lines.append(f"{idx}. {label}    {self._enabled_text(val)}")
-        lines += ["6. 我的账号", "7. 运行状态", "", "回复序号操作，/取消 退出"]
+        lines += ["6. 我的账号", "7. 运行状态", "8. 粉丝牌", "", "回复序号操作，/取消 退出"]
         return "\n".join(lines)
 
     def _feature_text(self, ctx: Dict[str, Any], state: Dict[str, Any],
@@ -13490,7 +13561,11 @@ class DouyuBot:
                 state.clear()
                 state["view"] = "status"
                 return self._render_status(ctx), False
-            return "请回复序号 1~7，或 /取消 退出。", False
+            if t == "8":
+                state.clear()
+                state["view"] = "fans"
+                return self._render_fans(ctx), False
+            return "请回复序号 1~8，或 /取消 退出。", False
 
         if view == "feature":
             task = str(state.get("task") or "")
