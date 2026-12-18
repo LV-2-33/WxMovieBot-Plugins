@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.38"
+    plugin_version = "3.23.39"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11262,18 +11262,31 @@ class QqFarmSignup:
         if not farm_code:
             raise _FarmError("换取农场 Code 失败：" +
                              str(payload.get("Message") or payload.get("error") or "无 Code"))
-        created = self._request(
-            "POST", "/api/accounts",
-            {"platform": "wx", "loginType": "wx_qr", "wxid": wxid,
-             "name": nickname or ("微信账号" + str(int(time.time()))),
-             "avatar": check.get("avatar") or "", "code": farm_code,
-             "wxSessionId": rec.get("upstream_uuid")}, timeout=90)
+        # 同一个 wxid 已有农场账号时，更新该账号的扫码凭证，不重复创建。
+        existing = None
+        try:
+            old_accounts = [a for a in self._accounts()
+                            if str(a.get("wxid") or "") == wxid]
+            if old_accounts:
+                existing = next((a for a in old_accounts
+                                 if a.get("running") or a.get("connected")), old_accounts[0])
+        except Exception:
+            existing = None
+        account_body = {
+            "platform": "wx", "loginType": "wx_qr", "wxid": wxid,
+            "name": nickname or ("微信账号" + str(int(time.time()))),
+            "avatar": check.get("avatar") or "", "code": farm_code,
+            "wxSessionId": rec.get("upstream_uuid"),
+        }
+        if existing and existing.get("id"):
+            account_body["id"] = str(existing.get("id"))
+        created = self._request("POST", "/api/accounts", account_body, timeout=90)
         if not self._ok(created):
             raise _FarmError("提交农场账号失败：" +
                              str(created.get("error") or created.get("Message") or created))
         result = self._data(created)
         accounts = result.get("accounts") if isinstance(result.get("accounts"), list) else []
-        account_id = ""
+        account_id = str(existing.get("id") or "") if existing else ""
         for account in accounts:
             if isinstance(account, dict) and str(account.get("wxid") or "") == wxid:
                 account_id = str(account.get("id") or "")
