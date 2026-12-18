@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.41"
+    plugin_version = "3.23.42"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11432,9 +11432,10 @@ class QqFarmSignup:
         if not accounts:
             return "QQ 农场：暂无账号"
         lines = ["QQ 农场账号状态", ""]
-        for i, account in enumerate(accounts, 1):
+        for account in accounts:
             s = self._summary(account)
-            lines.append(f"{i}. {s['account_id']} / {s['display_name']}：{s['status_text']}")
+            # 列表序号不是查询 ID，去掉避免误导；查询必须使用账号 ID。
+            lines.append(f"账号 ID：{s['account_id']} / {s['display_name']}：{s['status_text']}")
         return "\n".join(lines)
 
     def _account_state(self, path: str, account_id: str) -> dict:
@@ -11821,7 +11822,7 @@ _DOUYU_CRON_LABELS: Dict[str, str] = {
 _DOUYU_INVALID_STATUSES = {"expired", "never", "invalid", "partial"}
 #: 只有明确过期/失效才提醒；partial 仍可能主站可用，不自动提醒
 _DOUYU_ALERT_STATUSES = {"expired", "never", "invalid"}
-_DOUYU_MENU_TTL = 180.0
+_DOUYU_MENU_TTL = 300.0
 _DOUYU_FANS_TTL = 60.0
 _DOUYU_MONITOR_TICK = 30.0
 _DOUYU_FULLWIDTH = str.maketrans("０１２３４５６７８９，＝．", "0123456789,=.")
@@ -12504,7 +12505,9 @@ class DouyuBot:
     def _ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
         talker = str(payload.get("talker") or "").strip()
         sender = str(payload.get("sender") or "").strip()
-        wxid = sender or talker
+        # 群聊必须按发送者 wxid 隔离菜单状态；没有 sender 的群消息不建立共享菜单，
+        # 避免一个成员打开菜单后把其他成员的序号消息误拦截。
+        wxid = sender or ("" if talker.endswith("@chatroom") else talker)
         display_name = str(payload.get("senderGroupName") or "").strip() \
             or str(payload.get("senderName") or "").strip()
         is_admin = False

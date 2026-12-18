@@ -492,7 +492,8 @@ def test_login_qr_start_and_auto_bind_and_clear_alert():
     bot._poll_loop = lambda sid: started.append(sid)
     _clear(plugin)
     _send(plugin, module, "/斗鱼登录")
-    assert fake.qr_starts and fake.qr_starts[-1].get("mode") == "add"
+    assert fake.qr_starts and fake.qr_starts[-1].get("mode") == "relogin"
+    assert fake.qr_starts[-1].get("target_account_id") == "acc_1"
     assert started == ["sess-1"]
     cmds = plugin._bridge_payload().get("commands", [])
     assert any(c.get("kind") == "image" and "chat_file_get" in str(c.get("image") or "")
