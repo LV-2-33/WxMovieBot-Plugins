@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.45"
+    plugin_version = "3.23.46"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -13575,18 +13575,63 @@ class DouyuBot:
                     accounts = self.accounts()
                 except _DouyuError as exc:
                     return f"读取斗鱼账号失败：{exc}", False
-                lines = ["删除账号请发送：/斗鱼删除 <账号ID>", ""]
                 if not accounts:
-                    lines.append("暂无可删除账号")
-                else:
-                    lines.append("账号列表：")
-                    for item in accounts[:30]:
-                        lines.append(
-                            f"账号 ID：{item.get('account_id') or '?'} / "
-                            f"{item.get('display_name') or '?'}："
-                            f"{self._short_status(str(item.get('login_status') or ''))}")
+                    state["view"] = "main"
+                    return "暂无可删除账号。", False
+                state["delete_accounts"] = [
+                    {
+                        "account_id": str(item.get("account_id") or ""),
+                        "display_name": str(item.get("display_name") or "?"),
+                        "login_status": str(item.get("login_status") or ""),
+                    }
+                    for item in accounts[:30]
+                ]
+                state["view"] = "delete_pick"
+                lines = ["删除斗鱼账号", "请回复序号选择要删除的账号：", ""]
+                for idx, item in enumerate(state["delete_accounts"], 1):
+                    lines.append(
+                        f"{idx}. {item['account_id']} / {item['display_name']}："
+                        f"{self._short_status(item['login_status'])}")
+                lines += ["", "0. 返回"]
                 return "\n".join(lines), False
-            return "请回复序号 1~10，或 /取消 退出。", False
+            return "请回复序号 1~11，或 /取消 退出。", False
+
+        if view == "delete_pick":
+            if t == "0":
+                state.clear()
+                state["view"] = "main"
+                return self._render_main(ctx, state), False
+            if not ctx.get("is_admin"):
+                return "只有管理员可以删除斗鱼账号。", False
+            accounts = state.get("delete_accounts") if isinstance(state.get("delete_accounts"), list) else []
+            if not re.fullmatch(r"\d+", t or ""):
+                return "请回复账号序号，或 0 返回。", False
+            idx = int(t)
+            if idx < 1 or idx > len(accounts):
+                return f"请回复 1~{len(accounts)}，或 0 返回。", False
+            aid = str(accounts[idx - 1].get("account_id") or "").strip()
+            if not aid:
+                return "账号 ID 无效，请重新选择。", False
+            try:
+                self.delete_account(aid)
+            except _DouyuError as exc:
+                if exc.status == 404 or "不存在" in exc.message:
+                    return f"没有找到斗鱼账号：{aid}", False
+                return f"删除斗鱼账号失败：{exc}", False
+            with self._lock:
+                bindings = self._load_bindings()
+                removed = [w for w, rec in bindings.items()
+                           if str(rec.get("account_id") or "") == aid]
+                for w in removed:
+                    bindings.pop(w, None)
+                if removed:
+                    self._save_bindings(bindings)
+                    for key in list(self._menus):
+                        if key[0] in removed:
+                            self._menus.pop(key, None)
+            state.clear()
+            state["view"] = "main"
+            return f"✅ 已删除斗鱼账号：{aid}（仅删除本地配置，不影响斗鱼官方账号）\n\n" + self._render_main(ctx, state), False
 
         if view == "feature":
             task = str(state.get("task") or "")
