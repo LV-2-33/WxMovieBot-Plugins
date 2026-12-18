@@ -277,8 +277,7 @@ export const categories = [
           "qqfarm_url",
           "qqfarm_admin_username",
           "qqfarm_admin_password",
-          "qqfarm_group_allow",
-          "qqfarm_unbind_admin_only"
+          "qqfarm_group"
         ]
       }
     ]
@@ -915,13 +914,10 @@ export const fields = {
     "label": "QQ 农场管理员密码",
     "password": true
   },
-  "qqfarm_group_allow": {
-    "type": "switch",
-    "label": "群聊允许农场绑定/解绑"
-  },
-  "qqfarm_unbind_admin_only": {
-    "type": "switch",
-    "label": "仅管理员可解绑 QQ 农场"
+  "qqfarm_group": {
+    "type": "text",
+    "label": "QQ 农场命令生效的群 ID",
+    "placeholder": "12345678@chatroom"
   },
   "bridge_enabled": {
     "type": "switch",
@@ -1053,8 +1049,7 @@ export const defaults = {
   "qqfarm_url": "http://192.168.10.2:3007",
   "qqfarm_admin_username": "",
   "qqfarm_admin_password": "",
-  "qqfarm_group_allow": false,
-  "qqfarm_unbind_admin_only": true,
+  "qqfarm_group": "",
   "share_parse": true,
   "share_parse_cover": false,
   "share_quote": true,
