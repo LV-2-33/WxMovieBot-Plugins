@@ -447,13 +447,12 @@ def test_status_logs_and_admin_clear():
     text = _send(plugin, module, "/斗鱼 7 2", talker="wxid_admin")
     assert "已清空今日日志" in text
     assert fake.logs["acc_1"] == []
-    # 管理员可看全部账号
+    # 运行状态只展示当前绑定账号，不再展开全部账号
     fake.accounts.append({"account_id": "acc_2", "douyu_uid": "2",
                           "display_name": "另一个号", "login_status": "expired",
                           "enabled": True, "task_summary": {}})
     text = _send(plugin, module, "/斗鱼 7", talker="wxid_admin")
-    assert "全部账号" in text and "acc_2" in text
-    # 普通成员只看自己的，不列全部账号
+    assert "全部账号" not in text and "acc_2" not in text
     text = _send(plugin, module, "/斗鱼 7")
     assert "全部账号" not in text and "acc_2" not in text
 

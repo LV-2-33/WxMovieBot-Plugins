@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.44"
+    plugin_version = "3.23.45"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -13149,7 +13149,10 @@ class DouyuBot:
         for idx, (task, label) in enumerate(labels, 1):
             val = states.get(task) if states is not None else None
             lines.append(f"{idx}. {label}    {self._enabled_text(val)}")
-        lines += ["6. 我的账号", "7. 运行状态", "8. 粉丝牌", "", "回复序号操作，/取消 退出"]
+        lines += ["6. 我的账号", "7. 运行状态", "8. 粉丝牌", "9. 登录 / 重新登录", "10. 解绑"]
+        if ctx.get("is_admin"):
+            lines.append("11. 删除账号（管理员）")
+        lines += ["", "回复序号操作，/取消 退出"]
         return "\n".join(lines)
 
     def _feature_text(self, ctx: Dict[str, Any], state: Dict[str, Any],
@@ -13330,12 +13333,6 @@ class DouyuBot:
             f"登录：{self._login_line(status)}",
             f"最近检查：{self._last_check_label()}",
         ]
-        if ctx.get("is_admin") and accounts:
-            lines += ["", "全部账号："]
-            for item in accounts[:20]:
-                lines.append(
-                    f"{item.get('account_id') or '?'} / {item.get('display_name') or '?'}："
-                    f"{self._short_status(str(item.get('login_status') or ''))}")
         lines += ["", "各功能状态："]
         for task, label in (
             ("collectGift", "领取"), ("keepalive", "保活"), ("doubleCard", "双倍"),
@@ -13565,7 +13562,31 @@ class DouyuBot:
                 state.clear()
                 state["view"] = "fans"
                 return self._render_fans(ctx), False
-            return "请回复序号 1~8，或 /取消 退出。", False
+            if t == "9":
+                self._start_login(ctx)
+                return "", True
+            if t == "10":
+                self._cmd_unbind(ctx)
+                return "", True
+            if t == "11":
+                if not ctx.get("is_admin"):
+                    return "只有管理员可以删除斗鱼账号。", False
+                try:
+                    accounts = self.accounts()
+                except _DouyuError as exc:
+                    return f"读取斗鱼账号失败：{exc}", False
+                lines = ["删除账号请发送：/斗鱼删除 <账号ID>", ""]
+                if not accounts:
+                    lines.append("暂无可删除账号")
+                else:
+                    lines.append("账号列表：")
+                    for item in accounts[:30]:
+                        lines.append(
+                            f"账号 ID：{item.get('account_id') or '?'} / "
+                            f"{item.get('display_name') or '?'}："
+                            f"{self._short_status(str(item.get('login_status') or ''))}")
+                return "\n".join(lines), False
+            return "请回复序号 1~10，或 /取消 退出。", False
 
         if view == "feature":
             task = str(state.get("task") or "")
