@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.37"
+    plugin_version = "3.23.38"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11297,7 +11297,14 @@ class QqFarmSignup:
             try:
                 check = self._check_qr(rec)
                 if check.get("status") == "scanned":
-                    self._send(rec["talker"], "已扫码，请在微信中确认登录。")
+                    notify_scanned = False
+                    with self._lock:
+                        live = self._sessions.get(sid)
+                        if live and not live.get("scanned_notified"):
+                            live["scanned_notified"] = True
+                            notify_scanned = True
+                    if notify_scanned:
+                        self._send(rec["talker"], "已扫码，请在微信中确认登录。")
                 if check.get("status") == "confirmed":
                     account_id, name = self._submit_account(rec, check)
                     self._send(rec["talker"],
