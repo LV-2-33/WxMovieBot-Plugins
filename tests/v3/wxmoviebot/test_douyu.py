@@ -635,7 +635,7 @@ def test_admin_can_unbind_other_wxid():
 def test_cross_scan_updates_owner_account_but_keeps_owner():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin, wxid="wxid_a", account_id="acc_1",
-          bind_talker="wxid_a", display_name="旧昵称")
+          bind_talker="wxid_a", display_name="旧昵称", wx_nickname="原主昵称")
     bot._poll_loop = lambda sid: None
     _clear(plugin)
     _send(plugin, module, "/斗鱼登录", talker="wxid_b")
@@ -650,4 +650,4 @@ def test_cross_scan_updates_owner_account_but_keeps_owner():
     assert bot._binding("wxid_b") is None
     text = _reply(plugin)
     assert "新萌232" in text and "登录成功" in text
-    assert "原绑定微信" in text and "wxid_a" in text
+    assert "原主昵称" in text and "wxid_a" not in text

@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.49"
+    plugin_version = "3.23.50"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12765,7 +12765,9 @@ class DouyuBot:
             self._send(talker, f"斗鱼登录已完成，但无法绑定：{exc}")
             return
         owner_wxid = str(rec.get("_owner_wxid") or ctx.get("wxid") or "")
-        owner_label = "当前微信" if owner_wxid == str(ctx.get("wxid") or "") or owner_wxid == str(session.get("wxid") or "") else f"原绑定微信（{owner_wxid}）"
+        owner_name = self._wx_display_nickname(owner_wxid, talker, rec)
+        owner_label = owner_name if owner_name and owner_name != "微信用户" else (
+            "当前微信" if owner_wxid == str(ctx.get("wxid") or "") or owner_wxid == str(session.get("wxid") or "") else "原绑定微信")
         lines = [
             f"✅ 斗鱼账号「{rec.get('display_name') or name or account_id}」登录成功",
             f"账号 ID：{rec.get('account_id') or account_id}",
@@ -12850,6 +12852,39 @@ class DouyuBot:
                 self.monitor_tick()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[Douyu] 过期监测异常：{exc!r}")
+
+    def _wx_display_nickname(self, wxid: str, talker: str = "",
+                             rec: Optional[Dict[str, Any]] = None) -> str:
+        """绑定归属展示：优先绑定记录/群昵称，其次微信联系人 SQL；绝不回退显示 wxid。"""
+        wxid = str(wxid or "").strip()
+        if not wxid:
+            return "微信用户"
+        if rec:
+            stored = str(rec.get("wx_nickname") or "").strip()
+            if stored:
+                return stored
+        try:
+            nicks = getattr(self.plugin, "_group_nicks", None) or {}
+            name = str(nicks.get(f"{talker}|{wxid}") or "").strip()
+            if name:
+                return name
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            esc = wxid.replace("'", "''")
+            res = self.plugin.run_sql_sync(
+                "SELECT nickname, conRemark FROM rcontact "
+                f"WHERE username='{esc}' LIMIT 1", wait=2)
+            result = (res or {}).get("result") if isinstance(res, dict) else None
+            rows = (result or {}).get("rows") if isinstance(result, dict) else None
+            if rows and isinstance(rows[0], (list, tuple)):
+                for value in list(rows[0])[:2]:
+                    name = str(value or "").strip()
+                    if name and name != wxid:
+                        return name
+        except Exception:  # noqa: BLE001
+            pass
+        return "微信用户"
 
     def _mention_name(self, talker: str, wxid: str, rec: Dict[str, Any]) -> str:
         stored = str(rec.get("wx_nickname") or "").strip()
