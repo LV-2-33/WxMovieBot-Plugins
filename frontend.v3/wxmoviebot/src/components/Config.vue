@@ -79,10 +79,11 @@
             <div v-for="group in visibleGroups" :key="group.id" :id="'group-' + group.id" class="p115-section-stack">
               <AppleSettingsGroup :title="group.title" :subtitle="group.subtitle" :icon="group.icon">
                 <template v-for="field in group.fields" :key="field.key">
-                  <AppleSettingsRow :title="field.label" :vertical="field.type === 'textarea' || field.type === 'text'" :wide-control="field.type === 'select'">
+                  <AppleSettingsRow :title="field.label" :vertical="field.type === 'textarea' || field.type === 'text' || !!field.talkerSelector" :wide-control="field.type === 'select'">
                     <v-switch v-if="field.type === 'switch'" v-model="config[field.key]" color="success" density="compact" hide-details inset />
                     <v-select v-else-if="field.type === 'select'" v-model="config[field.key]" :items="field.items" :multiple="field.multiple" :chips="field.chips" :clearable="field.chips" density="compact" variant="outlined" hide-details />
                     <v-textarea v-else-if="field.type === 'textarea'" v-model="config[field.key]" :rows="field.rows || 3" :placeholder="field.placeholder || ''" auto-grow clearable variant="outlined" hide-details />
+                    <TalkerSelector v-else-if="field.talkerSelector" :model-value="config[field.key] == null ? '' : String(config[field.key])" :rooms="talkerRooms" :loading="talkerRoomsLoading" :single="!!field.singleTalker" @update:model-value="updateTalkerField(field.key, $event)" @refresh="loadTalkerRooms(true)" />
                     <v-text-field v-else v-model="config[field.key]" :type="field.password ? 'password' : 'text'" :placeholder="field.placeholder || ''" density="compact" variant="outlined" hide-details clearable />
                   </AppleSettingsRow>
                 </template>
@@ -204,6 +205,7 @@ import { useThemeAdapter } from './composables/useThemeAdapter.js'
 import AppleSettingsGroup from './ui/AppleSettingsGroup.vue'
 import AppleSettingsRow from './ui/AppleSettingsRow.vue'
 import AppleSegmentedControl from './ui/AppleSegmentedControl.vue'
+import TalkerSelector from './TalkerSelector.vue'
 import '../styles/apple-theme.css'
 
 const props = defineProps({
@@ -227,6 +229,8 @@ const ignoreList = ref([])
 const ignoreLoading = ref(false)
 const fixedQa = ref({ custom: [], voiceCustom: [], builtin: [] })
 const fixedQaLoading = ref(false)
+const talkerRooms = ref([])
+const talkerRoomsLoading = ref(false)
 
 const fieldGroups = computed(() => {
   const out = []
@@ -324,6 +328,28 @@ async function loadFixedQa() {
   } finally {
     fixedQaLoading.value = false
   }
+}
+async function loadTalkerRooms(showLoading = false) {
+  if (!props.api || typeof props.api.get !== 'function') {
+    talkerRooms.value = []
+    return
+  }
+  talkerRoomsLoading.value = true
+  try {
+    const data = await props.api.get(`plugin/${PLUGIN_ID}/chat_rooms`)
+    const payload = (data && data.data && !data.rooms) ? data.data : data
+    const list = Array.isArray(payload) ? payload : (payload?.rooms || data?.rooms || [])
+    talkerRooms.value = Array.isArray(list) ? list : []
+  } catch (e) {
+    console.warn('load talker rooms failed', e)
+    talkerRooms.value = []
+  } finally {
+    talkerRoomsLoading.value = false
+  }
+}
+function updateTalkerField(key, value) {
+  // 只有管理员主动选择/添加/移除某个会话时才写回该字段
+  config[key] = value
 }
 async function removeIgnored(wxid) {
   if (!wxid) return
@@ -426,6 +452,7 @@ function handleKeydown(e) {
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
   loadConfig()
+  loadTalkerRooms()
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 </script>

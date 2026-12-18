@@ -138,9 +138,10 @@ def _seed(signup, *, wxid="wxid_a", username="张三", user_id="u1",
 
 def test_command_aliases_parse():
     parse = MS.EmbySignup.parse_command
-    assert parse("/菜单") == ("menu", [])
-    assert parse("/帮助") == ("menu", [])
-    assert parse("/?") == ("menu", [])
+    # /菜单 /帮助 /? 已移到 WxMovieBot 插件层统一主菜单，不再是 Emby 命令
+    assert parse("/菜单") is None
+    assert parse("/帮助") is None
+    assert parse("/?") is None
     assert parse("/注册 张三") == ("register", ["张三"])
     assert parse("/重置密码") == ("reset", [])
     assert parse("/重置 张三") == ("reset", ["张三"])
@@ -153,7 +154,7 @@ def test_command_aliases_parse():
 def test_only_emby_words_are_intercepted():
     plugin, _ = _module()
     assert plugin.is_emby_command("/注册 张三")
-    assert plugin.is_emby_command("/菜单")
+    assert not plugin.is_emby_command("/菜单")
     assert not plugin.is_emby_command("/sh 星际")
     assert not plugin.is_emby_command("注册 张三")
 
@@ -429,22 +430,27 @@ def test_my_account_when_unbound():
     assert "还没绑定" in _reply(plugin)
 
 
-def test_menu_differs_by_role():
+def test_menu_is_unified_and_role_free():
     plugin, module, signup, fake = _with_fake(admin_talkers="wxid_admin")
     _parse(module, _payload(talker="wxid_member", content="/菜单"))
     member_text = _reply(plugin)
-    assert "/注册 用户名" in member_text and "当前状态：还没绑定" in member_text
-    assert "/用户列表" not in member_text and "/解绑" not in member_text
+    assert "主菜单" in member_text
+    assert "Emby 账号命令" in member_text and "/注册" in member_text and "/用户列表" in member_text
+    assert "/农场" in member_text and "/斗鱼" in member_text
+    assert "当前状态" not in member_text and "还没绑定 Emby" not in member_text
+    assert "/农场登录" not in member_text  # 子命令不展开
     _parse(module, _payload(talker="wxid_admin", msgId=2, content="/菜单"))
     admin_text = _replies(plugin)[-1]
-    assert "管理员" in admin_text and "/用户列表" in admin_text
+    assert "主菜单" in admin_text and "/用户列表" in admin_text and "/斗鱼" in admin_text
 
 
-def test_menu_shows_bound_status():
+def test_menu_no_longer_shows_bound_status():
     plugin, module, signup, fake = _with_fake()
     _seed(signup, wxid="wxid_a", username="张三", rotate_at=time.time() + 90)
     _parse(module, _payload(talker="wxid_a", content="/菜单"))
-    assert "已绑定 张三" in _reply(plugin)
+    text = _reply(plugin)
+    assert "已绑定 张三" not in text and "当前状态" not in text
+    assert "/农场" in text and "/斗鱼" in text
 
 
 def test_user_list_requires_admin():
@@ -620,7 +626,7 @@ def test_parser_handles_menu_without_calling_ai():
     plugin.ask_ai = lambda *a, **k: called.append(1) or "AI"
     assert _parse(module, _payload(talker="wxid_a", content="/菜单")) is None
     assert not called
-    assert "Emby 账号命令" in _reply(plugin)
+    assert "主菜单" in _reply(plugin)
 
 
 def test_parser_still_sends_other_slash_commands_to_host():
@@ -884,10 +890,12 @@ def test_member_cannot_unbind_even_self():
 def test_admin_menu_has_unbind_member_menu_does_not():
     plugin, module, signup, fake = _with_fake(admin_talkers="wxid_admin")
     _parse(module, _payload(talker="wxid_admin", content="/菜单"))
-    assert "/解绑 [wxid]" in _replies(plugin)[-1]
+    admin_text = _replies(plugin)[-1]
+    assert "/解绑 [wxid]" not in admin_text and "/斗鱼" in admin_text
     plugin._bridge.setdefault("cmds", []).clear()
     _parse(module, _payload(talker="wxid_member", msgId=2, content="/菜单"))
-    assert "/解绑" not in _replies(plugin)[-1]
+    member_text = _replies(plugin)[-1]
+    assert "/解绑" in member_text and "/斗鱼" in member_text
 
 
 def test_status_page_and_api_show_plugin_version():

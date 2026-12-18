@@ -281,6 +281,23 @@ export const categories = [
         ]
       }
     ]
+  },
+  {
+    "key": "douyu",
+    "label": "斗鱼",
+    "icon": "mdi-fish",
+    "color": "#f97316",
+    "groups": [
+      {
+        "key": "斗鱼 Integration",
+        "fields": [
+          "douyu_enabled",
+          "douyu_url",
+          "douyu_integration_token",
+          "douyu_command_targets"
+        ]
+      }
+    ]
   }
 ];
 
@@ -501,6 +518,8 @@ export const fields = {
   },
   "bridge_selftest_talker": {
     "type": "text",
+    "talkerSelector": true,
+    "singleTalker": true,
     "label": "启动自测会话（留空=不测）",
     "placeholder": "filehelper"
   },
@@ -575,6 +594,7 @@ export const fields = {
   },
   "bridge_whitelist": {
     "type": "text",
+    "talkerSelector": true,
     "label": "模块白名单（兼容，逗号分隔；空=全部）"
   },
   "ai_prompt_system": {
@@ -683,6 +703,7 @@ export const fields = {
   },
   "notify_talker": {
     "type": "text",
+    "talkerSelector": true,
     "label": "系统通知发到哪些会话（逗号分隔，可多个）",
     "placeholder": "filehelper"
   },
@@ -845,11 +866,13 @@ export const fields = {
   },
   "admin_talkers": {
     "type": "text",
+    "talkerSelector": true,
     "label": "管理员会话（wxid/群id，逗号分隔；空=全部按管理员）",
     "placeholder": "wxid_xxx,123@chatroom"
   },
   "ignore_wxids": {
     "type": "text",
+    "talkerSelector": true,
     "label": "忽略发送者 wxid（逗号分隔；也可用 /忽略 昵称 群命令）",
     "placeholder": "wxid_xxx,wxid_yyy"
   },
@@ -916,7 +939,29 @@ export const fields = {
   },
   "qqfarm_group": {
     "type": "text",
+    "talkerSelector": true,
     "label": "QQ 农场命令生效会话（可多个，逗号分隔）",
+    "placeholder": "wxid_xxx,12345678@chatroom"
+  },
+  "douyu_enabled": {
+    "type": "switch",
+    "label": "启用斗鱼命令（/斗鱼 /斗鱼登录 /斗鱼解绑 /斗鱼删除）"
+  },
+  "douyu_url": {
+    "type": "text",
+    "label": "douyu-keep-just-works 地址",
+    "placeholder": "http://192.168.10.2:51417"
+  },
+  "douyu_integration_token": {
+    "type": "text",
+    "label": "Integration API 共享密钥（X-Integration-Token）",
+    "placeholder": "change-me",
+    "password": true
+  },
+  "douyu_command_targets": {
+    "type": "text",
+    "talkerSelector": true,
+    "label": "斗鱼命令生效会话（只在这里配置的群/私聊响应）",
     "placeholder": "wxid_xxx,12345678@chatroom"
   },
   "bridge_enabled": {
@@ -937,6 +982,7 @@ export const fields = {
   },
   "share_parse_groups": {
     "type": "text",
+    "talkerSelector": true,
     "label": "只在哪些群生效（wxid@chatroom，逗号分隔；留空=所有群/私聊）",
     "placeholder": "12345678@chatroom"
   }
@@ -1050,6 +1096,10 @@ export const defaults = {
   "qqfarm_admin_username": "",
   "qqfarm_admin_password": "",
   "qqfarm_group": "",
+  "douyu_enabled": false,
+  "douyu_url": "http://192.168.10.2:51417",
+  "douyu_integration_token": "",
+  "douyu_command_targets": "",
   "share_parse": true,
   "share_parse_cover": false,
   "share_quote": true,

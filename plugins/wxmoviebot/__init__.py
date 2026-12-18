@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hmac
 import html
 import json
@@ -1053,9 +1054,6 @@ _EMBY_COMMAND_ALIASES: Dict[str, str] = {
     "/我的账号": "info",
     "/我的帐号": "info",
     "/用户列表": "users",
-    "/菜单": "menu",
-    "/帮助": "menu",
-    "/?": "menu",
 }
 # ---- 渠道模块专用常量（原来在 wxbridge_module.py）
 SOURCE_TAG = "wxbridge"        # 入站请求必须带这个 source，避免截胡别的渠道
@@ -1405,6 +1403,12 @@ class WxBridgeModule(_ModuleBase):
             logger.info(f"{plugin.plugin_name} 非管理员请求清空记忆，忽略：{talker}")
             return None
 
+        # ---- 统一主菜单 / 扩展子菜单（插件层处理，不再交给 EmbySignup）
+        if plugin.handle_menu_command(payload, content):
+            return None
+        # ---- 斗鱼简洁菜单 / 扫码登录 / 解绑 / 管理员删除 / 菜单上下文数字回复
+        if plugin.douyu_commands_enabled() and plugin.handle_douyu_command(payload, content):
+            return None
         if plugin.qqfarm_commands_enabled() and plugin.handle_qqfarm_command(payload, content):
             return None
         if plugin.emby_commands_enabled() and plugin.handle_emby_command(payload, content):
@@ -2663,30 +2667,14 @@ class EmbySignup:
         return ["\n".join(lines)]
 
     def menu_text(self, wxid: str, is_admin: bool) -> str:
-        rec = (self._load().get("bindings") or {}).get(wxid)
-        lines = ["📋 Emby 账号命令", "", "开号",
-                 "/注册 用户名     建号并绑定本微信",
-                 "/重置密码        重置我绑定的账号", "", "账号",
-                 "/我的账号        查看绑定与密码状态",
-                 "/绑定 用户名     绑定已有 Emby 账号"]
-        if is_admin:
-            lines += ["", "管理员",
-                      "/重置密码 用户名    重置任意账号",
-                      "/绑定 用户名 wxid   帮别人绑定",
-                      "/解绑 [wxid]        解绑，不填就是解绑自己",
-                      "/用户列表           列出所有用户（已绑定 / 未绑定）"]
-        if getattr(self._plugin, "_qqfarm_enabled", False):
-            lines += ["", "QQ 农场",
-                      "/农场登录          生成微信扫码登录二维码并提交农场",
-                      "/农场状态          列出所有农场账号运行/登录状态",
-                      "/农场信息 账号ID   查询单个农场账号完整信息",
-                      "/农场删除 账号ID   管理员删除本地农场账号"]
-        if rec:
-            lines += ["", f"当前状态：已绑定 {rec.get('emby_username') or '?'}（{self._state_text(rec)}）"]
-        else:
-            lines += ["", "当前状态：还没绑定 Emby 账号",
-                      "发 /注册 用户名 开个新号，或 /绑定 用户名 绑定已有的"]
-        return "\n".join(lines)
+        plugin = getattr(self, "_plugin", None)
+        if plugin is not None and hasattr(plugin, "menu_text"):
+            return plugin.menu_text(wxid, is_admin)
+        return "\n".join([
+            "📋 主菜单", "",
+            "Emby 账号命令", "  /注册", "  /绑定", "  /解绑", "  /我的账号", "  /用户列表",
+            "", "扩展功能", "  /农场       QQ 农场子菜单", "  /斗鱼       斗鱼菜单",
+        ])
 
     def page_lines(self) -> List[str]:
         """状态页用：一行一条，不做表格（VTable 会把整页渲染成空白）。"""
@@ -2897,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.39"
+    plugin_version = "3.23.40"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3033,6 +3021,12 @@ class WxMovieBot(_PluginBase):
     _emby_group_allow: bool = True
     _emby_login_url: str = ""
     _emby: Optional[EmbySignup] = None
+    # 斗鱼（简洁交互 / 扫码自动绑定 / 账号过期提醒）
+    _douyu_enabled: bool = False
+    _douyu_url: str = "http://192.168.10.2:51417"
+    _douyu_integration_token: str = ""
+    _douyu_command_targets: str = ""
+    _douyu: Optional[Any] = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -3385,12 +3379,30 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 加载 QQ 农场模块失败：{error!r}")
 
+        # ---- 斗鱼（直接放在插件进程内，和 Emby / QQ 农场同一模式）
+        self._douyu_enabled = self._as_bool(cfg.get("douyu_enabled"), False)
+        self._douyu_url = str(
+            cfg.get("douyu_url") or "http://192.168.10.2:51417").strip().rstrip("/")
+        self._douyu_integration_token = str(cfg.get("douyu_integration_token") or "").strip()
+        self._douyu_command_targets = str(cfg.get("douyu_command_targets") or "").strip()
+        old_douyu = getattr(self, "_douyu", None)
+        if old_douyu is not None:
+            try:
+                old_douyu.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._douyu = None
+        try:
+            self._douyu = DouyuBot(self)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 加载斗鱼模块失败：{error!r}")
+
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 初始化：enabled={self._enabled} "
             f"ai_first={self._ai_first}(timeout={self._ai_timeout}s,history={self._ai_history}) "
             f"bridge=v{self._bridge.get('version')} 通知={self._notify_enabled} "
             f"Emby命令={'开' if self._emby_enabled else '关'}"
-            f"(轮换{self._emby_rotate_minutes}分)"
+            f"(轮换{self._emby_rotate_minutes}分) 斗鱼={'开' if self._douyu_enabled else '关'}"
         )
 
         if self._enabled:
@@ -7262,6 +7274,75 @@ class WxMovieBot(_PluginBase):
             logger.error(f"{self.plugin_name} QQ农场命令处理异常：{error!r}")
             return True
 
+    # ---- 统一主菜单 / 扩展子菜单 / 斗鱼命令 ----
+
+    def menu_text(self, wxid: str = "", is_admin: bool = False) -> str:
+        """WxMovieBot 统一主菜单：只放入口，不展开子命令，不再附带 Emby 绑定状态。"""
+        return "\n".join([
+            "📋 主菜单",
+            "",
+            "Emby 账号命令",
+            "  /注册",
+            "  /重置密码",
+            "  /绑定",
+            "  /解绑",
+            "  /我的账号",
+            "  /用户列表",
+            "",
+            "扩展功能",
+            "  /农场       QQ 农场子菜单",
+            "  /斗鱼       斗鱼菜单",
+        ])
+
+    def farm_menu_text(self) -> str:
+        """QQ 农场子菜单：只显示四条命令。"""
+        return "\n".join([
+            "🌱 QQ 农场",
+            "/农场登录",
+            "/农场状态",
+            "/农场信息 <账号ID>",
+            "/农场删除 <账号ID>",
+        ])
+
+    def handle_menu_command(self, payload: Dict[str, Any], text: str) -> bool:
+        raw = str(text or "").strip().replace("／", "/")
+        if not raw:
+            return False
+        head = raw.split()[0].casefold() if raw.split() else ""
+        if head not in ("/菜单", "/帮助", "/?", "/农场"):
+            return False
+        talker = str(payload.get("talker") or "").strip()
+        if not talker:
+            return True
+        try:
+            if head == "/农场":
+                self.enqueue_for_wechat(talker, self.farm_menu_text())
+            else:
+                wxid = str(payload.get("sender") or "").strip() or talker
+                try:
+                    is_admin = bool(self.is_admin_talker(
+                        talker, str(payload.get("sender") or "")))
+                except Exception:  # noqa: BLE001
+                    is_admin = False
+                self.enqueue_for_wechat(talker, self.menu_text(wxid, is_admin))
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 主菜单回复失败：{error!r}")
+        return True
+
+    def douyu_commands_enabled(self) -> bool:
+        return bool(getattr(self, "_douyu_enabled", False)
+                    and getattr(self, "_douyu", None) is not None)
+
+    def handle_douyu_command(self, payload: Dict[str, Any], text: str) -> bool:
+        douyu = getattr(self, "_douyu", None)
+        if douyu is None or not getattr(self, "_douyu_enabled", False):
+            return False
+        try:
+            return douyu.handle_command(payload, text)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 斗鱼命令处理异常：{error!r}")
+            return True
+
     def emby_signup(self) -> Optional[EmbySignup]:
         return getattr(self, "_emby", None)
 
@@ -7713,7 +7794,7 @@ class WxMovieBot(_PluginBase):
     def _bridge_enqueue(self, talker: str, content: str, kind: str = "text",
                         image: str = "", msg_id: int = 0,
                         quote: Optional[Dict[str, Any]] = None,
-                        file_name: str = "") -> Dict[str, Any]:
+                        file_name: str = "", mention: str = "") -> Dict[str, Any]:
         if kind in ("recall", "hint_stop", "mark_read"):
             pass  # 动作类命令不做内容去重
         elif kind == "video":
@@ -7762,6 +7843,9 @@ class WxMovieBot(_PluginBase):
                 item["quote"] = quote
             if file_name:
                 item["fileName"] = str(file_name)[:200]
+            if mention:
+                # 供手机模块后续支持真实 @（atuserlist）；当前 WxBridge 只消费 content。
+                item["mention"] = str(mention)[:120]
             cmds.append(item)
             state["cmds"] = cmds[-_MAX_BRIDGE_CMDS:]
             version = self._bump_bridge(f"新增待发消息 {cid}")
@@ -10743,6 +10827,10 @@ class WxMovieBot(_PluginBase):
             "qqfarm_admin_username": "",
             "qqfarm_admin_password": "",
             "qqfarm_group": "",
+            "douyu_enabled": False,
+            "douyu_url": "http://192.168.10.2:51417",
+            "douyu_integration_token": "",
+            "douyu_command_targets": "",
             "share_parse": True,
             "share_parse_cover": False,
             "share_quote": True,
@@ -11681,3 +11769,1912 @@ class QqFarmSignup:
             self._send(talker, f"QQ 农场操作失败：{exc}")
             return True
         return True
+
+
+# ---- Douyu integration (same plugin process, same pattern as QqFarmSignup) ----
+class _DouyuError(Exception):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.message = str(message)
+        self.status = int(status or 0)
+
+
+_DOUYU_TASK_ORDER = ("collectGift", "keepalive", "doubleCard", "expiringGift", "yubaCheckIn")
+_DOUYU_TASKS: Dict[str, Dict[str, Any]] = {
+    "collectGift": {
+        "label": "领取荧光棒", "short": "领取",
+        "default_cron": "0 10 3,5 * * *", "has_targets": False, "extra": "",
+    },
+    "keepalive": {
+        "label": "粉丝牌保活", "short": "保活",
+        "default_cron": "0 0 8 * * 3", "has_targets": True, "extra": "",
+    },
+    "doubleCard": {
+        "label": "双倍礼物", "short": "双倍",
+        "default_cron": "0 20 17,20,22,23 * * *", "has_targets": True, "extra": "scope",
+    },
+    "expiringGift": {
+        "label": "临期礼物", "short": "临期",
+        "default_cron": "0 45 23 * * *", "has_targets": True, "extra": "threshold",
+    },
+    "yubaCheckIn": {
+        "label": "鱼吧签到", "short": "鱼吧",
+        "default_cron": "0 23 0 * * *", "has_targets": False, "extra": "",
+    },
+}
+_DOUYU_TIME_PRESETS: Dict[str, str] = {
+    "2": "0 0 8 * * *",
+    "3": "0 0 20 * * *",
+    "4": "0 0 8 * * 3",
+    "5": "0 0 */6 * * *",
+}
+_DOUYU_CRON_LABELS: Dict[str, str] = {
+    "0 10 3,5 * * *": "每天 03:10、05:10",
+    "0 0 8 * * 3": "每周三 08:00",
+    "0 20 17,20,22,23 * * *": "每天 17:20、20:20、22:20、23:20",
+    "0 45 23 * * *": "每天 23:45",
+    "0 23 0 * * *": "每天 00:23",
+    "0 0 8 * * *": "每天 08:00",
+    "0 0 20 * * *": "每天 20:00",
+    "0 0 */6 * * *": "每 6 小时",
+}
+_DOUYU_INVALID_STATUSES = {"expired", "never", "invalid", "partial"}
+#: 只有明确过期/失效才提醒；partial 仍可能主站可用，不自动提醒
+_DOUYU_ALERT_STATUSES = {"expired", "never", "invalid"}
+_DOUYU_MENU_TTL = 180.0
+_DOUYU_FANS_TTL = 60.0
+_DOUYU_MONITOR_TICK = 30.0
+_DOUYU_FULLWIDTH = str.maketrans("０１２３４５６７８９，＝．", "0123456789,=.")
+
+
+class DouyuBot:
+    """插件内的斗鱼子模块：简洁菜单、扫码自动绑定、账号过期 @ 提醒。
+
+    不启动独立服务；所有配置读写走斗鱼项目 Integration API。
+    全局配置在 MoviePilot 后台配置页维护，微信里只暴露文档约定的命令与菜单。
+    """
+
+    DATA_KEY = "douyu_bindings"
+
+    def __init__(self, plugin: Any):
+        self.plugin = plugin
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+        self._menus: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._fans_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_check = 0.0
+        self._monitor = threading.Thread(
+            target=self._monitor_loop, name="douyu-monitor", daemon=True)
+        self._monitor.start()
+
+    # ---------------------------------------------------------------- 基础配置
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _cfg(self, name: str, default: Any = "") -> Any:
+        return getattr(self.plugin, name, default)
+
+    def _enabled(self) -> bool:
+        return bool(self._cfg("_douyu_enabled", False))
+
+    def _url(self) -> str:
+        return str(self._cfg("_douyu_url", "http://192.168.10.2:51417") or "").rstrip("/")
+
+    def _token(self) -> str:
+        return str(self._cfg("_douyu_integration_token", "") or "").strip()
+
+    def _targets(self) -> List[str]:
+        raw = str(self._cfg("_douyu_command_targets", "") or "")
+        out: List[str] = []
+        for item in re.split(r"[\s,，;；]+", raw):
+            item = item.strip()
+            if item and item not in out:
+                out.append(item)
+        return out
+
+    def _in_targets(self, talker: str) -> bool:
+        return str(talker or "").strip() in self._targets()
+
+    def _send(self, talker: str, text: str) -> None:
+        talker = str(talker or "").strip()
+        text = str(text or "")
+        if not talker or not text:
+            return
+        limit = 1400
+        while len(text) > limit:
+            cut = text.rfind("\n", 0, limit)
+            if cut < limit // 2:
+                cut = limit
+            self.plugin.enqueue_for_wechat(talker, text[:cut])
+            text = text[cut:].lstrip("\n")
+        if text:
+            self.plugin.enqueue_for_wechat(talker, text)
+
+    # ---------------------------------------------------------------- 绑定表
+
+    def _load_bindings(self) -> Dict[str, Dict[str, Any]]:
+        raw: Any = None
+        try:
+            raw = self.plugin.get_data(self.DATA_KEY)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Douyu] 读绑定表失败：{exc!r}")
+        if not isinstance(raw, dict):
+            raw = {}
+        items = raw.get("bindings") if isinstance(raw.get("bindings"), dict) else {}
+        clean: Dict[str, Dict[str, Any]] = {}
+        for wxid, rec in items.items():
+            key = str(wxid or "").strip()
+            if key and isinstance(rec, dict):
+                item = dict(rec)
+                item.setdefault("wxid", key)
+                clean[key] = item
+        return clean
+
+    def _save_bindings(self, bindings: Dict[str, Dict[str, Any]]) -> None:
+        try:
+            self.plugin.save_data(self.DATA_KEY, {
+                "version": 1,
+                "bindings": {str(k): dict(v) for k, v in (bindings or {}).items()
+                             if str(k).strip() and isinstance(v, dict)},
+            })
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[Douyu] 写绑定表失败：{exc!r}")
+
+    def _binding(self, wxid: str) -> Optional[Dict[str, Any]]:
+        return self._load_bindings().get(str(wxid or ""))
+
+    def _bind_account(self, ctx: Dict[str, Any], account_id: str, uid: str,
+                      name: str, status: str) -> Dict[str, Any]:
+        wxid = str(ctx.get("wxid") or "")
+        talker = str(ctx.get("talker") or "")
+        account_id = str(account_id or "")
+        with self._lock:
+            bindings = self._load_bindings()
+            old = dict(bindings.get(wxid) or {})
+            # 一个斗鱼账号只绑定一个微信（一对一）
+            for other, orec in list(bindings.items()):
+                if other != wxid and str(orec.get("account_id") or "") == account_id:
+                    bindings.pop(other, None)
+            rec = old
+            rec.update({
+                "wxid": wxid,
+                "talker": wxid,
+                "bind_talker": talker,
+                "account_id": account_id,
+                "douyu_uid": str(uid or old.get("douyu_uid") or ""),
+                "display_name": str(name or old.get("display_name") or ""),
+                "login_status": str(status or old.get("login_status") or ""),
+                "bound_at": int(time.time()),
+            })
+            if ctx.get("display_name"):
+                rec["wx_nickname"] = str(ctx.get("display_name"))
+            rec.pop("alert_state", None)
+            bindings[wxid] = rec
+            self._save_bindings(bindings)
+            return dict(rec)
+
+    def _unbind_wxid(self, wxid: str) -> bool:
+        wxid = str(wxid or "")
+        with self._lock:
+            bindings = self._load_bindings()
+            if wxid not in bindings:
+                return False
+            bindings.pop(wxid, None)
+            self._save_bindings(bindings)
+            return True
+
+    # ---------------------------------------------------------------- HTTP
+
+    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
+                 timeout: int = 20) -> Any:
+        headers = {"Accept": "application/json"}
+        token = self._token()
+        if token:
+            headers["X-Integration-Token"] = token
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self._url() + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read() or b""
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                payload = {"error": raw.decode("utf-8", "replace")[:300]}
+            if not isinstance(payload, dict):
+                payload = {"error": str(payload)[:300]}
+            payload["_http_status"] = int(exc.code)
+            return payload
+        except Exception as exc:
+            raise _DouyuError(f"连不上斗鱼服务：{type(exc).__name__}: {exc}") from exc
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return {"error": raw.decode("utf-8", "replace")[:500]}
+
+    @staticmethod
+    def _raise_payload(payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        status = int(payload.get("_http_status") or 0)
+        raw_err = payload.get("error")
+        if not raw_err and isinstance(payload.get("data"), dict):
+            raw_err = payload["data"].get("error")
+        message = str(raw_err or payload.get("msg") or payload.get("message") or "")
+        if status >= 400:
+            raise _DouyuError(message or f"斗鱼服务返回 HTTP {status}", status)
+        if payload.get("ok") is False or payload.get("success") is False:
+            raise _DouyuError(message or "斗鱼服务操作失败", status)
+
+    @staticmethod
+    def _unwrap(payload: Any) -> Any:
+        node = payload
+        for _ in range(4):
+            if isinstance(node, dict) and isinstance(node.get("data"), (dict, list)):
+                node = node["data"]
+                continue
+            break
+        return node
+
+    @classmethod
+    def _read_dict(cls, payload: Any) -> Dict[str, Any]:
+        node = payload
+        for _ in range(4):
+            if isinstance(node, dict) and isinstance(node.get("data"), dict):
+                node = node["data"]
+                continue
+            break
+        return node if isinstance(node, dict) else {}
+
+    @classmethod
+    def _find_list(cls, node: Any, key: str, depth: int = 0) -> List[Any]:
+        if depth > 6:
+            return []
+        if isinstance(node, list):
+            return node
+        if isinstance(node, dict):
+            val = node.get(key)
+            if isinstance(val, list):
+                return val
+            for sub in ("data", "result", "account", "config"):
+                if sub in node:
+                    found = cls._find_list(node[sub], key, depth + 1)
+                    if found:
+                        return found
+            for alt in ("items", "list", "rows"):
+                val = node.get(alt)
+                if isinstance(val, list):
+                    return val
+        return []
+
+    @classmethod
+    def _find_account_config(cls, node: Any, depth: int = 0) -> Optional[Dict[str, Any]]:
+        if depth > 6:
+            return None
+        if isinstance(node, dict):
+            if isinstance(node.get("tasks"), dict):
+                return node
+            for sub in ("account", "config", "data", "result"):
+                if sub in node:
+                    found = cls._find_account_config(node[sub], depth + 1)
+                    if found:
+                        return found
+        return None
+
+    @staticmethod
+    def _norm_status(value: Any) -> str:
+        return str(value or "").strip().lower()
+
+    @classmethod
+    def _norm_account(cls, raw: Any) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        summary = raw.get("task_summary")
+        if not isinstance(summary, dict):
+            summary = raw.get("taskSummary") if isinstance(raw.get("taskSummary"), dict) else {}
+        try:
+            last_login = int(raw.get("last_login_at") or raw.get("lastLoginAt") or 0)
+        except (TypeError, ValueError):
+            last_login = 0
+        return {
+            "account_id": str(raw.get("account_id") or raw.get("accountId")
+                              or raw.get("id") or "").strip(),
+            "douyu_uid": str(raw.get("douyu_uid") or raw.get("douyuUid")
+                             or raw.get("uid") or "").strip(),
+            "display_name": str(raw.get("display_name") or raw.get("displayName")
+                                or raw.get("name") or raw.get("nickname") or "").strip(),
+            "enabled": raw.get("enabled"),
+            "login_status": cls._norm_status(raw.get("login_status") or raw.get("loginStatus")),
+            "last_login_at": last_login,
+            "task_summary": dict(summary),
+        }
+
+    @classmethod
+    def _norm_fan(cls, raw: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return None
+        rid_raw = raw.get("roomId")
+        if rid_raw is None:
+            rid_raw = raw.get("room_id", raw.get("roomid", raw.get("id")))
+        if rid_raw is None or str(rid_raw).strip() == "":
+            return None
+        try:
+            room_id: Any = int(float(str(rid_raw).strip()))
+        except (TypeError, ValueError):
+            room_id = str(rid_raw).strip()
+        name = (raw.get("name") or raw.get("nickname") or raw.get("nick")
+                or raw.get("roomName") or raw.get("room_name") or f"主播{room_id}")
+        return {
+            "room_id": room_id,
+            "name": str(name).strip() or f"主播{room_id}",
+            "level": raw.get("level"),
+            "rank": raw.get("rank"),
+        }
+
+    @classmethod
+    def _norm_log(cls, raw: Any) -> Dict[str, Any]:
+        if isinstance(raw, str):
+            return {"timestamp": "", "category": "", "message": raw}
+        if not isinstance(raw, dict):
+            return {"timestamp": "", "category": "", "message": str(raw)}
+        ts = raw.get("timestamp") or raw.get("time") or raw.get("ts") or ""
+        if isinstance(ts, (int, float)) and ts > 0:
+            try:
+                ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(ts)))
+            except Exception:  # noqa: BLE001
+                ts = str(ts)
+        return {
+            "timestamp": str(ts or ""),
+            "category": str(raw.get("category") or raw.get("type") or ""),
+            "message": str(raw.get("message") or raw.get("msg") or raw.get("content") or ""),
+        }
+
+    # ---------------------------------------------------------------- Integration API
+
+    def accounts(self) -> List[Dict[str, Any]]:
+        payload = self._request("GET", "/api/integration/accounts")
+        self._raise_payload(payload)
+        items = self._find_list(payload, "accounts")
+        out = []
+        for raw in items:
+            item = self._norm_account(raw)
+            if item.get("account_id"):
+                out.append(item)
+        return out
+
+    def account(self, account_id: str) -> Optional[Dict[str, Any]]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request("GET", f"/api/integration/accounts/{quoted}")
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        if isinstance(node.get("account"), dict):
+            node = node["account"]
+        item = self._norm_account(node)
+        if item.get("account_id"):
+            return item
+        return next((a for a in self.accounts()
+                     if a.get("account_id") == str(account_id)), None)
+
+    def overview(self, account_id: str) -> Dict[str, Any]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request("GET", f"/api/integration/accounts/{quoted}/overview")
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        return node if isinstance(node, dict) else {}
+
+    def config(self, account_id: str) -> Dict[str, Any]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request("GET", f"/api/integration/accounts/{quoted}/config")
+        self._raise_payload(payload)
+        node = self._find_account_config(payload)
+        if not isinstance(node, dict):
+            raise _DouyuError("斗鱼配置响应缺少 tasks")
+        return node
+
+    def save_task(self, account_id: str, task: str, full_task: Dict[str, Any]) -> Any:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "POST", f"/api/integration/accounts/{quoted}/config",
+            {"tasks": {task: full_task}}, timeout=30)
+        self._raise_payload(payload)
+        return payload
+
+    def run_task(self, account_id: str, task: str) -> Any:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        tq = urllib.parse.quote(str(task or ""), safe="")
+        payload = self._request(
+            "POST", f"/api/integration/accounts/{quoted}/tasks/{tq}/run", timeout=30)
+        self._raise_payload(payload)
+        return payload
+
+    def fans(self, account_id: str, refresh: bool = False) -> List[Dict[str, Any]]:
+        account_id = str(account_id or "")
+        with self._lock:
+            cache = self._fans_cache.get(account_id)
+            if (not refresh and cache
+                    and time.time() - float(cache.get("at") or 0) < _DOUYU_FANS_TTL):
+                return [dict(x) for x in cache.get("fans") or []]
+        quoted = urllib.parse.quote(account_id, safe="")
+        payload = self._request(
+            "GET", f"/api/integration/accounts/{quoted}/fans", timeout=30)
+        self._raise_payload(payload)
+        raw_items = self._find_list(payload, "fans")
+        fans: List[Dict[str, Any]] = []
+        seen = set()
+        for raw in raw_items:
+            item = self._norm_fan(raw)
+            if not item:
+                continue
+            key = str(item["room_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            fans.append(item)
+        with self._lock:
+            self._fans_cache[account_id] = {"at": time.time(), "fans": [dict(x) for x in fans]}
+        return fans
+
+    def logs(self, account_id: str) -> List[Dict[str, Any]]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "GET", f"/api/integration/accounts/{quoted}/logs", timeout=20)
+        self._raise_payload(payload)
+        items = self._find_list(payload, "logs")
+        return [self._norm_log(x) for x in items]
+
+    def clear_logs(self, account_id: str) -> Any:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "DELETE", f"/api/integration/accounts/{quoted}/logs", timeout=20)
+        self._raise_payload(payload)
+        return payload
+
+    def delete_account(self, account_id: str) -> Any:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "DELETE", f"/api/integration/accounts/{quoted}", timeout=30)
+        self._raise_payload(payload)
+        return payload
+
+    def qr_start(self, mode: str = "add", target_account_id: str = "") -> Dict[str, Any]:
+        body: Dict[str, Any] = {"mode": "relogin" if mode == "relogin" else "add"}
+        if target_account_id:
+            body["target_account_id"] = str(target_account_id)
+        payload = self._request(
+            "POST", "/api/integration/qr/start", body, timeout=60)
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        sid = str(node.get("session_id") or node.get("sessionId") or "").strip()
+        qr = str(node.get("qr_image_data_url") or node.get("qrImageDataUrl")
+                 or node.get("qr") or "").strip()
+        try:
+            expires = float(node.get("expires_at") or node.get("expiresAt") or 0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        if expires > 10 ** 12:
+            expires /= 1000.0
+        if not sid:
+            raise _DouyuError("斗鱼扫码登录未返回会话 ID")
+        return {
+            "session_id": sid,
+            "status": str(node.get("status") or "waiting"),
+            "qr_image_data_url": qr,
+            "expires_at": expires or (time.time() + 300.0),
+        }
+
+    def qr_poll(self, session_id: str) -> Dict[str, Any]:
+        sid = urllib.parse.quote(str(session_id or ""), safe="")
+        payload = self._request(
+            "POST", f"/api/integration/qr/{sid}/poll", timeout=60)
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        try:
+            expires = float(node.get("expires_at") or node.get("expiresAt") or 0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        if expires > 10 ** 12:
+            expires /= 1000.0
+        return {
+            "session_id": str(node.get("session_id") or node.get("sessionId") or session_id),
+            "status": str(node.get("status") or "").strip().lower(),
+            "message": str(node.get("message") or ""),
+            "error": str(node.get("error") or ""),
+            "account_id": str(node.get("account_id") or node.get("accountId") or "").strip(),
+            "douyu_uid": str(node.get("douyu_uid") or node.get("douyuUid")
+                             or node.get("uid") or "").strip(),
+            "display_name": str(node.get("display_name") or node.get("displayName")
+                                or node.get("name") or "").strip(),
+            "expires_at": expires,
+        }
+
+    # ---------------------------------------------------------------- 任务配置
+
+    @staticmethod
+    def _default_task(task: str) -> Dict[str, Any]:
+        meta = _DOUYU_TASKS[task]
+        base: Dict[str, Any] = {
+            "enabled": task not in ("yubaCheckIn",),
+            "cron": meta["default_cron"],
+        }
+        if task == "keepalive":
+            base.update({"allocationMode": "fixed", "roomAllocations": {}})
+        elif task == "doubleCard":
+            base.update({
+                "giftScope": "glowStick",
+                "participatingRoomIds": [],
+                "allocationMode": "weighted_multiplier",
+                "roomAllocations": {},
+            })
+        elif task == "expiringGift":
+            base.update({
+                "thresholdHours": 24,
+                "allocationMode": "weighted",
+                "roomAllocations": {"428250": {"weight": 100}},
+            })
+        elif task == "yubaCheckIn":
+            base["mode"] = "followed"
+        return copy.deepcopy(base)
+
+    @classmethod
+    def _clean_allocations(cls, mode: str, raw: Any) -> Dict[str, Dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            k = str(key).strip()
+            if not k:
+                continue
+            if mode == "fixed":
+                try:
+                    count = int(value.get("count", 1))
+                except (TypeError, ValueError):
+                    count = 1
+                if count < 1:
+                    count = 1
+                out[k] = {"count": count}
+            else:
+                try:
+                    weight = float(value.get("weight", 1))
+                except (TypeError, ValueError):
+                    weight = 1.0
+                if weight <= 0:
+                    weight = 1.0
+                out[k] = {"weight": int(weight) if weight.is_integer() else weight}
+        return out
+
+    def _normalize_full_task(self, task: str, raw: Any) -> Dict[str, Any]:
+        meta = _DOUYU_TASKS[task]
+        full = self._default_task(task)
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                full[key] = copy.deepcopy(value)
+        full["enabled"] = bool(full.get("enabled"))
+        cron = full.get("cron")
+        if not isinstance(cron, str) or not cron.strip():
+            full["cron"] = meta["default_cron"]
+        if task in ("keepalive", "doubleCard", "expiringGift"):
+            mode = str(full.get("allocationMode") or "").strip()
+            allowed = ("weighted", "fixed", "weighted_multiplier") \
+                if task == "doubleCard" else ("weighted", "fixed")
+            if mode not in allowed:
+                mode = str(self._default_task(task)["allocationMode"])
+            full["allocationMode"] = mode
+            full["roomAllocations"] = self._clean_allocations(
+                mode, full.get("roomAllocations"))
+        if task == "doubleCard":
+            scope = str(full.get("giftScope") or "").strip()
+            full["giftScope"] = scope if scope in ("glowStick", "limitedTime") else "glowStick"
+            ids: List[int] = []
+            raw_ids = full.get("participatingRoomIds")
+            if isinstance(raw_ids, list):
+                for item in raw_ids:
+                    try:
+                        val = int(item)
+                    except (TypeError, ValueError):
+                        continue
+                    if val not in ids:
+                        ids.append(val)
+            full["participatingRoomIds"] = ids
+        if task == "expiringGift":
+            try:
+                threshold = float(full.get("thresholdHours") or 24)
+            except (TypeError, ValueError):
+                threshold = 24.0
+            if threshold <= 0:
+                threshold = 24.0
+            full["thresholdHours"] = int(threshold) if threshold.is_integer() else threshold
+        if task == "yubaCheckIn":
+            full["mode"] = "followed"
+        return full
+
+    def _fetch_task(self, account_id: str, task: str) -> Dict[str, Any]:
+        account = self.config(account_id)
+        tasks = account.get("tasks") if isinstance(account.get("tasks"), dict) else {}
+        raw = tasks.get(task) if isinstance(tasks.get(task), dict) else {}
+        return self._normalize_full_task(task, raw)
+
+    def _task_states_from_config(self, account_id: str) -> Optional[Dict[str, bool]]:
+        try:
+            account = self.config(account_id)
+        except Exception:  # noqa: BLE001
+            return None
+        tasks = account.get("tasks") if isinstance(account.get("tasks"), dict) else {}
+        states: Dict[str, bool] = {}
+        for task in _DOUYU_TASK_ORDER:
+            raw = tasks.get(task) if isinstance(tasks.get(task), dict) else {}
+            states[task] = bool(raw.get("enabled"))
+        return states
+
+    @staticmethod
+    def _task_states_from_summary(summary: Any) -> Optional[Dict[str, bool]]:
+        if not isinstance(summary, dict) or not summary:
+            return None
+        states: Dict[str, bool] = {}
+        for task in _DOUYU_TASK_ORDER:
+            if task in summary:
+                states[task] = bool(summary.get(task))
+        return states or None
+
+    # ---------------------------------------------------------------- 文本/状态辅助
+
+    @staticmethod
+    def _enabled_text(value: Any) -> str:
+        if value is None:
+            return "—"
+        return "开" if bool(value) else "关"
+
+    @staticmethod
+    def _short_status(status: str) -> str:
+        status = str(status or "").strip().lower()
+        if status == "active":
+            return "正常"
+        if status == "partial":
+            return "部分失效"
+        if status in ("expired", "never", "invalid"):
+            return "已过期"
+        return "未知" if not status else status
+
+    @staticmethod
+    def _login_line(status: str) -> str:
+        status = str(status or "").strip().lower()
+        if status == "active":
+            return "正常"
+        if status in _DOUYU_INVALID_STATUSES:
+            return "登录已过期，请重新登录"
+        return "未知" if not status else status
+
+    @staticmethod
+    def _success_status(status: str) -> str:
+        status = str(status or "").strip().lower()
+        if status in ("active", "complete", ""):
+            return "正常"
+        if status == "partial":
+            return "部分完成（鱼吧登录态未保存）"
+        return DouyuBot._login_line(status)
+
+    @staticmethod
+    def _cron_label(task: str, cron: Any) -> str:
+        text = str(cron or "").strip()
+        if not text:
+            return "默认推荐"
+        return _DOUYU_CRON_LABELS.get(text, "自定义时间（WebUI 设置）")
+
+    @staticmethod
+    def _scope_label(scope: Any) -> str:
+        return "限时礼物" if str(scope or "") == "limitedTime" else "荧光棒"
+
+    def _last_check_label(self) -> str:
+        if not self._last_check:
+            return "—"
+        try:
+            return time.strftime("%H:%M", time.localtime(self._last_check))
+        except Exception:  # noqa: BLE001
+            return "—"
+
+    def _target_label(self, account_id: str, task: str, cfg: Dict[str, Any]) -> str:
+        alloc = cfg.get("roomAllocations") if isinstance(cfg.get("roomAllocations"), dict) else {}
+        if not alloc:
+            return "未设置"
+        keys = {str(k) for k in alloc.keys()}
+        try:
+            fans = self.fans(account_id)
+        except Exception:  # noqa: BLE001
+            fans = []
+        fan_ids = {str(f.get("room_id")) for f in fans}
+        if fan_ids and keys == fan_ids:
+            return "全部粉丝牌"
+        if len(keys) == 1:
+            return "指定主播"
+        return f"指定主播（{len(keys)} 个）"
+
+    # ---------------------------------------------------------------- 菜单上下文
+
+    @staticmethod
+    def _ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+        talker = str(payload.get("talker") or "").strip()
+        sender = str(payload.get("sender") or "").strip()
+        wxid = sender or talker
+        display_name = str(payload.get("senderGroupName") or "").strip() \
+            or str(payload.get("senderName") or "").strip()
+        is_admin = False
+        return {
+            "talker": talker,
+            "wxid": wxid,
+            "sender": sender,
+            "display_name": display_name,
+            "is_admin": is_admin,
+            "payload": payload,
+        }
+
+    def _ctx_with_admin(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            ctx["is_admin"] = bool(self.plugin.is_admin_talker(
+                ctx.get("talker") or "", ctx.get("sender") or ""))
+        except Exception:  # noqa: BLE001
+            ctx["is_admin"] = False
+        return ctx
+
+    def _get_menu(self, wxid: str, talker: str) -> Optional[Dict[str, Any]]:
+        key = (str(wxid or ""), str(talker or ""))
+        now = time.time()
+        with self._lock:
+            state = self._menus.get(key)
+            if not state:
+                return None
+            if float(state.get("expires") or 0) < now:
+                self._menus.pop(key, None)
+                return None
+            return state
+
+    def _store_menu(self, state: Dict[str, Any], wxid: str, talker: str) -> None:
+        key = (str(wxid or ""), str(talker or ""))
+        now = time.time()
+        state["expires"] = now + _DOUYU_MENU_TTL
+        with self._lock:
+            if len(self._menus) > 500:
+                for k, v in list(self._menus.items()):
+                    if float(v.get("expires") or 0) < now:
+                        self._menus.pop(k, None)
+            self._menus[key] = state
+
+    def _clear_menu(self, wxid: str, talker: str) -> None:
+        with self._lock:
+            self._menus.pop((str(wxid or ""), str(talker or "")), None)
+
+    @staticmethod
+    def _parse_slash(content: str) -> Optional[Tuple[str, List[str]]]:
+        raw = str(content or "").strip().replace("／", "/")
+        if not raw.startswith("/"):
+            return None
+        parts = raw.split()
+        if not parts:
+            return None
+        head = parts[0]
+        if head == "/斗鱼":
+            return "menu", parts[1:]
+        if head == "/斗鱼登录":
+            return "login", parts[1:]
+        if head == "/斗鱼解绑":
+            return "unbind", parts[1:]
+        if head == "/斗鱼删除":
+            return "delete", parts[1:]
+        if head.startswith("/斗鱼"):
+            return "unknown", parts[1:]
+        return None
+
+    @staticmethod
+    def _is_menu_input(state: Dict[str, Any], text: str) -> bool:
+        t = str(text or "").strip().translate(_DOUYU_FULLWIDTH)
+        if not t:
+            return False
+        if t == "0":
+            return True
+        view = str(state.get("view") or "")
+        if view == "target_pick":
+            return bool(re.fullmatch(r"[0-9,\s]+", t)) and any(ch.isdigit() for ch in t)
+        if view == "weight_input":
+            return bool(re.fullmatch(r"[0-9=,.\-+\s]+", t)) and ("=" in t or t == "0")
+        return bool(re.fullmatch(r"\d+", t))
+
+    # ---------------------------------------------------------------- 登录流程
+
+    def _start_login(self, ctx: Dict[str, Any]) -> None:
+        talker = str(ctx.get("talker") or "")
+        wxid = str(ctx.get("wxid") or "")
+        rec = self._binding(wxid)
+        mode = "relogin" if rec and rec.get("account_id") else "add"
+        target = str(rec.get("account_id") or "") if rec else ""
+        try:
+            start = self.qr_start(mode, target)
+        except _DouyuError as exc:
+            self._send(talker, f"斗鱼登录失败：{exc}")
+            return
+        sid = str(start.get("session_id") or "")
+        if not sid:
+            self._send(talker, "斗鱼登录失败：未返回扫码会话 ID")
+            return
+        session = {
+            "session_id": sid,
+            "wxid": wxid,
+            "talker": talker,
+            "wx_display_name": str(ctx.get("display_name") or ""),
+            "expires_at": float(start.get("expires_at") or (time.time() + 300.0)),
+            "scanned_notified": False,
+            "confirmed_polls": 0,
+        }
+        with self._lock:
+            self._sessions[sid] = session
+        self._send(talker, "正在生成斗鱼登录二维码…")
+        self._send_qr(talker, start.get("qr_image_data_url") or "")
+        threading.Thread(target=self._poll_loop, args=(sid,), daemon=True,
+                         name="douyu-qr-poll").start()
+
+    def _send_qr(self, talker: str, qr: str) -> None:
+        qr = str(qr or "").strip()
+        if not qr:
+            self._send(talker, "斗鱼二维码生成失败，请重新 /斗鱼登录")
+            return
+        if qr.startswith("http://") or qr.startswith("https://"):
+            try:
+                self.plugin.enqueue_image_for_wechat(talker, qr)
+            except Exception as exc:  # noqa: BLE001
+                self._send(talker, f"斗鱼二维码发送失败：{exc}")
+                return
+            self._send(talker, "请用微信扫一扫上面的二维码并确认登录。")
+            return
+        raw_b64 = qr.split(",", 1)[1] if qr.startswith("data:") and "," in qr else qr
+        try:
+            raw = base64.b64decode(raw_b64)
+        except Exception:
+            raw = b""
+        if not raw:
+            self._send(talker, "斗鱼二维码生成失败，请重新 /斗鱼登录")
+            return
+        try:
+            upload_dir = str(getattr(self.plugin, "_CHAT_UPLOAD_DIR", "") or "")
+            if not upload_dir:
+                upload_dir = tempfile.gettempdir()
+            os.makedirs(upload_dir, exist_ok=True)
+            key = "douyu_qr_" + uuid.uuid4().hex[:20]
+            path = os.path.join(upload_dir, key + "__douyu_qr.png")
+            with open(path, "wb") as fh:
+                fh.write(raw)
+            base = str(getattr(self.plugin, "_bridge_public_base", "") or "").rstrip("/")
+            if not base:
+                try:
+                    base = str(self.plugin.get_data("bridge_public_base") or "").rstrip("/")
+                except Exception:  # noqa: BLE001
+                    base = ""
+            if not base:
+                self._send(talker, "二维码已生成，但 MoviePilot 没有桥接回源地址，无法发送图片")
+                return
+            token, _port = self.plugin._host_credential()
+            query = "key=" + urllib.parse.quote(key) + "&name=douyu_qr.png"
+            if token:
+                query += "&apikey=" + urllib.parse.quote(str(token))
+            url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
+            self.plugin.enqueue_image_for_wechat(talker, url)
+            self._send(talker, "请用微信扫一扫上面的二维码并确认登录。")
+        except Exception as exc:  # noqa: BLE001
+            self._send(talker, f"斗鱼二维码发送失败：{exc}")
+
+    def _finish_session(self, sid: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._sessions.pop(sid, None)
+
+    def _complete_login(self, sid: str, state: Dict[str, Any]) -> None:
+        session = self._finish_session(sid)
+        if not session:
+            return
+        talker = str(session.get("talker") or "")
+        account_id = str(state.get("account_id") or "").strip()
+        uid = str(state.get("douyu_uid") or "").strip()
+        name = str(state.get("display_name") or "").strip()
+        status = str(state.get("status") or "").strip().lower()
+        if account_id and (not uid or not name):
+            try:
+                for acct in self.accounts():
+                    if acct.get("account_id") == account_id:
+                        uid = uid or acct.get("douyu_uid") or ""
+                        name = name or acct.get("display_name") or ""
+                        if not status or status == "complete":
+                            status = acct.get("login_status") or status
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+        if not account_id:
+            try:
+                existing = self._binding(str(session.get("wxid") or ""))
+                if existing and existing.get("account_id"):
+                    account_id = str(existing.get("account_id"))
+                else:
+                    accounts = self.accounts()
+                    match = next((a for a in accounts
+                                  if uid and a.get("douyu_uid") == uid), None)
+                    if not match and accounts:
+                        match = accounts[-1]
+                    if match:
+                        account_id = str(match.get("account_id") or "")
+                        uid = uid or str(match.get("douyu_uid") or "")
+                        name = name or str(match.get("display_name") or "")
+                        status = status or str(match.get("login_status") or "")
+            except Exception:  # noqa: BLE001
+                pass
+        if not account_id:
+            self._send(talker, "斗鱼登录成功但上游未返回账号信息，请稍后在斗鱼 WebUI 查看。")
+            return
+        final_status = "active" if status in ("complete", "active", "") else (
+            "partial" if status == "partial" else status)
+        ctx = {
+            "wxid": session.get("wxid") or session.get("talker") or "",
+            "talker": talker,
+            "display_name": session.get("wx_display_name") or "",
+        }
+        rec = self._bind_account(ctx, account_id, uid, name, final_status)
+        lines = [
+            "✅ 斗鱼登录成功",
+            f"账号 ID：{rec.get('account_id') or account_id}",
+            f"UID：{rec.get('douyu_uid') or uid or '—'}",
+            f"昵称：{rec.get('display_name') or name or '—'}",
+            f"登录：{self._success_status(final_status)}",
+        ]
+        self._send(talker, "\n".join(lines))
+
+    def _poll_loop(self, sid: str) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                session = self._sessions.get(sid)
+                if not session:
+                    return
+                session = dict(session)
+            talker = str(session.get("talker") or "")
+            expires_at = float(session.get("expires_at") or 0)
+            now = time.time()
+            try:
+                state = self.qr_poll(sid)
+            except _DouyuError as exc:
+                if exc.status == 404 or "不存在" in exc.message:
+                    self._finish_session(sid)
+                    self._send(talker, "斗鱼登录二维码已过期，请重新 /斗鱼登录")
+                    return
+                if expires_at and now >= expires_at:
+                    self._finish_session(sid)
+                    self._send(talker, f"斗鱼登录超时：{exc.message}")
+                    return
+                if self._stop.wait(2.0):
+                    return
+                continue
+            status = str(state.get("status") or "").strip().lower()
+            if status == "scanned":
+                notify = False
+                with self._lock:
+                    live = self._sessions.get(sid)
+                    if live and not live.get("scanned_notified"):
+                        live["scanned_notified"] = True
+                        notify = True
+                if notify:
+                    self._send(talker, "已扫码，请在微信中确认登录。")
+            elif status in ("complete", "partial"):
+                self._complete_login(sid, state)
+                return
+            elif status == "confirmed":
+                count = 0
+                with self._lock:
+                    live = self._sessions.get(sid)
+                    if live:
+                        live["confirmed_polls"] = int(live.get("confirmed_polls") or 0) + 1
+                        count = live["confirmed_polls"]
+                if count >= 5 and state.get("account_id"):
+                    fallback = dict(state)
+                    fallback["status"] = "partial"
+                    self._complete_login(sid, fallback)
+                    return
+            elif status in ("expired", "failed", "cancelled"):
+                self._finish_session(sid)
+                msg = state.get("message") or state.get("error") or ""
+                if status == "expired":
+                    self._send(talker, "斗鱼登录二维码已过期，请重新 /斗鱼登录")
+                elif status == "cancelled":
+                    self._send(talker, "斗鱼登录已取消。")
+                else:
+                    self._send(talker, f"斗鱼登录失败：{msg or '未知错误'}")
+                return
+            if expires_at and now >= expires_at + 1:
+                self._finish_session(sid)
+                self._send(talker, "斗鱼登录二维码已过期，请重新 /斗鱼登录")
+                return
+            if self._stop.wait(2.0):
+                return
+
+    # ---------------------------------------------------------------- 账号过期监测
+
+    def _monitor_loop(self) -> None:
+        while not self._stop.wait(_DOUYU_MONITOR_TICK):
+            try:
+                self.monitor_tick()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Douyu] 过期监测异常：{exc!r}")
+
+    def _mention_name(self, talker: str, wxid: str, rec: Dict[str, Any]) -> str:
+        stored = str(rec.get("wx_nickname") or "").strip()
+        if stored:
+            return stored
+        try:
+            nicks = getattr(self.plugin, "_group_nicks", None) or {}
+            name = str(nicks.get(f"{talker}|{wxid}") or "").strip()
+            if name:
+                return name
+        except Exception:  # noqa: BLE001
+            pass
+        return wxid
+
+    def _send_expiry_alert(self, rec: Dict[str, Any], acct: Dict[str, Any]) -> None:
+        wxid = str(rec.get("wxid") or "")
+        talker = str(rec.get("bind_talker") or rec.get("talker") or wxid).strip()
+        if not talker:
+            return
+        name = str(acct.get("display_name") or rec.get("display_name")
+                   or rec.get("account_id") or "").strip()
+        text = f"你的斗鱼账号「{name}」登录已过期，请发送 /斗鱼登录 重新扫码。"
+        if talker.endswith("@chatroom"):
+            # 现有 WxBridge 出站只消费文本；按群聊 @昵称\u2005 格式带前缀，
+            # 并把目标 wxid 放进 mention 字段供模块后续支持 atuserlist。
+            mention_name = self._mention_name(talker, wxid, rec)
+            content = f"@{mention_name}\u2005{text}"
+            try:
+                self.plugin._bridge_enqueue(talker, content, mention=wxid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Douyu] 群聊过期提醒入队失败（{talker}）：{exc!r}")
+            return
+        self._send(talker, text)
+
+    def monitor_tick(self, now: Optional[float] = None) -> int:
+        if not self._enabled():
+            return 0
+        with self._lock:
+            bindings = self._load_bindings()
+        stamp = float(now if now is not None else time.time())
+        if not bindings:
+            self._last_check = stamp
+            return 0
+        try:
+            accounts = self.accounts()
+        except Exception as exc:  # noqa: BLE001 - 上游读取失败不误报
+            logger.debug(f"[Douyu] 过期监测读取账号失败：{exc!r}")
+            return 0
+        self._last_check = stamp
+        by_id = {str(a.get("account_id") or ""): a for a in accounts
+                 if a.get("account_id")}
+        changed = False
+        alerts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for wxid, rec in bindings.items():
+            aid = str(rec.get("account_id") or "").strip()
+            if not aid:
+                continue
+            acct = by_id.get(aid)
+            if not acct:
+                continue  # 上游没有这个账号：不误报
+            status = self._norm_status(acct.get("login_status"))
+            if not status:
+                continue
+            if rec.get("login_status") != status:
+                rec["login_status"] = status
+                changed = True
+            for fld in ("display_name", "douyu_uid"):
+                val = str(acct.get(fld) or "").strip()
+                if val and rec.get(fld) != val:
+                    rec[fld] = val
+                    changed = True
+            rec["wxid"] = rec.get("wxid") or wxid
+            if status in _DOUYU_ALERT_STATUSES:
+                if rec.get("alert_state") != "invalid":
+                    rec["alert_state"] = "invalid"
+                    changed = True
+                    alerts.append((dict(rec), dict(acct)))
+            elif status == "active" and rec.get("alert_state"):
+                rec.pop("alert_state", None)
+                changed = True
+        if changed:
+            self._save_bindings(bindings)
+        for rec, acct in alerts:
+            try:
+                self._send_expiry_alert(rec, acct)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Douyu] 发送账号过期提醒失败：{exc!r}")
+        return len(alerts)
+
+    # ---------------------------------------------------------------- 命令入口
+
+    def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
+        if not self._enabled():
+            return False
+        ctx = self._ctx_with_admin(self._ctx(payload))
+        talker = ctx["talker"]
+        wxid = ctx["wxid"]
+        if not talker or not wxid:
+            return False
+        raw = str(content or "").strip()
+        parsed = self._parse_slash(raw)
+        if parsed is not None:
+            if not self._in_targets(talker):
+                return True  # 不在 douyu_command_targets：静默消费，不响应
+            action, args = parsed
+            if action == "unknown":
+                self._send(talker, "斗鱼命令已精简：发 /斗鱼 打开菜单，或发 /斗鱼登录 扫码。")
+                return True
+            if action == "login":
+                self._start_login(ctx)
+                return True
+            if action == "unbind":
+                self._cmd_unbind(ctx)
+                return True
+            if action == "delete":
+                self._cmd_delete(ctx, args)
+                return True
+            if action == "menu":
+                self._cmd_menu(ctx, args)
+                return True
+            return True
+        # 非斜杠：只有存在未过期菜单上下文且是序号/选择输入才拦截
+        if not self._in_targets(talker):
+            return False
+        state = self._get_menu(wxid, talker)
+        if not state:
+            return False
+        if raw == "/取消":
+            self._clear_menu(wxid, talker)
+            self._send(talker, "已退出斗鱼菜单。")
+            return True
+        if not self._is_menu_input(state, raw):
+            return False
+        try:
+            reply, exited = self._navigate(state, raw, ctx)
+        except _DouyuError as exc:
+            reply, exited = f"斗鱼操作失败：{exc}", False
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[Douyu] 菜单输入处理异常：{exc!r}")
+            reply, exited = f"斗鱼操作失败：{exc}", False
+        if exited:
+            self._clear_menu(wxid, talker)
+        else:
+            self._store_menu(state, wxid, talker)
+        if reply:
+            self._send(talker, reply)
+        return True
+
+    def _cmd_menu(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        wxid = ctx["wxid"]
+        state: Dict[str, Any] = {"view": "main"}
+        if not args:
+            self._store_menu(state, wxid, talker)
+            self._send(talker, self._render_main(ctx, state))
+            return
+        reply = ""
+        exited = False
+        for token in args:
+            try:
+                reply, exited = self._navigate(state, token, ctx)
+            except _DouyuError as exc:
+                reply, exited = f"斗鱼操作失败：{exc}", False
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[Douyu] /斗鱼 参数处理异常：{exc!r}")
+                reply, exited = f"斗鱼操作失败：{exc}", False
+                break
+            if exited:
+                break
+        if exited:
+            self._clear_menu(wxid, talker)
+        else:
+            self._store_menu(state, wxid, talker)
+        if reply:
+            self._send(talker, reply)
+
+    def _cmd_unbind(self, ctx: Dict[str, Any]) -> None:
+        talker = ctx["talker"]
+        wxid = ctx["wxid"]
+        self._clear_menu(wxid, talker)
+        if self._unbind_wxid(wxid):
+            self._send(talker, "✅ 已解绑斗鱼账号（本地账号未删除）。")
+        else:
+            self._send(talker, "还没有绑定斗鱼账号。")
+
+    def _cmd_delete(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        if not ctx.get("is_admin"):
+            self._send(talker, "只有管理员可以删除斗鱼账号。")
+            return
+        if not args:
+            self._send(talker, "用法：/斗鱼删除 <账号ID>")
+            return
+        aid = str(args[0] or "").strip()
+        try:
+            self.delete_account(aid)
+        except _DouyuError as exc:
+            if exc.status == 404 or "不存在" in exc.message:
+                self._send(talker, f"没有找到斗鱼账号：{aid}")
+            else:
+                self._send(talker, f"删除斗鱼账号失败：{exc}")
+            return
+        with self._lock:
+            bindings = self._load_bindings()
+            removed = [w for w, rec in bindings.items()
+                       if str(rec.get("account_id") or "") == aid]
+            for w in removed:
+                bindings.pop(w, None)
+            if removed:
+                self._save_bindings(bindings)
+                with self._lock:
+                    for key in list(self._menus):
+                        if key[0] in removed:
+                            self._menus.pop(key, None)
+        self._send(talker, f"✅ 已删除斗鱼账号：{aid}（仅删除本地配置，不影响斗鱼官方账号）")
+
+    # ---------------------------------------------------------------- 视图渲染
+
+    def _menu_context(self, ctx: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        rec = self._binding(ctx["wxid"])
+        if not rec:
+            return None, None
+        try:
+            accounts = self.accounts()
+        except Exception:  # noqa: BLE001
+            return rec, None
+        acct = next((a for a in accounts
+                     if a.get("account_id") == rec.get("account_id")), None)
+        return rec, acct
+
+    def _render_main(self, ctx: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> str:
+        rec, acct = self._menu_context(ctx)
+        states: Optional[Dict[str, bool]] = None
+        if rec:
+            if acct:
+                states = self._task_states_from_summary(acct.get("task_summary"))
+            if states is None:
+                states = self._task_states_from_config(str(rec.get("account_id") or ""))
+        lines = ["🐟 斗鱼"]
+        if rec:
+            name = str((acct or {}).get("display_name") or rec.get("display_name")
+                       or rec.get("account_id") or "斗鱼账号")
+            status = str((acct or {}).get("login_status") or rec.get("login_status") or "")
+            lines.append(f"账号：{name}（{self._short_status(status)}）")
+        else:
+            lines.append("账号：未绑定（发 /斗鱼登录 扫码绑定）")
+        lines.append("")
+        labels = [
+            ("collectGift", "领取荧光棒"),
+            ("keepalive", "粉丝牌保活"),
+            ("doubleCard", "双倍礼物"),
+            ("expiringGift", "临期礼物"),
+            ("yubaCheckIn", "鱼吧签到"),
+        ]
+        for idx, (task, label) in enumerate(labels, 1):
+            val = states.get(task) if states is not None else None
+            lines.append(f"{idx}. {label}    {self._enabled_text(val)}")
+        lines += ["6. 我的账号", "7. 运行状态", "", "回复序号操作，/取消 退出"]
+        return "\n".join(lines)
+
+    def _feature_text(self, ctx: Dict[str, Any], state: Dict[str, Any],
+                      cfg: Optional[Dict[str, Any]] = None) -> str:
+        task = str(state.get("task") or "")
+        meta = _DOUYU_TASKS[task]
+        if cfg is None:
+            cfg = state.get("task_cfg")
+        if not isinstance(cfg, dict):
+            rec = self._binding(ctx["wxid"])
+            if not rec:
+                raise _DouyuError("还没有绑定斗鱼账号，请先发 /斗鱼登录")
+            cfg = self._fetch_task(str(rec.get("account_id") or ""), task)
+            state["task_cfg"] = copy.deepcopy(cfg)
+        rec = self._binding(ctx["wxid"])
+        lines = [
+            meta["label"],
+            f"状态：{'开启' if cfg.get('enabled') else '关闭'}",
+            f"时间：{self._cron_label(task, cfg.get('cron'))}",
+        ]
+        if meta["has_targets"] and rec:
+            lines.append(f"对象：{self._target_label(str(rec.get('account_id') or ''), task, cfg)}")
+        if task == "doubleCard":
+            lines.append(f"范围：{self._scope_label(cfg.get('giftScope'))}")
+        if task == "expiringGift":
+            try:
+                threshold = int(float(cfg.get("thresholdHours") or 24))
+            except (TypeError, ValueError):
+                threshold = 24
+            lines.append(f"提前：{threshold} 小时")
+        lines += ["", f"1. {'关闭' if cfg.get('enabled') else '开启'}", "2. 改时间"]
+        if meta["has_targets"]:
+            lines.append("3. 改送给谁")
+        lines.append("4. 马上执行")
+        if meta["extra"] == "scope":
+            lines.append("5. 双倍范围")
+        elif meta["extra"] == "threshold":
+            lines.append("5. 提前时间")
+        lines.append("0. 返回")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _time_menu_text(task: str) -> str:
+        meta = _DOUYU_TASKS[task]
+        return "\n".join([
+            f"请选择{meta['short']}时间：",
+            "",
+            "1. 默认推荐",
+            "2. 每天 08:00",
+            "3. 每天 20:00",
+            "4. 每周三 08:00",
+            "5. 每 6 小时",
+            "6. 保持当前",
+            "0. 返回",
+        ])
+
+    @staticmethod
+    def _target_menu_text(task: str) -> str:
+        label = _DOUYU_TASKS[task]["label"]
+        return "\n".join([
+            f"{label}送给谁？",
+            "",
+            "1. 全部粉丝牌（自动同步）",
+            "2. 指定主播",
+            "3. 清空",
+            "0. 返回",
+        ])
+
+    def _pick_menu_text(self, state: Dict[str, Any]) -> str:
+        fans = state.get("fans") if isinstance(state.get("fans"), list) else []
+        lines = ["请选择主播（可多选，回复序号如 1,3）：", ""]
+        for idx, fan in enumerate(fans, 1):
+            lines.append(f"{idx}. {fan.get('name') or fan.get('room_id')}")
+        lines += ["", "0. 返回"]
+        return "\n".join(lines)
+
+    def _weight_mode_text(self, state: Dict[str, Any]) -> str:
+        selected = state.get("selected") if isinstance(state.get("selected"), list) else []
+        lines = ["已选择："]
+        for idx, fan in enumerate(selected, 1):
+            lines.append(f"{idx}. {fan.get('name') or fan.get('room_id')}")
+        lines += ["", "1. 等权重（默认）", "2. 设置权重", "0. 返回"]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _weight_prompt() -> str:
+        return "\n".join([
+            "请输入权重，例如：",
+            "1=70,2=30",
+            "",
+            "也可以回复：",
+            "1=3,2=2",
+            "",
+            "0. 返回",
+        ])
+
+    @staticmethod
+    def _scope_menu_text() -> str:
+        return "\n".join([
+            "双倍礼物范围：",
+            "1. 荧光棒",
+            "2. 限时礼物",
+            "0. 返回",
+        ])
+
+    @staticmethod
+    def _threshold_menu_text() -> str:
+        return "\n".join([
+            "临期礼物提前多久：",
+            "1. 12 小时",
+            "2. 24 小时",
+            "3. 48 小时",
+            "0. 返回",
+        ])
+
+    def _render_account(self, ctx: Dict[str, Any]) -> str:
+        rec = self._binding(ctx["wxid"])
+        if not rec:
+            return "\n".join([
+                "我的斗鱼账号",
+                "还没有绑定斗鱼账号。",
+                "",
+                "1. 重新登录",
+                "2. 解绑",
+                "0. 返回",
+            ])
+        acct: Dict[str, Any] = {}
+        try:
+            acct = next((a for a in self.accounts()
+                         if a.get("account_id") == rec.get("account_id")), None) or {}
+        except Exception:  # noqa: BLE001
+            acct = {}
+        name = str(acct.get("display_name") or rec.get("display_name")
+                   or rec.get("account_id") or "—")
+        uid = str(acct.get("douyu_uid") or rec.get("douyu_uid") or "—")
+        status = str(acct.get("login_status") or rec.get("login_status") or "")
+        return "\n".join([
+            "我的斗鱼账号",
+            f"账号 ID：{rec.get('account_id') or '—'}",
+            f"UID：{uid}",
+            f"昵称：{name}",
+            f"登录：{self._login_line(status)}",
+            "",
+            "1. 重新登录",
+            "2. 解绑",
+            "0. 返回",
+        ])
+
+    def _status_account(self, ctx: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        rec = self._binding(ctx["wxid"])
+        accounts: List[Dict[str, Any]] = []
+        try:
+            accounts = self.accounts()
+        except Exception:  # noqa: BLE001
+            accounts = []
+        acct = None
+        if rec:
+            acct = next((a for a in accounts
+                         if a.get("account_id") == rec.get("account_id")), None)
+        elif ctx.get("is_admin") and accounts:
+            acct = accounts[0]
+        return rec or {}, acct, accounts
+
+    def _render_status(self, ctx: Dict[str, Any]) -> str:
+        rec, acct, accounts = self._status_account(ctx)
+        account_id = str((acct or {}).get("account_id") or rec.get("account_id") or "")
+        name = str((acct or {}).get("display_name") or rec.get("display_name") or "未绑定")
+        status = str((acct or {}).get("login_status") or rec.get("login_status") or "")
+        states: Optional[Dict[str, bool]] = None
+        if account_id:
+            if acct:
+                states = self._task_states_from_summary(acct.get("task_summary"))
+            if states is None:
+                states = self._task_states_from_config(account_id)
+        lines = [
+            "运行状态",
+            f"账号：{name}",
+            f"登录：{self._login_line(status)}",
+            f"最近检查：{self._last_check_label()}",
+        ]
+        if ctx.get("is_admin") and accounts:
+            lines += ["", "全部账号："]
+            for item in accounts[:20]:
+                lines.append(
+                    f"{item.get('account_id') or '?'} / {item.get('display_name') or '?'}："
+                    f"{self._short_status(str(item.get('login_status') or ''))}")
+        lines += ["", "各功能状态："]
+        for task, label in (
+            ("collectGift", "领取"), ("keepalive", "保活"), ("doubleCard", "双倍"),
+            ("expiringGift", "临期"), ("yubaCheckIn", "鱼吧"),
+        ):
+            val = states.get(task) if states is not None else None
+            lines.append(f"{label}：{self._enabled_text(val)}")
+        lines += ["", "1. 最近日志", "2. 清空今日日志（管理员）", "0. 返回"]
+        return "\n".join(lines)
+
+    def _render_logs(self, ctx: Dict[str, Any]) -> str:
+        rec, acct, accounts = self._status_account(ctx)
+        account_id = str((acct or {}).get("account_id") or rec.get("account_id") or "")
+        name = str((acct or {}).get("display_name") or rec.get("display_name")
+                   or account_id or "未绑定")
+        if not account_id:
+            return "\n".join(["最近日志", "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", "", "0. 返回"])
+        lines = [f"最近日志（{name}）"]
+        try:
+            logs = self.logs(account_id)
+        except _DouyuError as exc:
+            lines.append(f"读取日志失败：{exc}")
+            lines += ["", "0. 返回"]
+            return "\n".join(lines)
+        if not logs:
+            lines.append("暂无日志")
+        else:
+            for item in logs[-10:]:
+                ts = str(item.get("timestamp") or "")
+                hm = ts[11:16] if len(ts) >= 16 and "T" in ts else ts
+                cat = str(item.get("category") or "").strip()
+                msg = str(item.get("message") or "").strip().replace("\n", " ")
+                if len(msg) > 160:
+                    msg = msg[:160] + "…"
+                prefix = f"{hm} " if hm else ""
+                lines.append(f"{prefix}{('[' + cat + '] ') if cat else ''}{msg}".rstrip())
+        lines += ["", "0. 返回"]
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------------- 功能页操作
+
+    def _require_account_id(self, ctx: Dict[str, Any], state: Dict[str, Any],
+                            to_main: bool = True) -> Optional[str]:
+        rec = self._binding(ctx["wxid"])
+        if not rec or not rec.get("account_id"):
+            if to_main:
+                state.clear()
+                state["view"] = "main"
+            return None
+        return str(rec.get("account_id"))
+
+    def _feature_cfg(self, account_id: str, task: str, state: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = state.get("task_cfg")
+        if not isinstance(cfg, dict):
+            cfg = self._fetch_task(account_id, task)
+            state["task_cfg"] = copy.deepcopy(cfg)
+        return cfg
+
+    def _save_and_render(self, ctx: Dict[str, Any], state: Dict[str, Any],
+                         account_id: str, task: str, new_cfg: Dict[str, Any]) -> str:
+        self.save_task(account_id, task, new_cfg)
+        state["task_cfg"] = copy.deepcopy(new_cfg)
+        state["view"] = "feature"
+        return self._feature_text(ctx, state, new_cfg)
+
+    def _toggle_task(self, ctx: Dict[str, Any], state: Dict[str, Any]) -> str:
+        account_id = self._require_account_id(ctx, state)
+        if not account_id:
+            return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。"
+        task = str(state.get("task") or "")
+        cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+        cfg["enabled"] = not bool(cfg.get("enabled"))
+        return self._save_and_render(ctx, state, account_id, task, cfg)
+
+    @staticmethod
+    def _norm_weight(value: float) -> Any:
+        return int(value) if float(value).is_integer() else round(float(value), 4)
+
+    def _apply_all_fans(self, task: str, cfg: Dict[str, Any],
+                        fans: List[Dict[str, Any]]) -> Dict[str, Any]:
+        new = copy.deepcopy(cfg)
+        mode = str(new.get("allocationMode") or "")
+        allowed = ("weighted", "fixed", "weighted_multiplier") \
+            if task == "doubleCard" else ("weighted", "fixed")
+        if mode not in allowed:
+            mode = str(self._default_task(task)["allocationMode"])
+        old = new.get("roomAllocations") if isinstance(new.get("roomAllocations"), dict) else {}
+        alloc: Dict[str, Dict[str, Any]] = {}
+        room_ids: List[int] = []
+        for fan in fans:
+            rid = fan.get("room_id")
+            key = str(rid)
+            try:
+                room_ids.append(int(rid))
+            except (TypeError, ValueError):
+                pass
+            old_item = old.get(key) if isinstance(old.get(key), dict) else {}
+            if mode == "fixed":
+                try:
+                    cnt = int(old_item.get("count", 1))
+                except (TypeError, ValueError):
+                    cnt = 1
+                alloc[key] = {"count": cnt if cnt >= 1 else 1}
+            else:
+                try:
+                    weight = float(old_item.get("weight", 1))
+                except (TypeError, ValueError):
+                    weight = 1.0
+                if weight <= 0:
+                    weight = 1.0
+                alloc[key] = {"weight": self._norm_weight(weight)}
+        new["allocationMode"] = mode
+        new["roomAllocations"] = alloc
+        if task == "doubleCard":
+            new["participatingRoomIds"] = room_ids
+        return new
+
+    def _apply_selected(self, task: str, cfg: Dict[str, Any],
+                        selected: List[Dict[str, Any]],
+                        weights: Optional[List[float]] = None) -> Dict[str, Any]:
+        new = copy.deepcopy(cfg)
+        current = str(new.get("allocationMode") or "")
+        allowed = ("weighted", "fixed", "weighted_multiplier") \
+            if task == "doubleCard" else ("weighted", "fixed")
+        if current not in allowed:
+            current = str(self._default_task(task)["allocationMode"])
+        if weights is not None:
+            mode = "weighted_multiplier" \
+                if task == "doubleCard" and current == "weighted_multiplier" else "weighted"
+        else:
+            mode = current
+        alloc: Dict[str, Dict[str, Any]] = {}
+        room_ids: List[int] = []
+        for idx, fan in enumerate(selected):
+            rid = fan.get("room_id")
+            key = str(rid)
+            try:
+                room_ids.append(int(rid))
+            except (TypeError, ValueError):
+                pass
+            if mode == "fixed":
+                alloc[key] = {"count": 1}
+            else:
+                value = 1 if weights is None else self._norm_weight(weights[idx])
+                alloc[key] = {"weight": value}
+        new["allocationMode"] = mode
+        new["roomAllocations"] = alloc
+        if task == "doubleCard":
+            new["participatingRoomIds"] = room_ids
+        return new
+
+    @staticmethod
+    def _parse_pick_indices(token: str, limit: int) -> Optional[List[int]]:
+        text = str(token or "").strip().translate(_DOUYU_FULLWIDTH)
+        nums: List[int] = []
+        for part in re.split(r"[,，\s]+", text):
+            if not part:
+                continue
+            if not part.isdigit():
+                return None
+            val = int(part)
+            if val < 1 or val > limit:
+                return None
+            if val not in nums:
+                nums.append(val)
+        return nums or None
+
+    @staticmethod
+    def _parse_weights(token: str, count: int) -> Optional[List[float]]:
+        text = str(token or "").strip().translate(_DOUYU_FULLWIDTH)
+        values: Dict[int, float] = {}
+        for part in re.split(r"[,，\s]+", text):
+            if not part:
+                continue
+            if "=" not in part:
+                return None
+            left, _, right = part.partition("=")
+            if not left.isdigit() or not right:
+                return None
+            idx = int(left)
+            if idx < 1 or idx > count or idx in values:
+                return None
+            try:
+                val = float(right)
+            except ValueError:
+                return None
+            if not (val > 0) or val != val or val == float("inf"):
+                return None
+            values[idx] = val
+        if not values:
+            return None
+        return [float(values.get(i, 1.0)) for i in range(1, count + 1)]
+
+    # ---------------------------------------------------------------- 菜单导航
+
+    def _navigate(self, state: Dict[str, Any], token: str,
+                  ctx: Dict[str, Any]) -> Tuple[str, bool]:
+        raw = str(token or "").strip()
+        t = raw.translate(_DOUYU_FULLWIDTH)
+        view = str(state.get("view") or "main")
+        if view == "main":
+            if t == "0":
+                return "已退出斗鱼菜单。", True
+            if t in ("1", "2", "3", "4", "5"):
+                task = _DOUYU_TASK_ORDER[int(t) - 1]
+                rec = self._binding(ctx["wxid"])
+                if not rec or not rec.get("account_id"):
+                    state["view"] = "main"
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                try:
+                    cfg = self._fetch_task(str(rec.get("account_id")), task)
+                except _DouyuError as exc:
+                    state["view"] = "main"
+                    return f"读取斗鱼配置失败：{exc}", False
+                state.clear()
+                state.update({"view": "feature", "task": task, "task_cfg": cfg})
+                return self._feature_text(ctx, state, cfg), False
+            if t == "6":
+                state.clear()
+                state["view"] = "account"
+                return self._render_account(ctx), False
+            if t == "7":
+                state.clear()
+                state["view"] = "status"
+                return self._render_status(ctx), False
+            return "请回复序号 1~7，或 /取消 退出。", False
+
+        if view == "feature":
+            task = str(state.get("task") or "")
+            meta = _DOUYU_TASKS.get(task)
+            if not meta:
+                state["view"] = "main"
+                return self._render_main(ctx, state), False
+            if t == "0":
+                state.clear()
+                state["view"] = "main"
+                return self._render_main(ctx, state), False
+            if t == "1":
+                return self._toggle_task(ctx, state), False
+            if t == "2":
+                state["view"] = "time"
+                return self._time_menu_text(task), False
+            if t == "3" and meta["has_targets"]:
+                state["view"] = "target"
+                return self._target_menu_text(task), False
+            if t == "4":
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                self.run_task(account_id, task)
+                state["view"] = "feature"
+                return f"已开始执行{meta['label']}。", False
+            if t == "5" and meta["extra"] == "scope":
+                state["view"] = "scope"
+                return self._scope_menu_text(), False
+            if t == "5" and meta["extra"] == "threshold":
+                state["view"] = "threshold"
+                return self._threshold_menu_text(), False
+            return "请回复功能页中的有效序号，或 0 返回。", False
+
+        if view == "time":
+            task = str(state.get("task") or "")
+            meta = _DOUYU_TASKS[task]
+            if t == "0" or t == "6":
+                state["view"] = "feature"
+                return self._feature_text(ctx, state), False
+            if t in _DOUYU_TIME_PRESETS or t == "1":
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+                cfg["cron"] = meta["default_cron"] if t == "1" else _DOUYU_TIME_PRESETS[t]
+                return self._save_and_render(ctx, state, account_id, task, cfg), False
+            return "请回复 1~6 选择时间，或 0 返回。", False
+
+        if view == "target":
+            task = str(state.get("task") or "")
+            if t == "0":
+                state["view"] = "feature"
+                return self._feature_text(ctx, state), False
+            if t in ("1", "2", "3"):
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+                if t == "3":
+                    cfg["roomAllocations"] = {}
+                    if task == "doubleCard":
+                        cfg["participatingRoomIds"] = []
+                    return self._save_and_render(ctx, state, account_id, task, cfg), False
+                try:
+                    fans = self.fans(account_id, refresh=True)
+                except _DouyuError as exc:
+                    return f"读取粉丝牌列表失败：{exc}", False
+                if not fans:
+                    return "没有读取到粉丝牌列表，稍后再试。", False
+                if t == "1":
+                    new_cfg = self._apply_all_fans(task, cfg, fans)
+                    return self._save_and_render(ctx, state, account_id, task, new_cfg), False
+                state["fans"] = fans
+                state["selected"] = []
+                state["view"] = "target_pick"
+                return self._pick_menu_text(state), False
+            return "请回复 1~3 选择送给谁，或 0 返回。", False
+
+        if view == "target_pick":
+            task = str(state.get("task") or "")
+            if t == "0":
+                state["view"] = "target"
+                return self._target_menu_text(task), False
+            fans = state.get("fans") if isinstance(state.get("fans"), list) else []
+            indices = self._parse_pick_indices(t, len(fans))
+            if not indices:
+                return "请回复主播序号（可多选，如 1,3），或 0 返回。", False
+            state["selected"] = [fans[i - 1] for i in indices]
+            state["view"] = "weight_mode"
+            return self._weight_mode_text(state), False
+
+        if view == "weight_mode":
+            task = str(state.get("task") or "")
+            if t == "0":
+                state["view"] = "target_pick"
+                return self._pick_menu_text(state), False
+            if t == "1":
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                selected = state.get("selected") if isinstance(state.get("selected"), list) else []
+                if not selected:
+                    state["view"] = "target"
+                    return self._target_menu_text(task), False
+                cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+                new_cfg = self._apply_selected(task, cfg, selected)
+                return self._save_and_render(ctx, state, account_id, task, new_cfg), False
+            if t == "2":
+                state["view"] = "weight_input"
+                return self._weight_prompt(), False
+            return "请回复 1 等权重、2 设置权重，或 0 返回。", False
+
+        if view == "weight_input":
+            task = str(state.get("task") or "")
+            if t == "0":
+                state["view"] = "weight_mode"
+                return self._weight_mode_text(state), False
+            selected = state.get("selected") if isinstance(state.get("selected"), list) else []
+            weights = self._parse_weights(t, len(selected))
+            if not weights:
+                return "格式不对，请按 1=70,2=30 回复，或 0 返回。", False
+            account_id = self._require_account_id(ctx, state)
+            if not account_id:
+                return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+            cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+            new_cfg = self._apply_selected(task, cfg, selected, weights)
+            return self._save_and_render(ctx, state, account_id, task, new_cfg), False
+
+        if view == "scope":
+            task = str(state.get("task") or "doubleCard")
+            if t == "0":
+                state["view"] = "feature"
+                return self._feature_text(ctx, state), False
+            if t in ("1", "2"):
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+                cfg["giftScope"] = "glowStick" if t == "1" else "limitedTime"
+                return self._save_and_render(ctx, state, account_id, task, cfg), False
+            return "请回复 1 荧光棒、2 限时礼物，或 0 返回。", False
+
+        if view == "threshold":
+            task = str(state.get("task") or "expiringGift")
+            if t == "0":
+                state["view"] = "feature"
+                return self._feature_text(ctx, state), False
+            mapping = {"1": 12, "2": 24, "3": 48}
+            if t in mapping:
+                account_id = self._require_account_id(ctx, state)
+                if not account_id:
+                    return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
+                cfg = copy.deepcopy(self._feature_cfg(account_id, task, state))
+                cfg["thresholdHours"] = mapping[t]
+                return self._save_and_render(ctx, state, account_id, task, cfg), False
+            return "请回复 1~3 选择提前时间，或 0 返回。", False
+
+        if view == "account":
+            if t == "0":
+                state.clear()
+                state["view"] = "main"
+                return self._render_main(ctx, state), False
+            if t == "1":
+                state["view"] = "main"
+                self._start_login(ctx)
+                return "", False
+            if t == "2":
+                if self._unbind_wxid(ctx["wxid"]):
+                    state.clear()
+                    state["view"] = "main"
+                    return "✅ 已解绑斗鱼账号（本地账号未删除）。", False
+                return "还没有绑定斗鱼账号。", False
+            return "请回复 1 重新登录、2 解绑，或 0 返回。", False
+
+        if view == "status":
+            if t == "0":
+                state.clear()
+                state["view"] = "main"
+                return self._render_main(ctx, state), False
+            if t == "1":
+                state["view"] = "logs"
+                return self._render_logs(ctx), False
+            if t == "2":
+                if not ctx.get("is_admin"):
+                    return "只有管理员可以清空日志。", False
+                rec, acct, accounts = self._status_account(ctx)
+                account_id = str((acct or {}).get("account_id") or rec.get("account_id") or "")
+                if not account_id:
+                    return "还没有绑定斗鱼账号，无法清空日志。", False
+                self.clear_logs(account_id)
+                return "✅ 已清空今日日志。", False
+            return "请回复 1 最近日志、2 清空今日日志，或 0 返回。", False
+
+        if view == "logs":
+            if t == "0":
+                state["view"] = "status"
+                return self._render_status(ctx), False
+            return "回复 0 返回运行状态。", False
+
+        state["view"] = "main"
+        return self._render_main(ctx, state), False
