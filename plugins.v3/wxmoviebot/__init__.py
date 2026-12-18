@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.35"
+    plugin_version = "3.23.36"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11341,6 +11341,8 @@ class QqFarmSignup:
 
     @staticmethod
     def _fmt_num(value: Any) -> str:
+        if value is None or value == "":
+            return "上游未提供"
         try:
             n = float(value)
             if n == int(n):
@@ -11377,6 +11379,23 @@ class QqFarmSignup:
         return "".join(parts)
 
     @staticmethod
+    def _fmt_ts(value: Any) -> str:
+        if value is None or value == "":
+            return "上游未提供"
+        try:
+            import datetime as _dt
+            n = float(value)
+            if n > 10 ** 11:
+                n /= 1000.0
+            return _dt.datetime.fromtimestamp(n).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return str(value)
+
+    @staticmethod
+    def _fmt_err(value: Any) -> str:
+        return "无" if value is None or value == "" else str(value)
+
+    @staticmethod
     def _hour_rate(exp_gained: Any, uptime: Any) -> float:
         try:
             e, u = float(exp_gained or 0), float(uptime or 0)
@@ -11410,7 +11429,14 @@ class QqFarmSignup:
         lines = ["🌱 QQ 农场账号信息", "",
                  f"账号 ID：{aid}", f"昵称：{s['display_name']}",
                  f"平台：{account.get('platform') or st.get('platform') or '—'}",
-                 f"状态：{s['status_text']}", "",
+                 f"状态：{s['status_text']}",
+                 f"是否启用：{not bool(account.get('disabled'))}",
+                 f"登录方式：{account.get('loginType') or '上游未提供'}",
+                 f"自动登录：{account.get('autoLogin') if account.get('autoLogin') is not None else '上游未提供'}",
+                 f"凭证已保存：{account.get('hasWxCredential') if account.get('hasWxCredential') is not None else '上游未提供'}",
+                 f"账号创建时间：{self._fmt_ts(account.get('createdAt'))}",
+                 f"最后更新时间：{self._fmt_ts(account.get('updatedAt'))}",
+                 "",
                  "【运行】",
                  f"是否连接：{bool(account.get('connected') or (st_data.get('connection') or {}).get('connected'))}",
                  f"是否运行：{bool(account.get('running'))}",
@@ -11418,7 +11444,9 @@ class QqFarmSignup:
                  "",
                  "【登录】",
                  f"登录状态：{s['status_text']}",
-                 f"需要重新扫码：{bool(account.get('needsWxRescan'))}"]
+                 f"需要重新扫码：{bool(account.get('needsWxRescan'))}",
+                 f"最近登录成功：{self._fmt_ts(account.get('lastLoginAt') or st_data.get('lastLoginAt'))}",
+                 f"最近错误：{self._fmt_err(account.get('lastError') or st_data.get('wsError') or st_data.get('lastError'))}"]
         if account.get("wxCredentialExpiresAt"):
             try:
                 import datetime as _dt
@@ -11431,7 +11459,8 @@ class QqFarmSignup:
                   f"金币：{self._fmt_num(st.get('gold', account.get('gold')))}",
                   f"金豆：{self._fmt_num(st.get('goldBean', account.get('goldBean')))}",
                   f"钻石：{self._fmt_num(st.get('diamond', account.get('diamond')))}",
-                  f"点券：{self._fmt_num(st.get('coupon', account.get('coupon')))}"]
+                  f"点券：{self._fmt_num(st.get('coupon', account.get('coupon')))}",
+                  f"礼券：{self._fmt_num(st.get('voucher', account.get('voucher')))}"]
         level = st.get("level", account.get("level"))
         exp = st.get("exp", account.get("exp"))
         exp_rate = self._hour_rate(st_data.get("sessionExpGained"), st_data.get("uptime"))
@@ -11483,6 +11512,12 @@ class QqFarmSignup:
             for key, label in (("exp", "经验"), ("gold", "金币"), ("coupon", "点券"), ("goldBean", "金豆")):
                 if key in amounts:
                     lines.append(f"{label}：{self._fmt_num(amounts.get(key))}")
+        ranch = st_data.get("ranchDailyEarnings")
+        if isinstance(ranch, dict) and isinstance(ranch.get("amounts"), dict):
+            amounts = ranch.get("amounts") or {}
+            lines += ["", f"【牧场今日收益 {ranch.get('day', '')}】"]
+            for key, value in amounts.items():
+                lines.append(f"{key}：{self._fmt_num(value)}")
         gain = []
         for key, label in (("sessionExpGained", "本次经验"), ("sessionGoldGained", "本次金币"),
                            ("sessionCouponGained", "本次点券"), ("lastExpGain", "最近单次经验"),
@@ -11491,10 +11526,7 @@ class QqFarmSignup:
                 gain.append(f"{label}：{self._fmt_num(st_data.get(key))}")
         if gain:
             lines += ["", "【运行统计】"] + gain
-        ops = st_data.get("operations") if isinstance(st_data.get("operations"), dict) else {}
-        if ops:
-            lines += ["", "【操作统计】",
-                      "，".join(f"{k}={self._fmt_num(v)}" for k, v in list(ops.items())[:20])]
+        # 操作统计不作为回复内容；只保留资产、经验、收益、运行和账号信息。
         return "\n".join(lines)
 
     def _bag_map(self, account_id: str) -> dict:
