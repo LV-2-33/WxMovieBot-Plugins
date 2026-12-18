@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.46"
+    plugin_version = "3.23.47"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12241,6 +12241,18 @@ class DouyuBot:
         self._raise_payload(payload)
         return payload
 
+    def runs(self, account_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        try:
+            lim = max(1, min(int(limit or 10), 50))
+        except (TypeError, ValueError):
+            lim = 10
+        payload = self._request(
+            "GET", f"/api/integration/accounts/{quoted}/runs?limit={lim}", timeout=20)
+        self._raise_payload(payload)
+        items = self._find_list(payload, "runs")
+        return [item for item in items if isinstance(item, dict)]
+
     def delete_account(self, account_id: str) -> Any:
         quoted = urllib.parse.quote(str(account_id or ""), safe="")
         payload = self._request(
@@ -13316,6 +13328,57 @@ class DouyuBot:
             acct = accounts[0]
         return rec or {}, acct, accounts
 
+    @staticmethod
+    def _format_run_time(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "未知时间"
+        try:
+            import datetime as _dt
+            dt = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return text
+
+    def _recent_run_lines(self, account_id: str, limit: int = 8) -> List[str]:
+        try:
+            runs = self.runs(account_id, limit=limit)
+        except Exception:
+            return []
+        if not runs:
+            return ["暂无执行记录"]
+        lines: List[str] = []
+        for record in runs[:limit]:
+            label = str(record.get("label") or record.get("type") or "任务")
+            when = self._format_run_time(record.get("finishedAt") or record.get("startedAt"))
+            ok = record.get("ok")
+            outcome = "成功" if ok is True else ("失败" if ok is False else "未知")
+            lines.append(f"{when}  {label}：{outcome}")
+            if record.get("error"):
+                lines.append(f"  错误：{str(record.get('error'))[:160]}")
+            intimacy = record.get("intimacy") if isinstance(record.get("intimacy"), list) else []
+            for target in intimacy[:10]:
+                if not isinstance(target, dict):
+                    continue
+                name = str(target.get("name") or target.get("roomId") or "未知主播")
+                room_id = target.get("roomId", "—")
+                delta = target.get("delta")
+                extra = f"，亲密度 +{delta}" if delta is not None else ""
+                lines.append(f"  赠送对象：{name}（房间 {room_id}）{extra}")
+            logs = record.get("logs") if isinstance(record.get("logs"), list) else []
+            selected: List[str] = []
+            for raw_log in logs:
+                text = str(raw_log or "").strip()
+                if not text:
+                    continue
+                if any(key in text for key in ("赠送", "领取", "临期候选", "随机进入")):
+                    if text not in selected:
+                        selected.append(text)
+            for text in selected[-3:]:
+                lines.append(f"  日志：{text[:180]}")
+            lines.append("")
+        return lines
+
     def _render_status(self, ctx: Dict[str, Any]) -> str:
         rec, acct, accounts = self._status_account(ctx)
         account_id = str((acct or {}).get("account_id") or rec.get("account_id") or "")
@@ -13340,6 +13403,8 @@ class DouyuBot:
         ):
             val = states.get(task) if states is not None else None
             lines.append(f"{label}：{self._enabled_text(val)}")
+        if account_id:
+            lines += ["", "【最近执行】"] + self._recent_run_lines(account_id)
         lines += ["", "1. 最近日志", "2. 清空今日日志（管理员）", "0. 返回"]
         return "\n".join(lines)
 
