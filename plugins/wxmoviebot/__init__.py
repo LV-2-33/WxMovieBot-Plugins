@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.33"
+    plugin_version = "3.23.34"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11070,12 +11070,14 @@ class QqFarmSignup:
 
     # ---------------------------------------------------------------- HTTP
     def _request(self, method: str, path: str, body: Optional[dict] = None,
-                 timeout: int = 20, auth: bool = True) -> dict:
+                 timeout: int = 20, auth: bool = True, account_id: str = "") -> dict:
         headers = {"Accept": "application/json"}
         if auth:
             token = self._admin_token()
             if token:
                 headers["x-admin-token"] = token
+        if account_id:
+            headers["x-account-id"] = str(account_id)
         data = None
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -11327,49 +11329,65 @@ class QqFarmSignup:
             lines.append(f"{i}. {s['account_id']} / {s['display_name']}：{s['status_text']}")
         return "\n".join(lines)
 
-    def _flatten(self, obj: Any, prefix: str = "") -> List[tuple[str, Any]]:
-        out: List[tuple[str, Any]] = []
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                kl = str(key).lower()
-                if any(h in kl for h in self.SECRET_HINTS):
-                    continue
-                name = f"{prefix}.{key}" if prefix else str(key)
-                if isinstance(value, (dict, list)):
-                    out.extend(self._flatten(value, name))
-                else:
-                    out.append((name, value))
-        elif isinstance(obj, list):
-            for i, value in enumerate(obj[:30]):
-                out.extend(self._flatten(value, f"{prefix}[{i}]"))
-        return out
+    def _account_state(self, path: str, account_id: str) -> dict:
+        try:
+            payload = self._request("GET", path, timeout=20, account_id=account_id)
+            if self._ok(payload):
+                data = self._data(payload)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+        return {}
 
-    def _info_text(self, account: dict) -> str:
-        s = self._summary(account)
-        lines = ["🌱 QQ 农场账号信息", "",
-                 f"账号 ID：{s['account_id']}", f"昵称：{s['display_name']}",
-                 f"状态：{s['status_text']}"]
-        # 先放网页端重点字段，随后把上游返回的所有非敏感字段全列出来。
-        priority = ["level", "exp", "nextExp", "next_exp", "expPerHour", "experiencePerHour",
-                    "gold", "goldBean", "gold_bean", "goldBeans", "bean", "beans",
-                    "diamond", "diamonds", "coupon", "coupons", "points",
-                    "ordinaryFertilizerHours", "normalFertilizerHours", "organicFertilizerHours",
-                    "normalCollectPoint", "rareCollectPoint",
-                    "todayIncome", "today_income", "yesterdayIncome", "totalIncome"]
-        seen = set()
-        for key in priority:
-            if key in account and not isinstance(account.get(key), (dict, list)):
-                label = self.INFO_LABELS.get(key, key)
-                lines.append(f"{label}：{account.get(key)}")
-                seen.add(str(key))
-        for key, value in self._flatten(account):
-            leaf = key.split(".")[-1].split("[")[0]
-            if leaf in seen:
-                continue
-            if any(h in key.lower() for h in self.SECRET_HINTS):
-                continue
-            lines.append(f"{self.INFO_LABELS.get(leaf, key)}：{value}")
-        return "\n".join(lines)
+    @staticmethod
+    def _fmt_num(value: Any) -> str:
+        try:
+            n = float(value)
+            if n == int(n):
+                return f"{int(n):,}"
+            return f"{n:,.2f}"
+        except Exception:
+            return str(value)
+
+    @staticmethod
+    def _fmt_hours(value: Any) -> str:
+        try:
+            if isinstance(value, str):
+                v = value.replace("小时", "").replace("h", "").strip()
+                return f"{float(v):.1f}h"
+            return f"{float(value):.1f}h"
+        except Exception:
+            return str(value)
+
+    @staticmethod
+    def _fmt_uptime(seconds: Any) -> str:
+        try:
+            sec = max(0, int(float(seconds)))
+        except Exception:
+            return "上游未提供"
+        days, sec = divmod(sec, 86400)
+        hours, sec = divmod(sec, 3600)
+        minutes = sec // 60
+        parts = []
+        if days:
+            parts.append(f"{days}天")
+        if hours:
+            parts.append(f"{hours}小时")
+        parts.append(f"{minutes}分钟")
+        return "".join(parts)
+
+    @staticmethod
+    def _hour_rate(exp_gained: Any, uptime: Any) -> float:
+        try:
+            e, u = float(exp_gained or 0), float(uptime or 0)
+            return e / (u / 3600.0) if u > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    def _bag_map(self, account_id: str) -> dict:
+        data = self._account_state("/api/bag", account_id)
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        return {str(item.get("id")): item for item in items if isinstance(item, dict)}
 
     # ---------------------------------------------------------------- 监控
     def _monitor_loop(self) -> None:
