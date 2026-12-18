@@ -491,8 +491,8 @@ def test_login_qr_start_and_auto_bind_and_clear_alert():
     bot._poll_loop = lambda sid: started.append(sid)
     _clear(plugin)
     _send(plugin, module, "/斗鱼登录")
-    assert fake.qr_starts and fake.qr_starts[-1].get("mode") == "relogin"
-    assert fake.qr_starts[-1].get("target_account_id") == "acc_1"
+    assert fake.qr_starts and fake.qr_starts[-1].get("mode") == "auto"
+    assert fake.qr_starts[-1].get("target_account_id") is None
     assert started == ["sess-1"]
     cmds = plugin._bridge_payload().get("commands", [])
     assert any(c.get("kind") == "image" and "chat_file_get" in str(c.get("image") or "")
@@ -524,8 +524,8 @@ def test_relogin_uses_relogin_mode_and_keeps_single_account():
     started = []
     bot._poll_loop = lambda sid: started.append(sid)
     _send(plugin, module, "/斗鱼登录", talker="123@chatroom", sender="wxid_a", isGroup=True)
-    assert fake.qr_starts[-1].get("mode") == "relogin"
-    assert fake.qr_starts[-1].get("target_account_id") == "acc_1"
+    assert fake.qr_starts[-1].get("mode") == "auto"
+    assert fake.qr_starts[-1].get("target_account_id") is None
     bot._complete_login("sess-1", {
         "account_id": "acc_1", "douyu_uid": "12345678",
         "display_name": "新萌", "status": "active",
@@ -615,14 +615,11 @@ def test_binding_owner_is_immutable_for_other_wxid():
     bot._poll_loop = lambda sid: None
     _clear(plugin)
     _send(plugin, module, "/斗鱼登录", talker="wxid_b")
-    # acc_1 已归 wxid_a，wxid_b 不能自动 relogin 抢占，只能 add 新号。
-    assert fake.qr_starts[-1].get("mode") == "add"
-    try:
-        bot._bind_account({"wxid": "wxid_b", "talker": "wxid_b"},
-                          "acc_1", "12345678", "新萌", "active")
-        assert False, "other wxid must not transfer binding"
-    except Exception as exc:
-        assert "已绑定其他微信" in str(exc)
+    # 通用 auto 扫码；即使别人扫到了已归属 wxid_a 的账号，也只更新原绑定，不转移。
+    assert fake.qr_starts[-1].get("mode") == "auto"
+    result = bot._bind_account({"wxid": "wxid_b", "talker": "wxid_b"},
+                               "acc_1", "12345678", "新萌", "active")
+    assert result.get("_owner_wxid") == "wxid_a"
     assert bot._binding("wxid_a")["account_id"] == "acc_1"
     assert bot._binding("wxid_b") is None
 
@@ -633,3 +630,24 @@ def test_admin_can_unbind_other_wxid():
     text = _send(plugin, module, "/斗鱼解绑 wxid_a", talker="wxid_admin")
     assert "已解绑" in text
     assert bot._binding("wxid_a") is None
+
+
+def test_cross_scan_updates_owner_account_but_keeps_owner():
+    plugin, module, bot, fake = _setup()
+    _bind(bot, plugin, wxid="wxid_a", account_id="acc_1",
+          bind_talker="wxid_a", display_name="旧昵称")
+    bot._poll_loop = lambda sid: None
+    _clear(plugin)
+    _send(plugin, module, "/斗鱼登录", talker="wxid_b")
+    assert fake.qr_starts[-1].get("mode") == "auto"
+    bot._complete_login("sess-1", {
+        "account_id": "acc_1", "douyu_uid": "12345678",
+        "display_name": "新萌232", "status": "complete",
+    })
+    rec = bot._binding("wxid_a")
+    assert rec["account_id"] == "acc_1"
+    assert rec["display_name"] == "新萌232"
+    assert bot._binding("wxid_b") is None
+    text = _reply(plugin)
+    assert "新萌232" in text and "登录成功" in text
+    assert "原绑定微信" in text and "wxid_a" in text

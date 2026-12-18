@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.48"
+    plugin_version = "3.23.49"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11933,13 +11933,24 @@ class DouyuBot:
         account_id = str(account_id or "")
         with self._lock:
             bindings = self._load_bindings()
-            # 绑定归属不可被后来的扫码/登录转移：账号已绑定其他微信时拒绝。
+            # 绑定归属不可被后来的扫码/登录转移：账号已绑定其他微信时，
+            # 更新该账号登录态，但保留原绑定人；不把账号转给发码人。
             owner = next((other for other, orec in bindings.items()
                           if other != wxid
                           and str(orec.get("account_id") or "") == account_id), "")
             if owner:
-                raise _DouyuError(
-                    "该斗鱼账号已绑定其他微信，绑定不可更改；请先由原绑定微信或管理员解绑。")
+                rec = dict(bindings.get(owner) or {})
+                rec.update({
+                    "douyu_uid": str(uid or rec.get("douyu_uid") or ""),
+                    "display_name": str(name or rec.get("display_name") or ""),
+                    "login_status": str(status or rec.get("login_status") or ""),
+                })
+                rec.pop("alert_state", None)
+                bindings[owner] = rec
+                self._save_bindings(bindings)
+                result = dict(rec)
+                result["_owner_wxid"] = owner
+                return result
             old = dict(bindings.get(wxid) or {})
             if old and old.get("account_id") and str(old.get("account_id")) != account_id:
                 raise _DouyuError("当前微信已绑定其他斗鱼账号，请先发送 /斗鱼解绑 再重新绑定。")
@@ -11959,7 +11970,9 @@ class DouyuBot:
             rec.pop("alert_state", None)
             bindings[wxid] = rec
             self._save_bindings(bindings)
-            return dict(rec)
+            result = dict(rec)
+            result["_owner_wxid"] = wxid
+            return result
 
     def _unbind_wxid(self, wxid: str) -> bool:
         wxid = str(wxid or "")
@@ -12266,7 +12279,7 @@ class DouyuBot:
         return payload
 
     def qr_start(self, mode: str = "add", target_account_id: str = "") -> Dict[str, Any]:
-        body: Dict[str, Any] = {"mode": "relogin" if mode == "relogin" else "add"}
+        body: Dict[str, Any] = {"mode": "auto" if mode == "auto" else ("relogin" if mode == "relogin" else "add")}
         if target_account_id:
             body["target_account_id"] = str(target_account_id)
         payload = self._request(
@@ -12616,28 +12629,10 @@ class DouyuBot:
     def _start_login(self, ctx: Dict[str, Any]) -> None:
         talker = str(ctx.get("talker") or "")
         wxid = str(ctx.get("wxid") or "")
-        rec = self._binding(wxid)
-        mode = "relogin" if rec and rec.get("account_id") else "add"
-        target = str(rec.get("account_id") or "") if rec else ""
-        if not rec:
-            # 斗鱼服务端已有账号时，首次微信登录直接走该账号 relogin，
-            # 避免 add 模式扫描已有 UID 触发“账号已存在”而失败。
-            try:
-                bindings = self._load_bindings()
-                owned_by_others = {
-                    str(rec_item.get("account_id") or "")
-                    for owner, rec_item in bindings.items()
-                    if owner != wxid
-                }
-                existing = [a for a in self.accounts()
-                            if str(a.get("account_id") or "").strip()
-                            and str(a.get("douyu_uid") or "").strip()
-                            and str(a.get("account_id") or "") not in owned_by_others]
-                if len(existing) == 1:
-                    mode = "relogin"
-                    target = str(existing[0].get("account_id") or "")
-            except Exception:  # noqa: BLE001
-                pass
+        # 通用扫码：二维码不绑定发码人的账号，任何人扫到哪个斗鱼账号，
+        # 服务端 auto 模式就更新/创建哪个账号；绑定归属由返回账号 ID 判断。
+        mode = "auto"
+        target = ""
         try:
             start = self.qr_start(mode, target)
         except _DouyuError as exc:
@@ -12769,11 +12764,14 @@ class DouyuBot:
         except _DouyuError as exc:
             self._send(talker, f"斗鱼登录已完成，但无法绑定：{exc}")
             return
+        owner_wxid = str(rec.get("_owner_wxid") or ctx.get("wxid") or "")
+        owner_label = "当前微信" if owner_wxid == str(ctx.get("wxid") or "") or owner_wxid == str(session.get("wxid") or "") else f"原绑定微信（{owner_wxid}）"
         lines = [
-            "✅ 斗鱼登录成功",
+            f"✅ 斗鱼账号「{rec.get('display_name') or name or account_id}」登录成功",
             f"账号 ID：{rec.get('account_id') or account_id}",
             f"UID：{rec.get('douyu_uid') or uid or '—'}",
             f"昵称：{rec.get('display_name') or name or '—'}",
+            f"归属：{owner_label}",
             f"登录：{self._success_status(final_status)}",
         ]
         self._send(talker, "\n".join(lines))
