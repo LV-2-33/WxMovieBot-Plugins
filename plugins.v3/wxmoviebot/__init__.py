@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.36"
+    plugin_version = "3.23.37"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11426,6 +11426,7 @@ class QqFarmSignup:
         st = st_data.get("status") if isinstance(st_data.get("status"), dict) else {}
         lp = st_data.get("levelProgress") if isinstance(st_data.get("levelProgress"), dict) else {}
         bag = self._bag_map(aid)
+        ranch_data = self._account_state("/api/ranch/state", aid)
         lines = ["🌱 QQ 农场账号信息", "",
                  f"账号 ID：{aid}", f"昵称：{s['display_name']}",
                  f"平台：{account.get('platform') or st.get('platform') or '—'}",
@@ -11506,18 +11507,42 @@ class QqFarmSignup:
                   f"普通收藏点：{bag_count('3001')}",
                   f"典藏收藏点：{bag_count('3002')}"]
         daily = st_data.get("farmDailyEarnings") if isinstance(st_data.get("farmDailyEarnings"), dict) else {}
-        if daily:
-            amounts = daily.get("amounts") if isinstance(daily.get("amounts"), dict) else {}
-            lines += ["", f"【今日收益 {daily.get('day', '')}】"]
-            for key, label in (("exp", "经验"), ("gold", "金币"), ("coupon", "点券"), ("goldBean", "金豆")):
-                if key in amounts:
-                    lines.append(f"{label}：{self._fmt_num(amounts.get(key))}")
-        ranch = st_data.get("ranchDailyEarnings")
-        if isinstance(ranch, dict) and isinstance(ranch.get("amounts"), dict):
-            amounts = ranch.get("amounts") or {}
-            lines += ["", f"【牧场今日收益 {ranch.get('day', '')}】"]
-            for key, value in amounts.items():
-                lines.append(f"{key}：{self._fmt_num(value)}")
+        ranch = st_data.get("ranchDailyEarnings") if isinstance(st_data.get("ranchDailyEarnings"), dict) else {}
+        ranch = ranch or (ranch_data.get("dailyEarnings") if isinstance(ranch_data.get("dailyEarnings"), dict) else {})
+        if daily or ranch:
+            day = daily.get("day") or ranch.get("day") or ""
+            lines += ["", f"【今日统计 {day}】"]
+            if daily:
+                amounts = daily.get("amounts") if isinstance(daily.get("amounts"), dict) else {}
+                lines.append("农场：")
+                for key, label in (("exp", "经验"), ("gold", "金币"), ("coupon", "点券"), ("goldBean", "金豆")):
+                    if key in amounts:
+                        lines.append(f"  {label}：{self._fmt_num(amounts.get(key))}")
+            if ranch:
+                amounts = ranch.get("amounts") if isinstance(ranch.get("amounts"), dict) else {}
+                names = {}
+                for cur in (ranch_data.get("currencies") or []):
+                    if isinstance(cur, dict):
+                        names[str(cur.get("id"))] = str(cur.get("name") or cur.get("id"))
+                lines.append("牧场：")
+                for key, value in amounts.items():
+                    lines.append(f"  {names.get(str(key), key)}：{self._fmt_num(value)}")
+        if ranch_data:
+            lines += ["", "【牧场】",
+                      f"是否解锁：{bool(ranch_data.get('unlocked'))}",
+                      f"牧场等级：{ranch_data.get('level', '上游未提供')}",
+                      f"牧场当前经验：{self._fmt_num(ranch_data.get('currentExp'))} / {self._fmt_num(ranch_data.get('neededExp'))}",
+                      f"牧场总经验：{self._fmt_num(ranch_data.get('exp'))}",
+                      f"牧草：{self._fmt_num(ranch_data.get('grass'))}",
+                      f"设施数量：{len(ranch_data.get('facilities') or [])}",
+                      f"动物数量：{len(ranch_data.get('animals') or [])}",
+                      f"背包/库存数量：{len(ranch_data.get('bag') or ranch_data.get('inventory') or [])}"]
+            currencies = ranch_data.get("currencies")
+            if isinstance(currencies, list) and currencies:
+                lines.append("牧场货币：")
+                for cur in currencies[:20]:
+                    if isinstance(cur, dict):
+                        lines.append(f"  {cur.get('name', cur.get('id'))}：{self._fmt_num(cur.get('count'))}")
         gain = []
         for key, label in (("sessionExpGained", "本次经验"), ("sessionGoldGained", "本次金币"),
                            ("sessionCouponGained", "本次点券"), ("lastExpGain", "最近单次经验"),
