@@ -607,3 +607,29 @@ def test_api_client_tolerates_direct_and_wrapped_shapes():
     assert fans[0]["room_id"] == 200 and fans[0]["name"] == "主播B"
     logs = bot.logs("acc_1")
     assert logs[0]["message"] == "direct"
+
+
+def test_binding_owner_is_immutable_for_other_wxid():
+    plugin, module, bot, fake = _setup()
+    _bind(bot, plugin, wxid="wxid_a", account_id="acc_1")
+    bot._poll_loop = lambda sid: None
+    _clear(plugin)
+    _send(plugin, module, "/斗鱼登录", talker="wxid_b")
+    # acc_1 已归 wxid_a，wxid_b 不能自动 relogin 抢占，只能 add 新号。
+    assert fake.qr_starts[-1].get("mode") == "add"
+    try:
+        bot._bind_account({"wxid": "wxid_b", "talker": "wxid_b"},
+                          "acc_1", "12345678", "新萌", "active")
+        assert False, "other wxid must not transfer binding"
+    except Exception as exc:
+        assert "已绑定其他微信" in str(exc)
+    assert bot._binding("wxid_a")["account_id"] == "acc_1"
+    assert bot._binding("wxid_b") is None
+
+
+def test_admin_can_unbind_other_wxid():
+    plugin, module, bot, fake = _setup()
+    _bind(bot, plugin, wxid="wxid_a", account_id="acc_1")
+    text = _send(plugin, module, "/斗鱼解绑 wxid_a", talker="wxid_admin")
+    assert "已解绑" in text
+    assert bot._binding("wxid_a") is None

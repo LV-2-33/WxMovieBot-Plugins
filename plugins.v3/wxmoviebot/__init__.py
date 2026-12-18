@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.47"
+    plugin_version = "3.23.48"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11933,11 +11933,16 @@ class DouyuBot:
         account_id = str(account_id or "")
         with self._lock:
             bindings = self._load_bindings()
+            # 绑定归属不可被后来的扫码/登录转移：账号已绑定其他微信时拒绝。
+            owner = next((other for other, orec in bindings.items()
+                          if other != wxid
+                          and str(orec.get("account_id") or "") == account_id), "")
+            if owner:
+                raise _DouyuError(
+                    "该斗鱼账号已绑定其他微信，绑定不可更改；请先由原绑定微信或管理员解绑。")
             old = dict(bindings.get(wxid) or {})
-            # 一个斗鱼账号只绑定一个微信（一对一）
-            for other, orec in list(bindings.items()):
-                if other != wxid and str(orec.get("account_id") or "") == account_id:
-                    bindings.pop(other, None)
+            if old and old.get("account_id") and str(old.get("account_id")) != account_id:
+                raise _DouyuError("当前微信已绑定其他斗鱼账号，请先发送 /斗鱼解绑 再重新绑定。")
             rec = old
             rec.update({
                 "wxid": wxid,
@@ -12618,9 +12623,16 @@ class DouyuBot:
             # 斗鱼服务端已有账号时，首次微信登录直接走该账号 relogin，
             # 避免 add 模式扫描已有 UID 触发“账号已存在”而失败。
             try:
+                bindings = self._load_bindings()
+                owned_by_others = {
+                    str(rec_item.get("account_id") or "")
+                    for owner, rec_item in bindings.items()
+                    if owner != wxid
+                }
                 existing = [a for a in self.accounts()
                             if str(a.get("account_id") or "").strip()
-                            and str(a.get("douyu_uid") or "").strip()]
+                            and str(a.get("douyu_uid") or "").strip()
+                            and str(a.get("account_id") or "") not in owned_by_others]
                 if len(existing) == 1:
                     mode = "relogin"
                     target = str(existing[0].get("account_id") or "")
@@ -12752,7 +12764,11 @@ class DouyuBot:
             "talker": talker,
             "display_name": session.get("wx_display_name") or "",
         }
-        rec = self._bind_account(ctx, account_id, uid, name, final_status)
+        try:
+            rec = self._bind_account(ctx, account_id, uid, name, final_status)
+        except _DouyuError as exc:
+            self._send(talker, f"斗鱼登录已完成，但无法绑定：{exc}")
+            return
         lines = [
             "✅ 斗鱼登录成功",
             f"账号 ID：{rec.get('account_id') or account_id}",
@@ -12951,7 +12967,7 @@ class DouyuBot:
                 self._start_login(ctx)
                 return True
             if action == "unbind":
-                self._cmd_unbind(ctx)
+                self._cmd_unbind(ctx, args)
                 return True
             if action == "delete":
                 self._cmd_delete(ctx, args)
@@ -13080,14 +13096,28 @@ class DouyuBot:
     def _cmd_fans(self, ctx: Dict[str, Any]) -> None:
         self._send(ctx["talker"], self._render_fans(ctx))
 
-    def _cmd_unbind(self, ctx: Dict[str, Any]) -> None:
+    def _cmd_unbind(self, ctx: Dict[str, Any], args: Optional[List[str]] = None) -> None:
         talker = ctx["talker"]
         wxid = ctx["wxid"]
+        args = args or []
+        target = str(args[0] if args else wxid).strip()
+        if not target:
+            self._send(talker, "用法：/斗鱼解绑 [wxid]")
+            return
+        if target != wxid and not ctx.get("is_admin"):
+            self._send(talker, "只有管理员可以解绑其他微信。")
+            return
         self._clear_menu(wxid, talker)
-        if self._unbind_wxid(wxid):
-            self._send(talker, "✅ 已解绑斗鱼账号（本地账号未删除）。")
+        if target != wxid:
+            with self._lock:
+                for key in list(self._menus):
+                    if key[0] == target:
+                        self._menus.pop(key, None)
+        if self._unbind_wxid(target):
+            suffix = "（本地账号未删除）" if target == wxid else f"（微信 {target}，本地账号未删除）"
+            self._send(talker, f"✅ 已解绑斗鱼账号{suffix}")
         else:
-            self._send(talker, "还没有绑定斗鱼账号。")
+            self._send(talker, "还没有绑定斗鱼账号。" if target == wxid else f"微信 {target} 没有绑定斗鱼账号。")
 
     def _cmd_delete(self, ctx: Dict[str, Any], args: List[str]) -> None:
         talker = ctx["talker"]
