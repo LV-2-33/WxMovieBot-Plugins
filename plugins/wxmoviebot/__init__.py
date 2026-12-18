@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.32"
+    plugin_version = "3.23.33"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11041,9 +11041,12 @@ class QqFarmSignup:
     def _group(self) -> str:
         return str(self._cfg("_qqfarm_group", "") or "").strip()
 
+    def _targets(self) -> List[str]:
+        # qqfarm_group 可填多个目标：私聊 wxid、群 xxx@chatroom，逗号/中文逗号/分号/空格分隔。
+        return [x for x in re.split(r"[,，;；\s]+", self._group()) if x]
+
     def _in_group(self, talker: str) -> bool:
-        group = self._group()
-        return bool(group and str(talker or "").strip() == group)
+        return str(talker or "").strip() in self._targets()
 
     def _send(self, talker: str, text: str) -> None:
         text = str(text or "")
@@ -11372,8 +11375,8 @@ class QqFarmSignup:
     def _monitor_loop(self) -> None:
         invalid = {"wx_needs_rescan", "wx_expired", "credential_expired"}
         while not self._stop.wait(60.0):
-            group = self._group()
-            if not group:
+            targets = self._targets()
+            if not targets:
                 continue
             try:
                 accounts = self._accounts()
@@ -11391,7 +11394,8 @@ class QqFarmSignup:
                     changed = True
                 if state in invalid and old not in invalid:
                     name = str(account.get("name") or account.get("nick") or aid)
-                    self._send(group, f"{name}账号登录失效")
+                    for target in targets:
+                        self._send(target, f"{name}账号登录失效")
             if changed:
                 self._save_states()
 

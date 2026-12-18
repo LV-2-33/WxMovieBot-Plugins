@@ -916,8 +916,8 @@ export const fields = {
   },
   "qqfarm_group": {
     "type": "text",
-    "label": "QQ 农场命令生效的群 ID",
-    "placeholder": "12345678@chatroom"
+    "label": "QQ 农场命令生效会话（可多个，逗号分隔）",
+    "placeholder": "wxid_xxx,12345678@chatroom"
   },
   "bridge_enabled": {
     "type": "switch",
