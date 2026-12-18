@@ -2897,7 +2897,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.34"
+    plugin_version = "3.23.35"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11383,6 +11383,119 @@ class QqFarmSignup:
             return e / (u / 3600.0) if u > 0 else 0.0
         except Exception:
             return 0.0
+
+    def _flatten(self, obj: Any, prefix: str = "") -> List[tuple[str, Any]]:
+        out: List[tuple[str, Any]] = []
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if any(h in str(key).lower() for h in self.SECRET_HINTS):
+                    continue
+                name = f"{prefix}.{key}" if prefix else str(key)
+                if isinstance(value, (dict, list)):
+                    out.extend(self._flatten(value, name))
+                else:
+                    out.append((name, value))
+        elif isinstance(obj, list):
+            for i, value in enumerate(obj[:30]):
+                out.extend(self._flatten(value, f"{prefix}[{i}]"))
+        return out
+
+    def _info_text(self, account: dict) -> str:
+        s = self._summary(account)
+        aid = s["account_id"]
+        st_data = self._account_state("/api/status", aid)
+        st = st_data.get("status") if isinstance(st_data.get("status"), dict) else {}
+        lp = st_data.get("levelProgress") if isinstance(st_data.get("levelProgress"), dict) else {}
+        bag = self._bag_map(aid)
+        lines = ["🌱 QQ 农场账号信息", "",
+                 f"账号 ID：{aid}", f"昵称：{s['display_name']}",
+                 f"平台：{account.get('platform') or st.get('platform') or '—'}",
+                 f"状态：{s['status_text']}", "",
+                 "【运行】",
+                 f"是否连接：{bool(account.get('connected') or (st_data.get('connection') or {}).get('connected'))}",
+                 f"是否运行：{bool(account.get('running'))}",
+                 f"已运行时间：{self._fmt_uptime(st_data.get('uptime'))}",
+                 "",
+                 "【登录】",
+                 f"登录状态：{s['status_text']}",
+                 f"需要重新扫码：{bool(account.get('needsWxRescan'))}"]
+        if account.get("wxCredentialExpiresAt"):
+            try:
+                import datetime as _dt
+                exp = int(account.get("wxCredentialExpiresAt"))
+                lines.append("登录凭证过期：" + _dt.datetime.fromtimestamp(
+                    exp / 1000 if exp > 10 ** 11 else exp).strftime("%Y-%m-%d %H:%M:%S"))
+            except Exception:
+                lines.append(f"登录凭证过期：{account.get('wxCredentialExpiresAt')}")
+        lines += ["", "【资产】",
+                  f"金币：{self._fmt_num(st.get('gold', account.get('gold')))}",
+                  f"金豆：{self._fmt_num(st.get('goldBean', account.get('goldBean')))}",
+                  f"钻石：{self._fmt_num(st.get('diamond', account.get('diamond')))}",
+                  f"点券：{self._fmt_num(st.get('coupon', account.get('coupon')))}"]
+        level = st.get("level", account.get("level"))
+        exp = st.get("exp", account.get("exp"))
+        exp_rate = self._hour_rate(st_data.get("sessionExpGained"), st_data.get("uptime"))
+        lines += ["", "【升级与经验】",
+                  f"等级：{level if level is not None else '上游未提供'}",
+                  f"经验：{self._fmt_num(exp) if exp is not None else '上游未提供'}",
+                  f"经验/小时：{self._fmt_num(round(exp_rate)) if exp_rate > 0 else '上游未提供'}"]
+        if lp:
+            cur, need, lvl = lp.get("current"), lp.get("needed"), lp.get("level")
+            if lvl is not None:
+                lines.append(f"升级等级：{lvl}")
+            if cur is not None and need is not None:
+                lines.append(f"当前等级经验：{self._fmt_num(cur)} / {self._fmt_num(need)}")
+                try:
+                    rem = max(0.0, float(need) - float(cur))
+                    if exp_rate > 0:
+                        eta = rem / exp_rate * 3600.0
+                        import datetime as _dt
+                        at = _dt.datetime.now() + _dt.timedelta(seconds=eta)
+                        lines.append(f"预计升级时间：{at.strftime('%Y-%m-%d %H:%M')}")
+                        lines.append(f"预计剩余时长：约 {self._fmt_uptime(eta)}")
+                except Exception:
+                    pass
+
+        def bag_hours(item_id: str) -> str:
+            item = bag.get(item_id)
+            if not item:
+                return "0.0h"
+            if item.get("hoursText"):
+                return self._fmt_hours(item["hoursText"])
+            try:
+                return self._fmt_hours(float(item.get("count") or 0) / 3600.0)
+            except Exception:
+                return "0.0h"
+
+        def bag_count(item_id: str) -> str:
+            item = bag.get(item_id)
+            return self._fmt_num((item or {}).get("countDec", (item or {}).get("count", 0)))
+
+        lines += ["", "【化肥与收藏点】",
+                  f"普通化肥：{bag_hours('1011')}",
+                  f"有机化肥：{bag_hours('1012')}",
+                  f"普通收藏点：{bag_count('3001')}",
+                  f"典藏收藏点：{bag_count('3002')}"]
+        daily = st_data.get("farmDailyEarnings") if isinstance(st_data.get("farmDailyEarnings"), dict) else {}
+        if daily:
+            amounts = daily.get("amounts") if isinstance(daily.get("amounts"), dict) else {}
+            lines += ["", f"【今日收益 {daily.get('day', '')}】"]
+            for key, label in (("exp", "经验"), ("gold", "金币"), ("coupon", "点券"), ("goldBean", "金豆")):
+                if key in amounts:
+                    lines.append(f"{label}：{self._fmt_num(amounts.get(key))}")
+        gain = []
+        for key, label in (("sessionExpGained", "本次经验"), ("sessionGoldGained", "本次金币"),
+                           ("sessionCouponGained", "本次点券"), ("lastExpGain", "最近单次经验"),
+                           ("lastGoldGain", "最近单次金币"), ("totalSteal", "累计偷取")):
+            if key in st_data and st_data.get(key) is not None:
+                gain.append(f"{label}：{self._fmt_num(st_data.get(key))}")
+        if gain:
+            lines += ["", "【运行统计】"] + gain
+        ops = st_data.get("operations") if isinstance(st_data.get("operations"), dict) else {}
+        if ops:
+            lines += ["", "【操作统计】",
+                      "，".join(f"{k}={self._fmt_num(v)}" for k, v in list(ops.items())[:20])]
+        return "\n".join(lines)
 
     def _bag_map(self, account_id: str) -> dict:
         data = self._account_state("/api/bag", account_id)
