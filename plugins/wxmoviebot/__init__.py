@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.40"
+    plugin_version = "3.23.41"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12595,6 +12595,18 @@ class DouyuBot:
         rec = self._binding(wxid)
         mode = "relogin" if rec and rec.get("account_id") else "add"
         target = str(rec.get("account_id") or "") if rec else ""
+        if not rec:
+            # 斗鱼服务端已有账号时，首次微信登录直接走该账号 relogin，
+            # 避免 add 模式扫描已有 UID 触发“账号已存在”而失败。
+            try:
+                existing = [a for a in self.accounts()
+                            if str(a.get("account_id") or "").strip()
+                            and str(a.get("douyu_uid") or "").strip()]
+                if len(existing) == 1:
+                    mode = "relogin"
+                    target = str(existing[0].get("account_id") or "")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             start = self.qr_start(mode, target)
         except _DouyuError as exc:
