@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.42"
+    plugin_version = "3.23.43"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11822,7 +11822,7 @@ _DOUYU_CRON_LABELS: Dict[str, str] = {
 _DOUYU_INVALID_STATUSES = {"expired", "never", "invalid", "partial"}
 #: 只有明确过期/失效才提醒；partial 仍可能主站可用，不自动提醒
 _DOUYU_ALERT_STATUSES = {"expired", "never", "invalid"}
-_DOUYU_MENU_TTL = 300.0
+_DOUYU_MENU_TTL = 180.0
 _DOUYU_FANS_TTL = 60.0
 _DOUYU_MONITOR_TICK = 30.0
 _DOUYU_FULLWIDTH = str.maketrans("０１２３４５６７８９，＝．", "0123456789,=.")
