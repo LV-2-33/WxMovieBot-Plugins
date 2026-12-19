@@ -41,6 +41,10 @@ def _task_defaults():
             "cron": "0 23 0 * * *",
             "mode": "followed",
         },
+        "signIn": {
+            "enabled": False,
+            "cron": "0 5 0,19 * * *",
+        },
     }
 
 
@@ -55,7 +59,7 @@ class FakeDouyu:
             "last_login_at": 1790000000,
             "task_summary": {
                 "collectGift": True, "keepalive": True, "doubleCard": True,
-                "expiringGift": True, "yubaCheckIn": False,
+                "expiringGift": True, "yubaCheckIn": False, "signIn": False,
             },
         }]
         self.configs = {
@@ -113,6 +117,8 @@ class FakeDouyu:
             aid = path.split("/")[4]
             self.logs[aid] = []
             return {"ok": True, "data": {"account_id": aid, "cleared": True}}
+        if method == "GET" and path.startswith("/api/integration/accounts/") and path.endswith("/glowsticks"):
+            return {"ok": True, "data": {"account_id": "acc_1", "count": 151, "glow_stick_count": 151}}
         if method == "GET" and path.startswith("/api/integration/accounts/") and path.endswith("/overview"):
             aid = path.split("/")[4]
             return {"ok": True, "data": copy.deepcopy(self.configs.get(aid, {}))}
@@ -225,16 +231,16 @@ def test_default_config_has_douyu_and_no_notify_keys():
 
 # ---------------------------------------------------------------- 主菜单与上下文
 
-def test_douyu_main_menu_has_seven_items():
+def test_douyu_main_menu_has_all_items():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin)
     text = _send(plugin, module, "/斗鱼")
     assert "🐟 斗鱼" in text
     assert "账号：新萌（正常）" in text
     for idx, label in enumerate(
-            ["领取荧光棒", "粉丝牌保活", "双倍礼物", "临期礼物", "鱼吧签到"], 1):
+            ["领取荧光棒", "粉丝牌保活", "双倍礼物", "临期礼物", "鱼吧签到", "每日签到"], 1):
         assert f"{idx}. {label}" in text
-    assert "6. 我的账号" in text and "7. 运行状态" in text
+    assert "7. 我的账号" in text and "8. 运行状态" in text
     assert "/取消" in text
     for removed in ("任务", "分配", "房间", "权重倍率"):
         assert removed not in text
@@ -402,35 +408,53 @@ def test_double_scope_and_expiring_threshold():
     assert "4. 马上执行" in yuba
 
 
+def test_signin_task_menu_and_toggle():
+    plugin, module, bot, fake = _setup()
+    _bind(bot, plugin)
+    text = _send(plugin, module, "/斗鱼 6")
+    assert "每日签到" in text and "状态：关闭" in text
+    assert "4. 马上执行" in text
+    toggled = _send(plugin, module, "/斗鱼 6 1")
+    assert "每日签到" in toggled and "状态：开启" in toggled
+    assert fake.configs["acc_1"]["tasks"]["signIn"]["enabled"] is True
+    direct = _send(plugin, module, "/斗鱼签到")
+    assert "每日签到" in direct and "状态：开启" in direct
+    started = _send(plugin, module, "/斗鱼 6 4")
+    assert "已开始执行每日签到" in started
+    assert any(method == "POST" and path.endswith("/tasks/signIn/run")
+               for method, path, _ in fake.requests)
+
+
 # ---------------------------------------------------------------- 账号 / 状态 / 删除
 
 def test_my_account_and_unbind_keeps_local_account():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin)
-    text = _send(plugin, module, "/斗鱼 6")
+    text = _send(plugin, module, "/斗鱼 7")
     assert "我的斗鱼账号" in text and "账号 ID：acc_1" in text
     assert "UID：12345678" in text and "昵称：新萌" in text and "登录：正常" in text
+    assert "剩余荧光棒：151" in text
     assert "1. 重新登录" in text and "2. 解绑" in text
     text = _send(plugin, module, "2")
     assert "已解绑" in text and "未删除" in text
     assert bot._binding("wxid_a") is None
     assert any(a.get("account_id") == "acc_1" for a in fake.accounts)
     assert not any(m == "DELETE" for m, _, _ in fake.requests)
-    assert "还没有绑定" in _send(plugin, module, "/斗鱼 6")
+    assert "还没有绑定" in _send(plugin, module, "/斗鱼 7")
 
 
 def test_expired_account_shows_expired_line():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin)
     fake.accounts[0]["login_status"] = "expired"
-    text = _send(plugin, module, "/斗鱼 6")
+    text = _send(plugin, module, "/斗鱼 7")
     assert "登录：登录已过期，请重新登录" in text
 
 
 def test_status_logs_and_admin_clear():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin)
-    text = _send(plugin, module, "/斗鱼 7")
+    text = _send(plugin, module, "/斗鱼 8")
     assert "运行状态" in text and "账号：新萌" in text
     assert "领取：开" in text and "鱼吧：关" in text
     assert "1. 最近日志" in text and "2. 清空今日日志（管理员）" in text
@@ -439,21 +463,21 @@ def test_status_logs_and_admin_clear():
     back = _send(plugin, module, "0")
     assert "运行状态" in back
     # 普通成员不能清空日志
-    text = _send(plugin, module, "/斗鱼 7 2")
+    text = _send(plugin, module, "/斗鱼 8 2")
     assert "只有管理员" in text
     assert fake.logs["acc_1"]
     # 管理员可清空
-    _send(plugin, module, "/斗鱼 7", talker="wxid_admin")
-    text = _send(plugin, module, "/斗鱼 7 2", talker="wxid_admin")
+    _send(plugin, module, "/斗鱼 8", talker="wxid_admin")
+    text = _send(plugin, module, "/斗鱼 8 2", talker="wxid_admin")
     assert "已清空今日日志" in text
     assert fake.logs["acc_1"] == []
     # 运行状态只展示当前绑定账号，不再展开全部账号
     fake.accounts.append({"account_id": "acc_2", "douyu_uid": "2",
                           "display_name": "另一个号", "login_status": "expired",
                           "enabled": True, "task_summary": {}})
-    text = _send(plugin, module, "/斗鱼 7", talker="wxid_admin")
+    text = _send(plugin, module, "/斗鱼 8", talker="wxid_admin")
     assert "全部账号" not in text and "acc_2" not in text
-    text = _send(plugin, module, "/斗鱼 7")
+    text = _send(plugin, module, "/斗鱼 8")
     assert "全部账号" not in text and "acc_2" not in text
 
 

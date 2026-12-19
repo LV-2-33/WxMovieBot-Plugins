@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.53"
+    plugin_version = "3.23.54"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11780,7 +11780,7 @@ class _DouyuError(Exception):
         self.status = int(status or 0)
 
 
-_DOUYU_TASK_ORDER = ("collectGift", "keepalive", "doubleCard", "expiringGift", "yubaCheckIn")
+_DOUYU_TASK_ORDER = ("collectGift", "keepalive", "doubleCard", "expiringGift", "yubaCheckIn", "signIn")
 _DOUYU_TASKS: Dict[str, Dict[str, Any]] = {
     "collectGift": {
         "label": "领取荧光棒", "short": "领取",
@@ -11802,6 +11802,10 @@ _DOUYU_TASKS: Dict[str, Dict[str, Any]] = {
         "label": "鱼吧签到", "short": "鱼吧",
         "default_cron": "0 23 0 * * *", "has_targets": False, "extra": "",
     },
+    "signIn": {
+        "label": "每日签到", "short": "签到",
+        "default_cron": "0 5 0,19 * * *", "has_targets": False, "extra": "",
+    },
 }
 _DOUYU_TIME_PRESETS: Dict[str, str] = {
     "2": "0 0 8 * * *",
@@ -11815,6 +11819,7 @@ _DOUYU_CRON_LABELS: Dict[str, str] = {
     "0 20 17,20,22,23 * * *": "每天 17:20、20:20、22:20、23:20",
     "0 45 23 * * *": "每天 23:45",
     "0 23 0 * * *": "每天 00:23",
+    "0 5 0,19 * * *": "每天 00:05、19:05",
     "0 0 8 * * *": "每天 08:00",
     "0 0 20 * * *": "每天 20:00",
     "0 0 */6 * * *": "每 6 小时",
@@ -12349,7 +12354,7 @@ class DouyuBot:
     def _default_task(task: str) -> Dict[str, Any]:
         meta = _DOUYU_TASKS[task]
         base: Dict[str, Any] = {
-            "enabled": task not in ("yubaCheckIn",),
+            "enabled": task not in ("yubaCheckIn", "signIn"),
             "cron": meta["default_cron"],
         }
         if task == "keepalive":
@@ -12612,6 +12617,8 @@ class DouyuBot:
         head = parts[0]
         if head == "/斗鱼":
             return "menu", parts[1:]
+        if head == "/斗鱼签到":
+            return "menu", ["6"]
         # 兼容用户常见的无空格写法：/斗鱼7、/斗鱼8、/斗鱼5
         if head.startswith("/斗鱼") and head[len("/斗鱼"):].isdigit():
             return "menu", [head[len("/斗鱼"):], *parts[1:]]
@@ -13242,13 +13249,14 @@ class DouyuBot:
             ("doubleCard", "双倍礼物"),
             ("expiringGift", "临期礼物"),
             ("yubaCheckIn", "鱼吧签到"),
+            ("signIn", "每日签到"),
         ]
         for idx, (task, label) in enumerate(labels, 1):
             val = states.get(task) if states is not None else None
             lines.append(f"{idx}. {label}    {self._enabled_text(val)}")
-        lines += ["6. 我的账号", "7. 运行状态", "8. 粉丝牌", "9. 登录 / 重新登录", "10. 解绑"]
+        lines += ["7. 我的账号", "8. 运行状态", "9. 粉丝牌", "10. 登录 / 重新登录", "11. 解绑"]
         if ctx.get("is_admin"):
-            lines.append("11. 删除账号（管理员）")
+            lines.append("12. 删除账号（管理员）")
         lines += ["", "回复序号操作，/取消 退出"]
         return "\n".join(lines)
 
@@ -13494,7 +13502,7 @@ class DouyuBot:
         lines += ["", "各功能状态："]
         for task, label in (
             ("collectGift", "领取"), ("keepalive", "保活"), ("doubleCard", "双倍"),
-            ("expiringGift", "临期"), ("yubaCheckIn", "鱼吧"),
+            ("expiringGift", "临期"), ("yubaCheckIn", "鱼吧"), ("signIn", "签到"),
         ):
             val = states.get(task) if states is not None else None
             lines.append(f"{label}：{self._enabled_text(val)}")
@@ -13696,7 +13704,7 @@ class DouyuBot:
         if view == "main":
             if t == "0":
                 return "已退出斗鱼菜单。", True
-            if t in ("1", "2", "3", "4", "5"):
+            if t in ("1", "2", "3", "4", "5", "6"):
                 task = _DOUYU_TASK_ORDER[int(t) - 1]
                 rec = self._binding(ctx["wxid"])
                 if not rec or not rec.get("account_id"):
@@ -13710,25 +13718,25 @@ class DouyuBot:
                 state.clear()
                 state.update({"view": "feature", "task": task, "task_cfg": cfg})
                 return self._feature_text(ctx, state, cfg), False
-            if t == "6":
+            if t == "7":
                 state.clear()
                 state["view"] = "account"
                 return self._render_account(ctx), False
-            if t == "7":
+            if t == "8":
                 state.clear()
                 state["view"] = "status"
                 return self._render_status(ctx), False
-            if t == "8":
+            if t == "9":
                 state.clear()
                 state["view"] = "fans"
                 return self._render_fans(ctx), False
-            if t == "9":
+            if t == "10":
                 self._start_login(ctx)
                 return "", True
-            if t == "10":
+            if t == "11":
                 self._cmd_unbind(ctx)
                 return "", True
-            if t == "11":
+            if t == "12":
                 if not ctx.get("is_admin"):
                     return "只有管理员可以删除斗鱼账号。", False
                 try:
@@ -13754,7 +13762,7 @@ class DouyuBot:
                         f"{self._short_status(item['login_status'])}")
                 lines += ["", "0. 返回"]
                 return "\n".join(lines), False
-            return "请回复序号 1~11，或 /取消 退出。", False
+            return "请回复序号 1~12，或 /取消 退出。", False
 
         if view == "delete_pick":
             if t == "0":
