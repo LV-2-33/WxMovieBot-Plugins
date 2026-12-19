@@ -1717,6 +1717,7 @@ class WxBridgeModule(_ModuleBase):
             merged = plugin.strip_links(merged)
         if plugin is not None:
             merged = plugin.plain_text(merged, _MAX_TEXT)
+            merged = plugin.strip_notify_site_info(merged)
         return merged[:_MAX_TEXT]
 
     def _reply(self, talker: str, text: str, quote: Optional[Dict[str, Any]] = None) -> str:
@@ -2885,7 +2886,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.56"
+    plugin_version = "3.23.57"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -4103,6 +4104,19 @@ class WxMovieBot(_PluginBase):
         raw = re.sub(r"[ \t]+$", "", raw, flags=re.M)
         raw = re.sub(r"(?m)^\s*[·\-—:：,，。;；]+\s*$", "", raw)
         return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+    @staticmethod
+    def strip_notify_site_info(text: str) -> str:
+        """下载/订阅通知清洗：去掉站点侧的无用字段，保留影片、质量、大小、种子、标签和描述。"""
+        if not text:
+            return ""
+        pattern = re.compile(
+            r"^\s*(?:[·•\-*+]\s*)?(?:站点|免费时间|做种数|促销|优惠|Hit\s*&\s*Run)\s*[:：]",
+            re.IGNORECASE,
+        )
+        kept = [line for line in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                if not pattern.match(line)]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
     def notify_strip_link(self) -> bool:
         return self._notify_strip_link
@@ -8070,6 +8084,7 @@ class WxMovieBot(_PluginBase):
             if self._notify_strip_link:
                 content = self.strip_links(content)
             content = self._plain_text(content)
+            content = self.strip_notify_site_info(content)
             if not content:
                 return
             for talker in talkers:

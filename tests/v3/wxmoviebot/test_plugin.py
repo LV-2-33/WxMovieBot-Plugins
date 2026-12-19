@@ -2602,3 +2602,40 @@ def test_identity_shows_both_nicknames():
     assert "微信昵称：老王" in text and "群昵称：老王（群）" in text
     only_group = plugin.identity_extra("123@chatroom", "wxid_x", True, "", "群里叫小号")
     assert "群昵称：群里叫小号" in only_group and "微信昵称" not in only_group
+
+
+def test_notice_strips_site_info_fields_and_keeps_media_metadata():
+    plugin = _plugin()
+
+    class _Ev:
+        event_data = {
+            "userid": "wxid_abc",
+            "title": "凡人修仙传 (2020) S01 E205 开始下载",
+            "text": "\n".join([
+                "站点：憨憨",
+                "质量：WEB-DL 2160p",
+                "大小：1.14G",
+                "种子：A Record of a Mortals Journey to Immortality S01 2020 2160p WEB-DL H.265 AAC-HHWEB",
+                "发布时间：2026-12-19 11:04:24",
+                "免费时间：4小时44分钟",
+                "做种数：318",
+                "促销：免费",
+                "Hit&Run：否",
+                "标签：官方 国语 中字",
+                "描述：凡人修仙传 / 第205集 | 4K",
+            ]),
+        }
+
+    plugin.on_notice(_Ev())
+    content = plugin._bridge_payload()["commands"][0]["content"]
+    assert "站点：" not in content
+    assert "免费时间：" not in content
+    assert "做种数：" not in content
+    assert "促销：" not in content
+    assert "Hit&Run：" not in content
+    assert "质量：WEB-DL 2160p" in content
+    assert "大小：1.14G" in content
+    assert "种子：" in content
+    assert "标签：官方 国语 中字" in content
+    assert "描述：凡人修仙传" in content
+
