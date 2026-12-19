@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.54"
+    plugin_version = "3.23.55"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -11829,6 +11829,8 @@ _DOUYU_INVALID_STATUSES = {"expired", "never", "invalid", "partial"}
 _DOUYU_ALERT_STATUSES = {"expired", "never", "invalid"}
 _DOUYU_MENU_TTL = 180.0
 _DOUYU_FANS_TTL = 60.0
+_DOUYU_TASK_RESULT_TIMEOUT = 180.0
+_DOUYU_TASK_RESULT_POLL = 0.8
 _DOUYU_MONITOR_TICK = 30.0
 _DOUYU_FULLWIDTH = str.maketrans("０１２３４５６７８９，＝．", "0123456789,=.")
 
@@ -12289,6 +12291,91 @@ class DouyuBot:
         self._raise_payload(payload)
         items = self._find_list(payload, "runs")
         return [item for item in items if isinstance(item, dict)]
+
+    @staticmethod
+    def _run_record_key(record: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (
+            str(record.get("type") or ""),
+            str(record.get("startedAt") or ""),
+            str(record.get("finishedAt") or ""),
+            str(record.get("ok")),
+        )
+
+    def _format_task_result(self, task: str, record: Dict[str, Any]) -> str:
+        meta = _DOUYU_TASKS.get(task) or {}
+        label = str(record.get("label") or meta.get("label") or task)
+        ok = record.get("ok")
+        status = "成功" if ok is True else ("失败" if ok is False else "未知")
+        title = "✅" if ok is True else ("❌" if ok is False else "⚠️")
+        when = self._format_run_time(record.get("finishedAt") or record.get("startedAt"))
+        lines = [f"{title} {label}执行{status}", f"运行状态：{status}", f"结束时间：{when}"]
+        if record.get("error"):
+            lines.append(f"错误：{str(record.get('error'))[:300]}")
+        intimacy = record.get("intimacy") if isinstance(record.get("intimacy"), list) else []
+        for target in intimacy[:6]:
+            if not isinstance(target, dict):
+                continue
+            name = str(target.get("name") or target.get("roomId") or "未知主播")
+            room_id = target.get("roomId", "—")
+            delta = target.get("delta")
+            extra = f"，亲密度 +{delta}" if delta is not None else ""
+            lines.append(f"赠送：{name}（房间 {room_id}）{extra}")
+        logs = record.get("logs") if isinstance(record.get("logs"), list) else []
+        messages = [str(item).strip() for item in logs if str(item or "").strip()]
+        if messages:
+            lines.append("日志：")
+            for line in messages[-6:]:
+                lines.append(f"  {line[:200]}")
+        else:
+            lines.append("日志：暂无")
+        return "\n".join(lines)
+
+    def _watch_task_result(self, account_id: str, task: str, talker: str,
+                           baseline: set) -> None:
+        meta = _DOUYU_TASKS.get(task) or {}
+        label = str(meta.get("label") or task)
+        deadline = time.monotonic() + _DOUYU_TASK_RESULT_TIMEOUT
+        last_error = ""
+        while time.monotonic() < deadline:
+            time.sleep(_DOUYU_TASK_RESULT_POLL)
+            try:
+                runs = self.runs(account_id, limit=10)
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)
+                continue
+            for record in runs[:10]:
+                if str(record.get("type") or "") != task:
+                    continue
+                if self._run_record_key(record) in baseline:
+                    continue
+                try:
+                    self._send(talker, self._format_task_result(task, record))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[Douyu] 推送任务结果失败：{exc!r}")
+                return
+        tail = f"\n最近错误：{last_error[:160]}" if last_error else ""
+        try:
+            self._send(talker, f"⏳ {label}执行超过 {int(_DOUYU_TASK_RESULT_TIMEOUT)} 秒，暂未拿到结果{tail}\n可发 /斗鱼 8 查看【最近执行】。")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Douyu] 推送任务超时结果失败：{exc!r}")
+
+    def start_task_with_result(self, ctx: Dict[str, Any], account_id: str, task: str) -> str:
+        baseline: set = set()
+        try:
+            for record in self.runs(account_id, limit=10):
+                baseline.add(self._run_record_key(record))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[Douyu] 读取任务基线失败：{exc!r}")
+        self.run_task(account_id, task)
+        meta = _DOUYU_TASKS.get(task) or {}
+        label = str(meta.get("label") or task)
+        threading.Thread(
+            target=self._watch_task_result,
+            args=(account_id, task, ctx["talker"], baseline),
+            name=f"douyu-result-{task}",
+            daemon=True,
+        ).start()
+        return f"已开始执行{label}，完成后会回报成功/失败和日志。"
 
     def delete_account(self, account_id: str) -> Any:
         quoted = urllib.parse.quote(str(account_id or ""), safe="")
@@ -13823,9 +13910,8 @@ class DouyuBot:
                 account_id = self._require_account_id(ctx, state)
                 if not account_id:
                     return "还没有绑定斗鱼账号，请先发 /斗鱼登录 扫码绑定。", False
-                self.run_task(account_id, task)
                 state["view"] = "feature"
-                return f"已开始执行{meta['label']}。", False
+                return self.start_task_with_result(ctx, account_id, task), False
             if t == "5" and meta["extra"] == "scope":
                 state["view"] = "scope"
                 return self._scope_menu_text(), False

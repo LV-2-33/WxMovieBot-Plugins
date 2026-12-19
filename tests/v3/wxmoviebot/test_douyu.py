@@ -420,9 +420,28 @@ def test_signin_task_menu_and_toggle():
     direct = _send(plugin, module, "/斗鱼签到")
     assert "每日签到" in direct and "状态：开启" in direct
     started = _send(plugin, module, "/斗鱼 6 4")
-    assert "已开始执行每日签到" in started
+    assert "已开始执行每日签到" in started and "完成后会回报" in started
     assert any(method == "POST" and path.endswith("/tasks/signIn/run")
                for method, path, _ in fake.requests)
+
+
+def test_task_result_message_shows_success_failure_and_logs():
+    plugin, module, bot, fake = _setup()
+    ok_text = bot._format_task_result("signIn", {
+        "type": "signIn", "label": "签到任务", "ok": True,
+        "finishedAt": "2026-12-19T05:51:33.469Z",
+        "logs": ["开始执行斗鱼签到任务", "客户端今日已签到", "签到任务执行完毕"],
+    })
+    assert "✅ 签到任务执行成功" in ok_text
+    assert "运行状态：成功" in ok_text
+    assert "日志：" in ok_text and "客户端今日已签到" in ok_text
+    bad_text = bot._format_task_result("collectGift", {
+        "type": "collectGift", "label": "领取任务", "ok": False,
+        "error": "Cookie 已过期", "logs": ["开始执行领取任务"],
+    })
+    assert "❌ 领取任务执行失败" in bad_text
+    assert "运行状态：失败" in bad_text
+    assert "错误：Cookie 已过期" in bad_text
 
 
 # ---------------------------------------------------------------- 账号 / 状态 / 删除
