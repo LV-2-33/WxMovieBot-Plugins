@@ -412,7 +412,7 @@ def test_signin_task_menu_and_toggle():
     plugin, module, bot, fake = _setup()
     _bind(bot, plugin)
     text = _send(plugin, module, "/斗鱼 6")
-    assert "每日签到" in text and "状态：关闭" in text
+    assert "每日签到" in text and "账号：新萌" in text and "状态：关闭" in text
     assert "4. 马上执行" in text
     toggled = _send(plugin, module, "/斗鱼 6 1")
     assert "每日签到" in toggled and "状态：开启" in toggled

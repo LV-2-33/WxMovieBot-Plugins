@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.55"
+    plugin_version = "3.23.56"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -13360,8 +13360,18 @@ class DouyuBot:
             cfg = self._fetch_task(str(rec.get("account_id") or ""), task)
             state["task_cfg"] = copy.deepcopy(cfg)
         rec = self._binding(ctx["wxid"])
+        acct: Dict[str, Any] = {}
+        if rec and rec.get("account_id"):
+            try:
+                acct = next((a for a in self.accounts()
+                             if a.get("account_id") == rec.get("account_id")), None) or {}
+            except Exception:  # noqa: BLE001
+                acct = {}
+        owner_name = str(acct.get("display_name") or (rec or {}).get("display_name")
+                         or (rec or {}).get("account_id") or "未绑定")
         lines = [
             meta["label"],
+            f"账号：{owner_name}",
             f"状态：{'开启' if cfg.get('enabled') else '关闭'}",
             f"时间：{self._cron_label(task, cfg.get('cron'))}",
         ]
