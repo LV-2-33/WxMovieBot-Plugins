@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.50"
+    plugin_version = "3.23.51"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12244,6 +12244,20 @@ class DouyuBot:
             self._fans_cache[account_id] = {"at": time.time(), "fans": [dict(x) for x in fans]}
         return fans
 
+    def glowsticks(self, account_id: str) -> int:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "GET", f"/api/integration/accounts/{quoted}/glowsticks", timeout=30)
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        for key in ("glow_stick_count", "count", "glowStickCount"):
+            if key in node and node.get(key) is not None:
+                try:
+                    return int(float(str(node.get(key))))
+                except (TypeError, ValueError):
+                    pass
+        raise _DouyuError("斗鱼服务未返回荧光棒数量")
+
     def logs(self, account_id: str) -> List[Dict[str, Any]]:
         quoted = urllib.parse.quote(str(account_id or ""), safe="")
         payload = self._request(
@@ -12598,6 +12612,8 @@ class DouyuBot:
         head = parts[0]
         if head == "/斗鱼":
             return "menu", parts[1:]
+        if head == "/斗鱼账号":
+            return "account", parts[1:]
         if head == "/斗鱼粉丝牌":
             return "fans", parts[1:]
         if head == "/斗鱼登录":
@@ -12993,6 +13009,9 @@ class DouyuBot:
             if action == "unknown":
                 self._send(talker, "斗鱼命令已精简：发 /斗鱼 打开菜单，或发 /斗鱼登录 扫码。")
                 return True
+            if action == "account":
+                self._send(talker, self._render_account(ctx))
+                return True
             if action == "fans":
                 self._cmd_fans(ctx)
                 return True
@@ -13364,12 +13383,18 @@ class DouyuBot:
                    or rec.get("account_id") or "—")
         uid = str(acct.get("douyu_uid") or rec.get("douyu_uid") or "—")
         status = str(acct.get("login_status") or rec.get("login_status") or "")
+        try:
+            glowstick_count = self._fmt_num(self.glowsticks(str(rec.get("account_id") or "")))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[Douyu] 读取剩余荧光棒失败：{exc!r}")
+            glowstick_count = "上游未提供"
         return "\n".join([
             "我的斗鱼账号",
             f"账号 ID：{rec.get('account_id') or '—'}",
             f"UID：{uid}",
             f"昵称：{name}",
             f"登录：{self._login_line(status)}",
+            f"剩余荧光棒：{glowstick_count}",
             "",
             "1. 重新登录",
             "2. 解绑",
