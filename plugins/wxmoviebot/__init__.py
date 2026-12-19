@@ -2888,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.58"
+    plugin_version = "3.23.59"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14171,6 +14171,37 @@ class LeishenBot:
 
     def __init__(self, plugin: Any):
         self.plugin = plugin
+        self._menus: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._menu_lock = threading.Lock()
+
+    # ---- 菜单上下文 ----
+
+    def _get_menu(self, wxid: str, talker: str) -> Optional[Dict[str, Any]]:
+        key = (str(wxid or ""), str(talker or ""))
+        now = time.time()
+        with self._menu_lock:
+            state = self._menus.get(key)
+            if not state:
+                return None
+            if float(state.get("expires") or 0) < now:
+                self._menus.pop(key, None)
+                return None
+            return state
+
+    def _store_menu(self, state: Dict[str, Any], wxid: str, talker: str) -> None:
+        key = (str(wxid or ""), str(talker or ""))
+        now = time.time()
+        state["expires"] = now + self._MENU_TTL
+        with self._menu_lock:
+            if len(self._menus) > 500:
+                for k, v in list(self._menus.items()):
+                    if float(v.get("expires") or 0) < now:
+                        self._menus.pop(k, None)
+            self._menus[key] = state
+
+    def _clear_menu(self, wxid: str, talker: str) -> None:
+        with self._menu_lock:
+            self._menus.pop((str(wxid or ""), str(talker or "")), None)
 
     # ---- 配置 ----
 
@@ -14391,6 +14422,7 @@ class LeishenBot:
             "7. 添加账号",
             "8. 解绑",
             "",
+            "回复序号操作，/取消 退出",
             "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神备注 新备注 /雷神绑定 /雷神添加",
         ])
 
@@ -14434,21 +14466,49 @@ class LeishenBot:
         return "none", []
 
     def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
-        action, args = self._parse(content)
-        if action == "none":
-            return False
         ctx = self._ctx_with_admin(self._ctx(payload))
         talker = ctx["talker"]
         wxid = ctx["wxid"]
         if not talker or not wxid:
             return False
+        raw = str(content or "").strip().replace("／", "/")
+        if raw == "/取消":
+            state = self._get_menu(wxid, talker)
+            if not state:
+                return False
+            self._clear_menu(wxid, talker)
+            self._send(talker, "已退出雷神菜单。")
+            return True
+
+        # 非斜杠消息：只有存在雷神菜单上下文时才拦截，避免干扰普通聊天。
+        if not raw.startswith("/雷神"):
+            if not self._in_targets(talker):
+                return False
+            state = self._get_menu(wxid, talker)
+            if not state:
+                return False
+            try:
+                return self._handle_context_input(ctx, state, raw)
+            except _LeishenError as exc:
+                logger.warning(f"[Leishen] 菜单操作失败：{exc!r}")
+                self._send(talker, f"雷神操作失败：{exc.message}")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[Leishen] 菜单输入异常：{exc!r}")
+                self._send(talker, "雷神操作失败，请稍后再试。")
+                return True
+
+        action, args = self._parse(raw)
+        if action == "none":
+            return False
         if not self._in_targets(talker):
-            return True  # 不在命令范围：静默消费
+            return True
         if action == "unknown":
             self._send(talker, "雷神命令不识别，发 /雷神 查看菜单。")
             return True
+        # /雷神 N 与 /雷神N 统一走菜单动作
         if action == "menu" and args:
-            first = args[0]
+            first = str(args[0]).strip()
             numbered = {"1": "account", "2": "refresh", "3": "pause", "4": "recover",
                         "5": "remark", "6": "bind", "7": "add", "8": "unbind"}
             if first in numbered:
@@ -14456,19 +14516,37 @@ class LeishenBot:
                 args = args[1:]
         try:
             if action == "menu":
+                self._store_menu({"view": "main"}, wxid, talker)
                 self._send(talker, self._menu_text(wxid))
             elif action == "account":
                 self._send(talker, self._render_account(wxid))
             elif action in ("pause", "recover", "refresh"):
                 self._do_action(ctx, action)
             elif action == "remark":
-                self._cmd_remark(ctx, args)
+                if not args:
+                    self._store_menu({"view": "remark"}, wxid, talker)
+                    self._send(talker, "请回复新备注（回复 0 返回菜单）：")
+                else:
+                    self._cmd_remark(ctx, args)
             elif action == "bind":
-                self._cmd_bind(ctx, args)
+                if not args:
+                    items = self._bind_available(ctx)
+                    if not items:
+                        self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+                    else:
+                        self._store_menu({"view": "bind_pick"}, wxid, talker)
+                        self._cmd_bind(ctx, [])
+                else:
+                    self._cmd_bind(ctx, args)
             elif action == "add":
-                self._cmd_add(ctx, args)
+                if not args:
+                    self._store_menu({"view": "add"}, wxid, talker)
+                    self._cmd_add(ctx, [])
+                else:
+                    self._cmd_add(ctx, args)
             elif action == "unbind":
                 self._cmd_unbind(ctx, args)
+                self._clear_menu(wxid, talker)
         except _LeishenError as exc:
             logger.warning(f"[Leishen] 命令失败：{exc!r}")
             self._send(talker, f"雷神操作失败：{exc.message}")
@@ -14476,6 +14554,89 @@ class LeishenBot:
             logger.warning(f"[Leishen] 命令异常：{exc!r}")
             self._send(talker, "雷神操作失败，请稍后再试。")
         return True
+
+    def _handle_context_input(self, ctx: Dict[str, Any], state: Dict[str, Any], raw: str) -> bool:
+        view = str(state.get("view") or "main")
+        wxid = ctx["wxid"]
+        talker = ctx["talker"]
+        text = str(raw or "").strip()
+        if view == "main":
+            t = text.translate(_DOUYU_FULLWIDTH)
+            if t not in {"1", "2", "3", "4", "5", "6", "7", "8"}:
+                return False
+            if t == "1":
+                self._send(talker, self._render_account(wxid))
+            elif t in ("2", "3", "4"):
+                self._do_action(ctx, {"2": "refresh", "3": "pause", "4": "recover"}[t])
+            elif t == "5":
+                state["view"] = "remark"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, "请回复新备注（回复 0 返回菜单）：")
+                return True
+            elif t == "6":
+                items = self._bind_available(ctx)
+                if not items:
+                    self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+                else:
+                    state["view"] = "bind_pick"
+                    self._store_menu(state, wxid, talker)
+                    self._cmd_bind(ctx, [])
+                return True
+            elif t == "7":
+                state["view"] = "add"
+                self._store_menu(state, wxid, talker)
+                self._cmd_add(ctx, [])
+                return True
+            elif t == "8":
+                self._cmd_unbind(ctx, [])
+                self._clear_menu(wxid, talker)
+                return True
+            self._store_menu(state, wxid, talker)
+            return True
+
+        if view == "remark":
+            if text == "0":
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, self._menu_text(wxid))
+                return True
+            self._cmd_remark(ctx, [text])
+            state["view"] = "main"
+            self._store_menu(state, wxid, talker)
+            return True
+
+        if view == "bind_pick":
+            if text == "0":
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, self._menu_text(wxid))
+                return True
+            args = text.split()
+            if args and args[0].isdigit():
+                self._cmd_bind(ctx, args)
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                return True
+            self._send(talker, "请回复序号 [备注]，或 0 返回菜单。")
+            return True
+
+        if view == "add":
+            if text == "0":
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, self._menu_text(wxid))
+                return True
+            args = text.split()
+            if len(args) >= 2:
+                self._cmd_add(ctx, args)
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                return True
+            self._send(talker, "格式：手机号 验证码 [备注]；或回复 0 返回菜单。")
+            return True
+
+        self._clear_menu(wxid, talker)
+        return False
 
     def _do_action(self, ctx: Dict[str, Any], action: str) -> None:
         rec = self._binding(ctx["wxid"])

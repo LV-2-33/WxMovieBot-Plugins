@@ -137,3 +137,28 @@ def test_leishen_group_menu_isolated_by_sender():
     bot.handle_command(_payload("/雷神账号", wxid="wxid_b", talker="123@chatroom", sender="wxid_b"),
                        "/雷神账号")
     assert "还没有绑定雷神账号" in _last(plugin)
+
+
+def test_leishen_menu_numbers_work_without_repeating_prefix():
+    bot, plugin = _make_bot()
+    bot.handle_command(_payload("/雷神"), "/雷神")
+    assert "1. 我的账号" in _last(plugin)
+    # 普通数字 6 进入绑定列表，再回复 1 新备注
+    assert bot.handle_command(_payload("6"), "6") is True
+    listing = _last(plugin)
+    assert "请选择要绑定的雷神账号" in listing
+    assert bot.handle_command(_payload("1 菜单主号"), "1 菜单主号") is True
+    assert "已绑定雷神账号：菜单主号" in _last(plugin)
+    # 回到主菜单状态后直接回复数字 1、5、新备注
+    bot.handle_command(_payload("/雷神"), "/雷神")
+    bot.handle_command(_payload("1"), "1")
+    assert "备注：菜单主号" in _last(plugin)
+    bot.handle_command(_payload("5"), "5")
+    assert "请回复新备注" in _last(plugin)
+    bot.handle_command(_payload("后续改备注"), "后续改备注")
+    assert "备注已更新：后续改备注" in _last(plugin)
+    assert bot._binding("wxid_a")["remark"] == "后续改备注"
+    # 0 能从备注输入返回菜单
+    bot._store_menu({"view": "remark"}, "wxid_a", "wxid_a")
+    bot.handle_command(_payload("0"), "0")
+    assert "1. 我的账号" in _last(plugin)
