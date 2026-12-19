@@ -1,0 +1,139 @@
+"""雷神加速器微信绑定 / 备注 / 不显示手机号的纯逻辑测试。"""
+
+import copy
+
+import test_plugin as base
+
+
+class FakePlugin:
+    _leishen_enabled = True
+    _leishen_url = "http://leishen.test"
+    _leishen_integration_token = "tok"
+    _leishen_command_targets = "wxid_a,wxid_b,filehelper,123@chatroom"
+
+    def __init__(self):
+        self.data = {}
+        self.replies = []
+
+    def get_data(self, key):
+        return copy.deepcopy(self.data.get(key))
+
+    def save_data(self, key, value):
+        self.data[key] = copy.deepcopy(value)
+
+    def enqueue_for_wechat(self, talker, text):
+        self.replies.append((talker, text))
+
+    def is_admin_talker(self, talker, sender):
+        return sender == "wxid_admin" or talker == "wxid_admin"
+
+
+def _make_bot():
+    mod = base._load_plugin()
+    plugin = FakePlugin()
+    bot = mod.LeishenBot(plugin)
+    accounts = [
+        {"account_id": "ls_1", "remark": "主号", "pause_status": 1,
+         "expired_time": "100小时", "auto_pause": {"enabled": False, "time": "02:00"}},
+        {"account_id": "ls_2", "remark": "小号", "pause_status": 0,
+         "expired_time": "20小时", "auto_pause": {"enabled": True, "time": "03:00"}},
+    ]
+    bot.accounts = lambda: copy.deepcopy(accounts)
+
+    def set_remark(aid, remark):
+        for item in accounts:
+            if item["account_id"] == aid:
+                item["remark"] = remark
+                return {"account": copy.deepcopy(item)}
+        raise mod._LeishenError("账号不存在")
+
+    bot.set_remark = set_remark
+    bot._accounts_ref = accounts
+    return bot, plugin
+
+
+def _payload(content, wxid="wxid_a", talker=None, sender=""):
+    return {"talker": talker or wxid, "wxid": wxid, "sender": sender, "content": content}
+
+
+def _last(plugin):
+    return plugin.replies[-1][1]
+
+
+def test_leishen_bind_requires_remark_and_never_shows_phone():
+    bot, plugin = _make_bot()
+    assert bot.handle_command(_payload("/雷神"), "/雷神") is True
+    menu = _last(plugin)
+    assert "⚡ 雷神加速器" in menu and "账号：未绑定" in menu
+    assert "1. 我的账号" in menu and "6. 绑定已有账号" in menu
+    assert "13800138000" not in menu
+
+    bot.handle_command(_payload("/雷神绑定"), "/雷神绑定")
+    listing = _last(plugin)
+    assert "1. 主号" in listing and "2. 小号" in listing
+    assert "136" not in listing and "phone" not in listing
+
+    # 绑定时直接改备注
+    bot.handle_command(_payload("/雷神绑定 1 游戏主号"), "/雷神绑定 1 游戏主号")
+    assert "已绑定雷神账号：游戏主号" in _last(plugin)
+    binding = bot._binding("wxid_a")
+    assert binding["account_id"] == "ls_1" and binding["remark"] == "游戏主号"
+
+    # 绑定后改备注
+    bot.handle_command(_payload("/雷神备注 新备注"), "/雷神备注 新备注")
+    assert "备注已更新：新备注" in _last(plugin)
+    assert bot._binding("wxid_a")["remark"] == "新备注"
+
+    bot.handle_command(_payload("/雷神账号"), "/雷神账号")
+    account_text = _last(plugin)
+    assert "备注：新备注" in account_text
+    assert "状态：暂停中" in account_text
+    assert "13800138000" not in account_text and "ls_1" not in account_text
+
+    # 一个微信只能绑定一个账号
+    bot.handle_command(_payload("/雷神绑定 2"), "/雷神绑定 2")
+    assert "当前微信已绑定" in _last(plugin)
+
+
+def test_leishen_binding_cannot_steal_account_owned_by_other_wxid():
+    bot, plugin = _make_bot()
+    bot.handle_command(_payload("/雷神绑定 1 主号"), "/雷神绑定 1 主号")
+    assert bot._binding("wxid_a")["account_id"] == "ls_1"
+    bot.handle_command(_payload("/雷神", wxid="wxid_b"), "/雷神")
+    # wxid_b 的列表里不再出现已被绑定账号
+    bot.handle_command(_payload("/雷神绑定", wxid="wxid_b"), "/雷神绑定")
+    listing = _last(plugin)
+    assert "1. 小号" in listing and "主号" not in listing
+    try:
+        bot._bind("wxid_b", "wxid_b", {"account_id": "ls_1", "remark": "主号"}, "主号")
+        assert False, "应当拒绝抢占已绑定账号"
+    except Exception as exc:  # noqa: BLE001
+        assert "已被其他微信绑定" in str(exc)
+
+
+def test_leishen_add_shows_only_remark_and_never_echoes_phone():
+    bot, plugin = _make_bot()
+    captured = {}
+
+    def add_account(phone, smscode, remark):
+        captured.update(phone=phone, smscode=smscode, remark=remark)
+        return {"account": {"account_id": "ls_new", "remark": remark, "pause_status": 1,
+                            "expired_time": "10小时"}}
+
+    bot.add_account = add_account
+    bot.handle_command(_payload("/雷神添加 13800138000 1234 新号备注"),
+                       "/雷神添加 13800138000 1234 新号备注")
+    reply = _last(plugin)
+    assert "已添加并绑定雷神账号：新号备注" in reply
+    assert "13800138000" not in reply
+    assert captured == {"phone": "13800138000", "smscode": "1234", "remark": "新号备注"}
+    assert bot._binding("wxid_a")["remark"] == "新号备注"
+
+
+def test_leishen_group_menu_isolated_by_sender():
+    bot, plugin = _make_bot()
+    bot.handle_command(_payload("/雷神", wxid="wxid_a", talker="123@chatroom", sender="wxid_a"),
+                       "/雷神")
+    bot.handle_command(_payload("/雷神账号", wxid="wxid_b", talker="123@chatroom", sender="wxid_b"),
+                       "/雷神账号")
+    assert "还没有绑定雷神账号" in _last(plugin)

@@ -1409,6 +1409,8 @@ class WxBridgeModule(_ModuleBase):
         # ---- 斗鱼简洁菜单 / 扫码登录 / 解绑 / 管理员删除 / 菜单上下文数字回复
         if plugin.douyu_commands_enabled() and plugin.handle_douyu_command(payload, content):
             return None
+        if plugin.leishen_commands_enabled() and plugin.handle_leishen_command(payload, content):
+            return None
         if plugin.qqfarm_commands_enabled() and plugin.handle_qqfarm_command(payload, content):
             return None
         if plugin.emby_commands_enabled() and plugin.handle_emby_command(payload, content):
@@ -2886,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.57"
+    plugin_version = "3.23.58"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3028,6 +3030,12 @@ class WxMovieBot(_PluginBase):
     _douyu_integration_token: str = ""
     _douyu_command_targets: str = ""
     _douyu: Optional[Any] = None
+    # 雷神加速器（账号绑定 / 备注 / 状态 / 暂停恢复）
+    _leishen_enabled: bool = False
+    _leishen_url: str = "http://192.168.10.2:19089"
+    _leishen_integration_token: str = ""
+    _leishen_command_targets: str = ""
+    _leishen: Optional[Any] = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -3398,12 +3406,23 @@ class WxMovieBot(_PluginBase):
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 加载斗鱼模块失败：{error!r}")
 
+        # ---- 雷神加速器（插件进程内扩展）
+        self._leishen_enabled = self._as_bool(cfg.get("leishen_enabled"), False)
+        self._leishen_url = str(cfg.get("leishen_url") or "http://192.168.10.2:19089").strip().rstrip("/")
+        self._leishen_integration_token = str(cfg.get("leishen_integration_token") or "").strip()
+        self._leishen_command_targets = str(cfg.get("leishen_command_targets") or "").strip()
+        self._leishen = None
+        try:
+            self._leishen = LeishenBot(self)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 加载雷神模块失败：{error!r}")
+
         logger.info(
             f"{self.plugin_name} v{self.plugin_version} 初始化：enabled={self._enabled} "
             f"ai_first={self._ai_first}(timeout={self._ai_timeout}s,history={self._ai_history}) "
             f"bridge=v{self._bridge.get('version')} 通知={self._notify_enabled} "
             f"Emby命令={'开' if self._emby_enabled else '关'}"
-            f"(轮换{self._emby_rotate_minutes}分) 斗鱼={'开' if self._douyu_enabled else '关'}"
+            f"(轮换{self._emby_rotate_minutes}分) 斗鱼={'开' if self._douyu_enabled else '关'} 雷神={'开' if self._leishen_enabled else '关'}"
         )
 
         if self._enabled:
@@ -7357,6 +7376,20 @@ class WxMovieBot(_PluginBase):
             logger.error(f"{self.plugin_name} 斗鱼命令处理异常：{error!r}")
             return True
 
+    def leishen_commands_enabled(self) -> bool:
+        return bool(getattr(self, "_leishen_enabled", False)
+                    and getattr(self, "_leishen", None) is not None)
+
+    def handle_leishen_command(self, payload: Dict[str, Any], text: str) -> bool:
+        bot = getattr(self, "_leishen", None)
+        if bot is None or not getattr(self, "_leishen_enabled", False):
+            return False
+        try:
+            return bot.handle_command(payload, text)
+        except Exception as error:  # noqa: BLE001
+            logger.error(f"{self.plugin_name} 雷神命令处理异常：{error!r}")
+            return True
+
     def emby_signup(self) -> Optional[EmbySignup]:
         return getattr(self, "_emby", None)
 
@@ -10846,6 +10879,10 @@ class WxMovieBot(_PluginBase):
             "douyu_url": "http://192.168.10.2:51417",
             "douyu_integration_token": "",
             "douyu_command_targets": "",
+            "leishen_enabled": False,
+            "leishen_url": "http://192.168.10.2:19089",
+            "leishen_integration_token": "",
+            "leishen_command_targets": "",
             "share_parse": True,
             "share_parse_cover": False,
             "share_quote": True,
@@ -14113,3 +14150,465 @@ class DouyuBot:
 
         state["view"] = "main"
         return self._render_main(ctx, state), False
+
+
+class _LeishenError(Exception):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.message = str(message)
+        self.status = int(status or 0)
+
+
+class LeishenBot:
+    """雷神加速器扩展：账号绑定、备注、状态、暂停/恢复。
+
+    账号归属规则沿用斗鱼：一个微信 ↔ 一个雷神账号；绑定后不因别人扫码/登录转移。
+    微信侧只展示备注名，不展示手机号。
+    """
+
+    DATA_KEY = "leishen_bindings"
+    _MENU_TTL = 180.0
+
+    def __init__(self, plugin: Any):
+        self.plugin = plugin
+
+    # ---- 配置 ----
+
+    def _cfg(self, name: str, default: Any = "") -> Any:
+        return getattr(self.plugin, name, default)
+
+    def _enabled(self) -> bool:
+        return bool(self._cfg("_leishen_enabled", False))
+
+    def _url(self) -> str:
+        return str(self._cfg("_leishen_url", "http://192.168.10.2:19089") or "").rstrip("/")
+
+    def _token(self) -> str:
+        return str(self._cfg("_leishen_integration_token", "") or "").strip()
+
+    def _targets(self) -> List[str]:
+        raw = str(self._cfg("_leishen_command_targets", "") or "")
+        out: List[str] = []
+        for item in re.split(r"[\s,，;；]+", raw):
+            item = item.strip()
+            if item and item not in out:
+                out.append(item)
+        return out
+
+    def _in_targets(self, talker: str) -> bool:
+        return str(talker or "").strip() in self._targets()
+
+    @staticmethod
+    def _hide_phones(text: str) -> str:
+        return re.sub(r"1[3-9]\d{9}", "该手机号", str(text or ""))
+
+    def _send(self, talker: str, text: str) -> None:
+        talker = str(talker or "").strip()
+        text = self._hide_phones(str(text or ""))
+        if not talker or not text:
+            return
+        limit = 1400
+        while len(text) > limit:
+            cut = text.rfind("\n", 0, limit)
+            if cut < limit // 2:
+                cut = limit
+            self.plugin.enqueue_for_wechat(talker, text[:cut])
+            text = text[cut:].lstrip("\n")
+        if text:
+            self.plugin.enqueue_for_wechat(talker, text)
+
+    # ---- Integration HTTP ----
+
+    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
+                 timeout: int = 20) -> Dict[str, Any]:
+        url = self._url() + path
+        data = None
+        headers = {
+            "Accept": "application/json",
+            "X-Integration-Token": self._token(),
+        }
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                raw = ""
+            detail = _LeishenError(raw[:200] or f"HTTP {exc.code}", exc.code)
+            raise detail
+        except Exception as exc:  # noqa: BLE001
+            raise _LeishenError(f"连不上雷神服务：{exc}") from exc
+        try:
+            payload = json.loads(raw or "{}")
+        except Exception as exc:  # noqa: BLE001
+            raise _LeishenError("雷神服务返回格式异常") from exc
+        if not isinstance(payload, dict):
+            raise _LeishenError("雷神服务返回格式异常")
+        if payload.get("ok") is False:
+            raise _LeishenError(str(payload.get("error") or "操作失败"))
+        data_obj = payload.get("data")
+        return data_obj if isinstance(data_obj, dict) else {}
+
+    def accounts(self) -> List[Dict[str, Any]]:
+        data = self._request("GET", "/api/integration/accounts")
+        items = data.get("accounts")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def action(self, account_id: str, action: str) -> Dict[str, Any]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        data = self._request(
+            "POST", f"/api/integration/accounts/{quoted}/{action}", body={}, timeout=40)
+        return data
+
+    def set_remark(self, account_id: str, remark: str) -> Dict[str, Any]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        return self._request(
+            "POST", f"/api/integration/accounts/{quoted}/remark",
+            body={"remark": str(remark or "")[:40]})
+
+    def add_account(self, phone: str, smscode: str, remark: str) -> Dict[str, Any]:
+        return self._request(
+            "POST", "/api/integration/accounts/add",
+            body={"phone": phone, "smscode": smscode, "remark": str(remark or "")[:40]},
+            timeout=60)
+
+    # ---- 绑定表 ----
+
+    def _load_bindings(self) -> Dict[str, Dict[str, Any]]:
+        raw: Any = None
+        try:
+            raw = self.plugin.get_data(self.DATA_KEY)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Leishen] 读绑定表失败：{exc!r}")
+        items = raw.get("bindings") if isinstance(raw, dict) and isinstance(raw.get("bindings"), dict) else {}
+        clean: Dict[str, Dict[str, Any]] = {}
+        for wxid, rec in items.items():
+            key = str(wxid or "").strip()
+            if key and isinstance(rec, dict):
+                item = dict(rec)
+                item.setdefault("wxid", key)
+                clean[key] = item
+        return clean
+
+    def _save_bindings(self, bindings: Dict[str, Dict[str, Any]]) -> None:
+        self.plugin.save_data(self.DATA_KEY, {
+            "version": 1,
+            "bindings": {str(k): dict(v) for k, v in (bindings or {}).items()
+                         if str(k).strip() and isinstance(v, dict)},
+        })
+
+    def _binding(self, wxid: str) -> Optional[Dict[str, Any]]:
+        return self._load_bindings().get(str(wxid or "").strip())
+
+    def _bound_owner(self, account_id: str) -> str:
+        target = str(account_id or "")
+        for wxid, rec in self._load_bindings().items():
+            if str(rec.get("account_id") or "") == target:
+                return wxid
+        return ""
+
+    def _bind(self, wxid: str, talker: str, account: Dict[str, Any], remark: str) -> bool:
+        aid = str(account.get("account_id") or "").strip()
+        if not aid:
+            raise _LeishenError("雷神账号缺少账号 ID")
+        bindings = self._load_bindings()
+        if str(wxid or "") in bindings:
+            raise _LeishenError("当前微信已经绑定雷神账号，请先解绑")
+        owner = self._bound_owner(aid)
+        if owner and owner != str(wxid):
+            raise _LeishenError("该雷神账号已被其他微信绑定")
+        display = str(remark or account.get("remark") or "").strip()[:40] or "未命名账号"
+        bindings[str(wxid)] = {
+            "wxid": str(wxid),
+            "talker": str(talker),
+            "bind_talker": str(talker),
+            "account_id": aid,
+            "remark": display,
+            "wx_nickname": str(account.get("_wx_nickname") or ""),
+            "bound_at": time.time(),
+        }
+        self._save_bindings(bindings)
+        return True
+
+    # ---- 文本 ----
+
+    @staticmethod
+    def _label(remark: Any) -> str:
+        text = str(remark or "").strip()
+        return text[:40] if text else "未命名账号"
+
+    @staticmethod
+    def _account_state(acct: Dict[str, Any]) -> str:
+        pause = acct.get("pause_status")
+        if pause == 1:
+            return "暂停中"
+        if pause == 0:
+            return "计时中"
+        return "未知"
+
+    def _render_account(self, wxid: str, acct_override: Optional[Dict[str, Any]] = None) -> str:
+        rec = self._binding(wxid)
+        if not rec:
+            return "还没有绑定雷神账号，发 /雷神绑定 选择已有账号，或 /雷神添加 添加账号。"
+        acct = acct_override
+        if acct is None:
+            try:
+                items = self.accounts()
+            except _LeishenError as exc:
+                return f"读取雷神账号失败：{exc.message}"
+            acct = next((item for item in items
+                         if str(item.get("account_id") or "") == str(rec.get("account_id") or "")), None)
+        if not acct:
+            return "绑定的雷神账号已不存在，请发 /雷神解绑 后重新绑定。"
+        remark = self._label(acct.get("remark") or rec.get("remark"))
+        auto = acct.get("auto_pause") if isinstance(acct.get("auto_pause"), dict) else {}
+        lines = [
+            "⚡ 雷神加速器",
+            f"备注：{remark}",
+            f"状态：{self._account_state(acct)}",
+            f"剩余时长：{str(acct.get('expired_time') or '—')}",
+            f"自动暂停：{'开' if auto.get('enabled') else '关'}（{auto.get('time') or '02:00'}）",
+            f"更新时间：{str(acct.get('updated_at') or '—')}",
+        ]
+        return "\n".join(lines)
+
+    def _menu_text(self, wxid: str) -> str:
+        rec = self._binding(wxid)
+        header = f"账号：{self._label(rec.get('remark'))}" if rec else "账号：未绑定"
+        return "\n".join([
+            "⚡ 雷神加速器", header, "",
+            "1. 我的账号",
+            "2. 刷新状态",
+            "3. 暂停计时",
+            "4. 恢复计时（会消耗时长）",
+            "5. 改备注",
+            "6. 绑定已有账号",
+            "7. 添加账号",
+            "8. 解绑",
+            "",
+            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神备注 新备注 /雷神绑定 /雷神添加",
+        ])
+
+    # ---- 命令 ----
+
+    @staticmethod
+    def _ctx(payload: Dict[str, Any]) -> Dict[str, Any]:
+        talker = str(payload.get("talker") or "").strip()
+        sender = str(payload.get("sender") or "").strip()
+        wxid = sender or ("" if talker.endswith("@chatroom") else talker)
+        return {"talker": talker, "wxid": wxid, "sender": sender, "payload": payload, "is_admin": False}
+
+    def _ctx_with_admin(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            ctx["is_admin"] = bool(self.plugin.is_admin_talker(
+                ctx.get("talker") or "", ctx.get("sender") or ""))
+        except Exception:  # noqa: BLE001
+            ctx["is_admin"] = False
+        return ctx
+
+    @staticmethod
+    def _parse(raw: str) -> Tuple[str, List[str]]:
+        text = str(raw or "").strip().replace("／", "/")
+        parts = text.split()
+        head = parts[0] if parts else ""
+        if head in ("/雷神", "/雷神菜单", "/雷神帮助"):
+            return "menu", parts[1:]
+        mapping = {
+            "/雷神账号": "account", "/雷神状态": "account",
+            "/雷神刷新": "refresh", "/雷神暂停": "pause", "/雷神恢复": "recover",
+            "/雷神备注": "remark", "/雷神绑定": "bind",
+            "/雷神添加": "add", "/雷神解绑": "unbind",
+        }
+        if head in mapping:
+            return mapping[head], parts[1:]
+        compact = re.fullmatch(r"/雷神([1-8])", head)
+        if compact:
+            return "menu", [compact.group(1), *parts[1:]]
+        if head.startswith("/雷神"):
+            return "unknown", parts[1:]
+        return "none", []
+
+    def handle_command(self, payload: Dict[str, Any], content: str) -> bool:
+        action, args = self._parse(content)
+        if action == "none":
+            return False
+        ctx = self._ctx_with_admin(self._ctx(payload))
+        talker = ctx["talker"]
+        wxid = ctx["wxid"]
+        if not talker or not wxid:
+            return False
+        if not self._in_targets(talker):
+            return True  # 不在命令范围：静默消费
+        if action == "unknown":
+            self._send(talker, "雷神命令不识别，发 /雷神 查看菜单。")
+            return True
+        if action == "menu" and args:
+            first = args[0]
+            numbered = {"1": "account", "2": "refresh", "3": "pause", "4": "recover",
+                        "5": "remark", "6": "bind", "7": "add", "8": "unbind"}
+            if first in numbered:
+                action = numbered[first]
+                args = args[1:]
+        try:
+            if action == "menu":
+                self._send(talker, self._menu_text(wxid))
+            elif action == "account":
+                self._send(talker, self._render_account(wxid))
+            elif action in ("pause", "recover", "refresh"):
+                self._do_action(ctx, action)
+            elif action == "remark":
+                self._cmd_remark(ctx, args)
+            elif action == "bind":
+                self._cmd_bind(ctx, args)
+            elif action == "add":
+                self._cmd_add(ctx, args)
+            elif action == "unbind":
+                self._cmd_unbind(ctx, args)
+        except _LeishenError as exc:
+            logger.warning(f"[Leishen] 命令失败：{exc!r}")
+            self._send(talker, f"雷神操作失败：{exc.message}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Leishen] 命令异常：{exc!r}")
+            self._send(talker, "雷神操作失败，请稍后再试。")
+        return True
+
+    def _do_action(self, ctx: Dict[str, Any], action: str) -> None:
+        rec = self._binding(ctx["wxid"])
+        talker = ctx["talker"]
+        if not rec:
+            self._send(talker, "还没有绑定雷神账号，请先发 /雷神绑定。")
+            return
+        data = self.action(str(rec.get("account_id") or ""), action)
+        acct = data.get("account") if isinstance(data.get("account"), dict) else None
+        if acct:
+            remark = self._label(acct.get("remark") or rec.get("remark"))
+            rec = self._binding(ctx["wxid"]) or dict(rec)
+            rec["remark"] = remark
+            bindings = self._load_bindings()
+            bindings[str(ctx["wxid"])] = rec
+            self._save_bindings(bindings)
+        label = "暂停" if action == "pause" else ("恢复" if action == "recover" else "刷新")
+        note = "（会消耗时长）" if action == "recover" else ""
+        prefix = f"✅ 已{label}计时{note}" if action != "refresh" else "✅ 已刷新状态"
+        self._send(talker, prefix + "\n\n" + self._render_account(ctx["wxid"], acct))
+
+    def _cmd_remark(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        rec = self._binding(ctx["wxid"])
+        if not rec:
+            self._send(talker, "还没有绑定雷神账号，请先发 /雷神绑定。")
+            return
+        remark = " ".join(str(a) for a in args).strip()[:40]
+        if not remark:
+            self._send(talker, "用法：/雷神备注 新备注")
+            return
+        data = self.set_remark(str(rec.get("account_id") or ""), remark)
+        acct = data.get("account") if isinstance(data.get("account"), dict) else {}
+        final_remark = self._label(acct.get("remark") or remark)
+        rec["remark"] = final_remark
+        bindings = self._load_bindings()
+        bindings[str(ctx["wxid"])] = rec
+        self._save_bindings(bindings)
+        self._send(talker, f"✅ 雷神账号备注已更新：{final_remark}")
+
+    def _bind_available(self, ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+        own = str(ctx["wxid"])
+        bound = {str(item.get("account_id") or "") for wxid, item in self._load_bindings().items()
+                 if wxid != own}
+        return [item for item in self.accounts()
+                if str(item.get("account_id") or "") not in bound]
+
+    def _cmd_bind(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        rec = self._binding(ctx["wxid"])
+        if rec:
+            self._send(talker, f"当前微信已绑定雷神账号：{self._label(rec.get('remark'))}，请先 /雷神解绑。")
+            return
+        items = self._bind_available(ctx)
+        if not items:
+            self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+            return
+        if not args:
+            lines = ["请选择要绑定的雷神账号：", ""]
+            for idx, item in enumerate(items, 1):
+                lines.append(f"{idx}. {self._label(item.get('remark'))}")
+            lines += ["", "回复：/雷神绑定 序号 [备注]", "备注可留空继承原备注；也可在绑定时改成新备注。"]
+            self._send(talker, "\n".join(lines))
+            return
+        idx_text = str(args[0] or "").strip()
+        if not idx_text.isdigit():
+            self._send(talker, "用法：/雷神绑定 序号 [备注]")
+            return
+        idx = int(idx_text)
+        if idx < 1 or idx > len(items):
+            self._send(talker, f"序号需要在 1~{len(items)} 之间。")
+            return
+        acct = dict(items[idx - 1])
+        remark = " ".join(str(a) for a in args[1:]).strip()[:40]
+        if remark:
+            data = self.set_remark(str(acct.get("account_id") or ""), remark)
+            updated = data.get("account") if isinstance(data.get("account"), dict) else {}
+            if updated:
+                acct.update(updated)
+        self._bind(ctx["wxid"], talker, acct, remark or str(acct.get("remark") or ""))
+        self._send(talker, f"✅ 已绑定雷神账号：{self._label(acct.get('remark'))}")
+
+    def _cmd_add(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        if self._binding(ctx["wxid"]):
+            self._send(talker, "当前微信已绑定雷神账号，如需增加请先 /雷神解绑；一个微信只绑定一个雷神账号。")
+            return
+        if len(args) < 2:
+            self._send(talker, "\n".join([
+                "添加雷神账号需要短信验证码。",
+                "请先在雷神管理页完成图形验证并发送短信验证码，然后发送：",
+                "/雷神添加 手机号 验证码 [备注]",
+                "备注可留空，绑定后也能用 /雷神备注 修改。",
+            ]))
+            return
+        phone, smscode = str(args[0]), str(args[1])
+        remark = " ".join(str(a) for a in args[2:]).strip()[:40]
+        try:
+            data = self.add_account(phone, smscode, remark)
+        except _LeishenError as exc:
+            raise _LeishenError(exc.message.replace(phone, "该账号")) from exc
+        acct = data.get("account") if isinstance(data.get("account"), dict) else {}
+        aid = str(acct.get("account_id") or "")
+        if not aid:
+            raise _LeishenError("雷神服务未返回账号信息")
+        owner = self._bound_owner(aid)
+        if owner:
+            raise _LeishenError("该雷神账号已被其他微信绑定")
+        final_remark = remark or str(acct.get("remark") or "").strip() or "雷神账号"
+        if not acct.get("remark"):
+            try:
+                updated = self.set_remark(aid, final_remark)
+                if isinstance(updated.get("account"), dict):
+                    acct.update(updated["account"])
+            except _LeishenError:
+                pass
+        self._bind(ctx["wxid"], talker, acct, final_remark)
+        self._send(talker, f"✅ 已添加并绑定雷神账号：{self._label(final_remark)}")
+
+    def _cmd_unbind(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        own = str(ctx["wxid"])
+        target = str(args[0] if args else own).strip()
+        if not target:
+            self._send(talker, "用法：/雷神解绑 [wxid]")
+            return
+        if target != own and not ctx.get("is_admin"):
+            self._send(talker, "只有管理员可以解绑其他微信。")
+            return
+        bindings = self._load_bindings()
+        removed = bindings.pop(target, None)
+        if not removed:
+            self._send(talker, "没有找到该微信的雷神绑定。")
+            return
+        self._save_bindings(bindings)
+        self._send(talker, "✅ 已解绑雷神账号（雷神账号本身保留）。")

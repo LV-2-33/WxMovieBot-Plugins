@@ -298,6 +298,23 @@ export const categories = [
         ]
       }
     ]
+  },
+  {
+    "key": "leishen",
+    "label": "雷神加速器",
+    "icon": "mdi-lightning-bolt",
+    "color": "#0ea5e9",
+    "groups": [
+      {
+        "key": "雷神 Integration",
+        "fields": [
+          "leishen_enabled",
+          "leishen_url",
+          "leishen_integration_token",
+          "leishen_command_targets"
+        ]
+      }
+    ]
   }
 ];
 
@@ -964,6 +981,27 @@ export const fields = {
     "label": "斗鱼命令生效会话（只在这里配置的群/私聊响应）",
     "placeholder": "wxid_xxx,12345678@chatroom"
   },
+  "leishen_enabled": {
+    "type": "switch",
+    "label": "启用雷神加速器命令（/雷神 /雷神绑定 /雷神添加 /雷神备注）"
+  },
+  "leishen_url": {
+    "type": "text",
+    "label": "雷神加速器服务地址",
+    "placeholder": "http://192.168.10.2:19089"
+  },
+  "leishen_integration_token": {
+    "type": "text",
+    "label": "雷神 Integration API 共享密钥（X-Integration-Token）",
+    "placeholder": "与容器 LEISHEN_INTEGRATION_TOKEN 一致",
+    "password": true
+  },
+  "leishen_command_targets": {
+    "type": "text",
+    "talkerSelector": true,
+    "label": "雷神命令生效会话（只在这里配置的群/私聊响应）",
+    "placeholder": "wxid_xxx,12345678@chatroom"
+  },
   "bridge_enabled": {
     "type": "switch",
     "label": "允许收发"
@@ -1100,6 +1138,10 @@ export const defaults = {
   "douyu_url": "http://192.168.10.2:51417",
   "douyu_integration_token": "",
   "douyu_command_targets": "",
+  "leishen_enabled": false,
+  "leishen_url": "http://192.168.10.2:19089",
+  "leishen_integration_token": "",
+  "leishen_command_targets": "",
   "share_parse": true,
   "share_parse_cover": false,
   "share_quote": true,
