@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.51"
+    plugin_version = "3.23.52"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -13384,9 +13384,13 @@ class DouyuBot:
         uid = str(acct.get("douyu_uid") or rec.get("douyu_uid") or "—")
         status = str(acct.get("login_status") or rec.get("login_status") or "")
         try:
-            glowstick_count = self._fmt_num(self.glowsticks(str(rec.get("account_id") or "")))
+            count_value = self.glowsticks(str(rec.get("account_id") or ""))
+            try:
+                glowstick_count = f"{int(count_value):,}"
+            except (TypeError, ValueError):
+                glowstick_count = str(count_value)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[Douyu] 读取剩余荧光棒失败：{exc!r}")
+            logger.warning(f"[Douyu] 读取剩余荧光棒失败：{exc!r}")
             glowstick_count = "上游未提供"
         return "\n".join([
             "我的斗鱼账号",
