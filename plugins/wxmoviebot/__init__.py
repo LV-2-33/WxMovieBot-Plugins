@@ -2885,7 +2885,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.52"
+    plugin_version = "3.23.53"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12612,6 +12612,9 @@ class DouyuBot:
         head = parts[0]
         if head == "/斗鱼":
             return "menu", parts[1:]
+        # 兼容用户常见的无空格写法：/斗鱼7、/斗鱼8、/斗鱼5
+        if head.startswith("/斗鱼") and head[len("/斗鱼"):].isdigit():
+            return "menu", [head[len("/斗鱼"):], *parts[1:]]
         if head == "/斗鱼账号":
             return "account", parts[1:]
         if head == "/斗鱼粉丝牌":
