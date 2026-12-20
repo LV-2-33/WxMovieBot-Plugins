@@ -2888,7 +2888,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.59"
+    plugin_version = "3.23.60"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -12317,6 +12317,20 @@ class DouyuBot:
                     pass
         raise _DouyuError("斗鱼服务未返回荧光棒数量")
 
+    def balance(self, account_id: str) -> int:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        payload = self._request(
+            "GET", f"/api/integration/accounts/{quoted}/balance", timeout=30)
+        self._raise_payload(payload)
+        node = self._read_dict(payload)
+        for key in ("fish_ball_balance", "balance", "balanceValue", "ywBalance"):
+            if key in node and node.get(key) is not None:
+                try:
+                    return int(float(str(node.get(key))))
+                except (TypeError, ValueError):
+                    pass
+        raise _DouyuError("斗鱼服务未返回鱼丸余额")
+
     def logs(self, account_id: str) -> List[Dict[str, Any]]:
         quoted = urllib.parse.quote(str(account_id or ""), safe="")
         payload = self._request(
@@ -13552,6 +13566,15 @@ class DouyuBot:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[Douyu] 读取剩余荧光棒失败：{exc!r}")
             glowstick_count = "上游未提供"
+        try:
+            balance_value = self.balance(str(rec.get("account_id") or ""))
+            try:
+                fish_ball_balance = f"{int(balance_value):,}"
+            except (TypeError, ValueError):
+                fish_ball_balance = str(balance_value)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Douyu] 读取剩余鱼丸失败：{exc!r}")
+            fish_ball_balance = "上游未提供"
         return "\n".join([
             "我的斗鱼账号",
             f"账号 ID：{rec.get('account_id') or '—'}",
@@ -13559,6 +13582,7 @@ class DouyuBot:
             f"昵称：{name}",
             f"登录：{self._login_line(status)}",
             f"剩余荧光棒：{glowstick_count}",
+            f"剩余鱼丸：{fish_ball_balance}",
             "",
             "1. 重新登录",
             "2. 解绑",

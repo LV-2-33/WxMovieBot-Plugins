@@ -119,6 +119,8 @@ class FakeDouyu:
             return {"ok": True, "data": {"account_id": aid, "cleared": True}}
         if method == "GET" and path.startswith("/api/integration/accounts/") and path.endswith("/glowsticks"):
             return {"ok": True, "data": {"account_id": "acc_1", "count": 151, "glow_stick_count": 151}}
+        if method == "GET" and path.startswith("/api/integration/accounts/") and path.endswith("/balance"):
+            return {"ok": True, "data": {"account_id": "acc_1", "balance": 10451, "fish_ball_balance": 10451}}
         if method == "GET" and path.startswith("/api/integration/accounts/") and path.endswith("/overview"):
             aid = path.split("/")[4]
             return {"ok": True, "data": copy.deepcopy(self.configs.get(aid, {}))}
@@ -453,6 +455,7 @@ def test_my_account_and_unbind_keeps_local_account():
     assert "我的斗鱼账号" in text and "账号 ID：acc_1" in text
     assert "UID：12345678" in text and "昵称：新萌" in text and "登录：正常" in text
     assert "剩余荧光棒：151" in text
+    assert "剩余鱼丸：10,451" in text
     assert "1. 重新登录" in text and "2. 解绑" in text
     text = _send(plugin, module, "2")
     assert "已解绑" in text and "未删除" in text
