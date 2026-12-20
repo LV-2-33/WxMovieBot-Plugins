@@ -2613,7 +2613,7 @@ class EmbySignup:
 
     @staticmethod
     def _last_activity_text(user: Optional[Dict[str, Any]]) -> str:
-        """Emby 上次活动距今：1秒钟前 / 1分钟前 / 1小时前 / 2天前 / 9个月前。"""
+        """Emby 用户距今时间：1秒钟前 / 1分钟前 / 1小时前 / 2天前 / 9个月前。"""
         if not isinstance(user, dict):
             return "—"
         raw = user.get("LastActivityDate") or user.get("LastLoginDate") or user.get("lastActivityDate") or user.get("lastLoginDate")
@@ -2683,7 +2683,7 @@ class EmbySignup:
             nick = str(rec.get("nickname") or "").strip()
             nick_text = f" 昵称「{nick}」" if nick else ""
             activity = self._last_activity_text(user)
-            display_name = f"{name}（上次活动：{activity}）"
+            display_name = f"{name}（{activity}）"
             bound_rows.append((name.casefold(), f"{display_name} · {wxid}{nick_text} · " + " · ".join(marks)))
         free_rows: List[Tuple[str, str]] = []
         for user in users:
@@ -2692,7 +2692,7 @@ class EmbySignup:
                 continue
             name = str(user.get("Name") or "?")
             activity = self._last_activity_text(user)
-            free_rows.append((name.casefold(), f"{name}（上次活动：{activity}）"))
+            free_rows.append((name.casefold(), f"{name}（{activity}）"))
         bound_rows.sort(key=lambda item: item[0])
         free_rows.sort(key=lambda item: item[0])
 
@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.62"
+    plugin_version = "3.23.63"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
