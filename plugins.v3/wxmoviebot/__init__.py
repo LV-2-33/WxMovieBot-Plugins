@@ -2613,7 +2613,7 @@ class EmbySignup:
 
     @staticmethod
     def _last_activity_text(user: Optional[Dict[str, Any]]) -> str:
-        """Emby 用户上次活动日期；只显示日期，没有记录时显示 —。"""
+        """Emby 上次活动距今：1秒钟前 / 1分钟前 / 1小时前 / 2天前 / 9个月前。"""
         if not isinstance(user, dict):
             return "—"
         raw = user.get("LastActivityDate") or user.get("LastLoginDate") or user.get("lastActivityDate") or user.get("lastLoginDate")
@@ -2623,9 +2623,28 @@ class EmbySignup:
         try:
             import datetime as _dt
             parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-            if parsed.tzinfo is not None:
+            if parsed.tzinfo is None:
                 parsed = parsed.astimezone()
-            return parsed.strftime("%Y-%m-%d")
+            now = _dt.datetime.now(parsed.tzinfo)
+            seconds = int((now - parsed).total_seconds())
+            if seconds < 0:
+                return "刚刚"
+            if seconds < 1:
+                return "刚刚"
+            if seconds < 60:
+                return f"{max(1, seconds)}秒钟前"
+            minutes = seconds // 60
+            if minutes < 60:
+                return f"{minutes}分钟前"
+            hours = minutes // 60
+            if hours < 24:
+                return f"{hours}小时前"
+            days = hours // 24
+            if days < 30:
+                return f"{days}天前"
+            if days < 365:
+                return f"{days // 30}个月前"
+            return f"{days // 365}年前"
         except Exception:
             return text[:10] if len(text) >= 10 else text
 
@@ -2909,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.61"
+    plugin_version = "3.23.62"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"

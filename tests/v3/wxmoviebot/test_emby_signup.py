@@ -3,7 +3,9 @@
 不连宿主、不联网：Emby 用 FakeEmby 顶掉，手机侧只用 `_parse()` 模拟一条入站。
 """
 
+import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import test_plugin as base
 
@@ -483,18 +485,35 @@ def test_user_list_groups_bound_first_then_free():
 
 
 def test_user_list_shows_last_activity_date():
+    now = datetime.now(timezone.utc)
     plugin, module, signup, fake = _with_fake(
         users=[
-            {"Id": "u1", "Name": "张三", "LastActivityDate": "2026-12-19T01:02:03Z"},
-            {"Id": "u2", "Name": "李四", "LastLoginDate": "2026-12-18T10:20:30Z"},
+            {"Id": "u1", "Name": "张三", "LastActivityDate": (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")},
+            {"Id": "u2", "Name": "李四", "LastLoginDate": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")},
             {"Id": "u3", "Name": "王五"},
         ],
         admin_talkers="wxid_admin")
     _parse(module, _payload(talker="wxid_admin", content="/用户列表"))
     text = _reply(plugin)
-    assert "张三（上次活动：2026-12-19）" in text
-    assert "李四（上次活动：2026-12-18）" in text
+    assert "张三（上次活动：2天前）" in text
+    assert "李四（上次活动：3小时前）" in text
     assert "王五（上次活动：—）" in text
+
+
+def test_last_activity_relative_units():
+    now = datetime.now(timezone.utc)
+
+    def display(delta):
+        raw = (now - delta).isoformat().replace("+00:00", "Z")
+        return MS.EmbySignup._last_activity_text({"LastActivityDate": raw})
+
+    assert re.fullmatch(r"\d+秒钟前", display(timedelta(seconds=5)))
+    assert re.fullmatch(r"\d+分钟前", display(timedelta(minutes=5)))
+    assert re.fullmatch(r"\d+小时前", display(timedelta(hours=5)))
+    assert display(timedelta(days=2)) == "2天前"
+    assert display(timedelta(days=270)) == "9个月前"
+    assert display(timedelta(days=365)) == "1年前"
+    assert MS.EmbySignup._last_activity_text({}) == "—"
 
 
 def test_user_list_marks_stale_binding():
