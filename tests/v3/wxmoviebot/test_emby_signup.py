@@ -477,9 +477,24 @@ def test_user_list_groups_bound_first_then_free():
                 return index
         raise AssertionError(f"没有以 {prefix} 开头的行：{lines}")
 
-    assert lines.index("已绑定") < _at("1. 李四") < lines.index("未绑定")
-    assert _at("2. 张三") > lines.index("未绑定")
-    assert _at("3. 王五") > _at("2. 张三")
+    assert lines.index("已绑定") < _at("1. 李四（上次活动：") < lines.index("未绑定")
+    assert _at("2. 张三（上次活动：") > lines.index("未绑定")
+    assert _at("3. 王五（上次活动：") > _at("2. 张三（上次活动：")
+
+
+def test_user_list_shows_last_activity_date():
+    plugin, module, signup, fake = _with_fake(
+        users=[
+            {"Id": "u1", "Name": "张三", "LastActivityDate": "2026-12-19T01:02:03Z"},
+            {"Id": "u2", "Name": "李四", "LastLoginDate": "2026-12-18T10:20:30Z"},
+            {"Id": "u3", "Name": "王五"},
+        ],
+        admin_talkers="wxid_admin")
+    _parse(module, _payload(talker="wxid_admin", content="/用户列表"))
+    text = _reply(plugin)
+    assert "张三（上次活动：2026-12-19）" in text
+    assert "李四（上次活动：2026-12-18）" in text
+    assert "王五（上次活动：—）" in text
 
 
 def test_user_list_marks_stale_binding():

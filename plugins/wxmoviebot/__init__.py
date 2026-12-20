@@ -2611,6 +2611,24 @@ class EmbySignup:
         return ["\n".join([f"📗 你绑定的是：{rec.get('emby_username') or '?'}",
                             f"状态：{self._state_text(rec)}"])]
 
+    @staticmethod
+    def _last_activity_text(user: Optional[Dict[str, Any]]) -> str:
+        """Emby 用户上次活动日期；只显示日期，没有记录时显示 —。"""
+        if not isinstance(user, dict):
+            return "—"
+        raw = user.get("LastActivityDate") or user.get("LastLoginDate") or user.get("lastActivityDate") or user.get("lastLoginDate")
+        if not raw:
+            return "—"
+        text = str(raw).strip()
+        try:
+            import datetime as _dt
+            parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone()
+            return parsed.strftime("%Y-%m-%d")
+        except Exception:
+            return text[:10] if len(text) >= 10 else text
+
     def list_users(self, is_admin: bool) -> List[str]:
         if not is_admin:
             raise _CommandError("这个命令只有管理员能用")
@@ -2645,14 +2663,17 @@ class EmbySignup:
                 marks.append(self._state_text(rec))
             nick = str(rec.get("nickname") or "").strip()
             nick_text = f" 昵称「{nick}」" if nick else ""
-            bound_rows.append((name.casefold(), f"{name} · {wxid}{nick_text} · " + " · ".join(marks)))
+            activity = self._last_activity_text(user)
+            display_name = f"{name}（上次活动：{activity}）"
+            bound_rows.append((name.casefold(), f"{display_name} · {wxid}{nick_text} · " + " · ".join(marks)))
         free_rows: List[Tuple[str, str]] = []
         for user in users:
             user_id = str(user.get("Id") or "")
             if user_id and user_id in used_ids:
                 continue
             name = str(user.get("Name") or "?")
-            free_rows.append((name.casefold(), name))
+            activity = self._last_activity_text(user)
+            free_rows.append((name.casefold(), f"{name}（上次活动：{activity}）"))
         bound_rows.sort(key=lambda item: item[0])
         free_rows.sort(key=lambda item: item[0])
 
@@ -2888,7 +2909,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.60"
+    plugin_version = "3.23.61"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
