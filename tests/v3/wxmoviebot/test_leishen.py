@@ -69,7 +69,7 @@ def test_leishen_bind_requires_remark_and_never_shows_phone():
     assert bot.handle_command(_payload("/雷神"), "/雷神") is True
     menu = _last(plugin)
     assert "⚡ 雷神加速器" in menu and "账号：未绑定" in menu
-    assert "1. 我的账号" in menu and "6. 绑定已有账号" in menu
+    assert "1. 登录" in menu and "2. 绑定已有账号" in menu
     assert "13800138000" not in menu
 
     bot.handle_command(_payload("/雷神绑定"), "/雷神绑定")
@@ -90,7 +90,7 @@ def test_leishen_bind_requires_remark_and_never_shows_phone():
 
     bot.handle_command(_payload("/雷神账号"), "/雷神账号")
     account_text = _last(plugin)
-    assert "备注：新备注" in account_text
+    assert "账号：新备注" in account_text
     assert "状态：暂停中" in account_text
     assert "13800138000" not in account_text and "ls_1" not in account_text
 
@@ -172,24 +172,24 @@ def test_leishen_group_menu_isolated_by_sender():
                        "/雷神")
     bot.handle_command(_payload("/雷神账号", wxid="wxid_b", talker="123@chatroom", sender="wxid_b"),
                        "/雷神账号")
-    assert "还没有绑定雷神账号" in _last(plugin)
+    assert "账号：未绑定" in _last(plugin)
 
 
 def test_leishen_menu_numbers_work_without_repeating_prefix():
     bot, plugin = _make_bot()
     bot.handle_command(_payload("/雷神"), "/雷神")
-    assert "1. 我的账号" in _last(plugin)
-    # 普通数字 6 进入绑定列表，再回复 1 新备注
-    assert bot.handle_command(_payload("6"), "6") is True
+    assert "1. 登录" in _last(plugin) and "2. 绑定已有账号" in _last(plugin)
+    # 普通数字 2 进入绑定列表，再回复 1 新备注
+    assert bot.handle_command(_payload("2"), "2") is True
     listing = _last(plugin)
     assert "请选择要绑定的雷神账号" in listing
     assert bot.handle_command(_payload("1 菜单主号"), "1 菜单主号") is True
     assert "已绑定雷神账号：菜单主号" in _last(plugin)
-    # 回到主菜单状态后直接回复数字 1、5、新备注
+    # 打开 /雷神 自动刷新并显示账号信息；数字 3 进入改备注
     bot.handle_command(_payload("/雷神"), "/雷神")
-    bot.handle_command(_payload("1"), "1")
-    assert "备注：菜单主号" in _last(plugin)
-    bot.handle_command(_payload("5"), "5")
+    menu_after = _last(plugin)
+    assert "账号：菜单主号" in menu_after and "状态：" in menu_after
+    bot.handle_command(_payload("3"), "3")
     assert "请回复新备注" in _last(plugin)
     bot.handle_command(_payload("后续改备注"), "后续改备注")
     assert "备注已更新：后续改备注" in _last(plugin)
@@ -197,7 +197,7 @@ def test_leishen_menu_numbers_work_without_repeating_prefix():
     # 0 能从备注输入返回菜单
     bot._store_menu({"view": "remark"}, "wxid_a", "wxid_a")
     bot.handle_command(_payload("0"), "0")
-    assert "1. 我的账号" in _last(plugin)
+    assert "1. 暂停计时" in _last(plugin)
 
 
 def test_leishen_auto_pause_toggle_and_time():
@@ -217,8 +217,8 @@ def test_leishen_auto_pause_toggle_and_time():
 
     bot.set_auto = set_auto
     bot.handle_command(_payload("/雷神"), "/雷神")
-    assert "9. 自动暂停开关" in _last(plugin)
-    bot.handle_command(_payload("9"), "9")
+    assert "5. 自动暂停开关" in _last(plugin)
+    bot.handle_command(_payload("5"), "5")
     assert "自动暂停：已开启" in _last(plugin)
     assert bot._accounts_ref[0]["auto_pause"]["enabled"] is True
     bot.handle_command(_payload("/雷神自动 关 03:15"), "/雷神自动 关 03:15")

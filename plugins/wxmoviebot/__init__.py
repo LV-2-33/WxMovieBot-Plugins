@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.66"
+    plugin_version = "3.23.67"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14498,23 +14498,63 @@ class LeishenBot:
         return "\n".join(lines)
 
     def _menu_text(self, wxid: str) -> str:
+        """每次打开 /雷神 都先刷新状态，并把我的账号信息放在菜单顶部。"""
         rec = self._binding(wxid)
-        header = f"账号：{self._label(rec.get('remark'))}" if rec else "账号：未绑定"
-        return "\n".join([
-            "⚡ 雷神加速器", header, "",
-            "1. 我的账号",
-            "2. 刷新状态",
-            "3. 暂停计时",
-            "4. 恢复计时（会消耗时长）",
-            "5. 改备注",
-            "6. 绑定已有账号",
-            "7. 登录",
-            "8. 解绑",
-            "9. 自动暂停开关",
+        lines = ["⚡ 雷神加速器"]
+        if not rec:
+            lines.append("账号：未绑定")
+        else:
+            aid = str(rec.get("account_id") or "")
+            acct: Optional[Dict[str, Any]] = None
+            refresh_error = ""
+            try:
+                data = self.action(aid, "refresh")
+                candidate = data.get("account") if isinstance(data.get("account"), dict) else None
+                if candidate:
+                    acct = candidate
+            except Exception as exc:  # noqa: BLE001
+                refresh_error = str(exc)
+            if not acct:
+                try:
+                    acct = next((item for item in self.accounts()
+                                 if str(item.get("account_id") or "") == aid), None)
+                except Exception:  # noqa: BLE001
+                    acct = None
+            if acct:
+                remark = self._label(acct.get("remark") or rec.get("remark"))
+                auto = acct.get("auto_pause") if isinstance(acct.get("auto_pause"), dict) else {}
+                lines += [
+                    f"账号：{remark}",
+                    f"状态：{self._account_state(acct)}",
+                    f"剩余时长：{str(acct.get('expired_time') or '—')}",
+                    f"自动暂停：{'开' if auto.get('enabled') else '关'}（{auto.get('time') or '02:00'}）",
+                    f"更新时间：{str(acct.get('updated_at') or '—')}",
+                ]
+                if refresh_error:
+                    lines.append("刷新提示：已显示上次缓存状态")
+            else:
+                lines += [
+                    f"账号：{self._label(rec.get('remark'))}",
+                    "状态：刷新失败，请稍后重试",
+                ]
+        if rec:
+            items = [
+                "1. 暂停计时",
+                "2. 恢复计时（会消耗时长）",
+                "3. 改备注",
+                "4. 解绑",
+                "5. 自动暂停开关",
+            ]
+        else:
+            items = [
+                "1. 登录",
+                "2. 绑定已有账号",
+            ]
+        lines += [""] + items + [
             "",
             "回复序号操作，/取消 退出",
-            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神自动 /雷神备注 新备注 /雷神绑定 /雷神登录",
-        ])
+        ]
+        return "\n".join(lines)
 
     # ---- 命令 ----
 
@@ -14541,14 +14581,14 @@ class LeishenBot:
         if head in ("/雷神", "/雷神菜单", "/雷神帮助"):
             return "menu", parts[1:]
         mapping = {
-            "/雷神账号": "account", "/雷神状态": "account",
-            "/雷神刷新": "refresh", "/雷神暂停": "pause", "/雷神恢复": "recover",
+            "/雷神账号": "menu", "/雷神状态": "menu",
+            "/雷神刷新": "menu", "/雷神暂停": "pause", "/雷神恢复": "recover",
             "/雷神备注": "remark", "/雷神绑定": "bind",
             "/雷神登录": "login", "/雷神添加": "login", "/雷神自动": "auto", "/雷神解绑": "unbind",
         }
         if head in mapping:
             return mapping[head], parts[1:]
-        compact = re.fullmatch(r"/雷神([1-8])", head)
+        compact = re.fullmatch(r"/雷神([1-7])", head)
         if compact:
             return "menu", [compact.group(1), *parts[1:]]
         if head.startswith("/雷神"):
@@ -14599,9 +14639,11 @@ class LeishenBot:
         # /雷神 N 与 /雷神N 统一走菜单动作
         if action == "menu" and args:
             first = str(args[0]).strip()
-            numbered = {"1": "account", "2": "refresh", "3": "pause", "4": "recover",
-                        "5": "remark", "6": "bind", "7": "login", "8": "unbind",
-                        "9": "auto"}
+            if self._binding(wxid):
+                numbered = {"1": "pause", "2": "recover", "3": "remark",
+                            "4": "unbind", "5": "auto"}
+            else:
+                numbered = {"1": "login", "2": "bind"}
             if first in numbered:
                 action = numbered[first]
                 args = args[1:]
@@ -14660,18 +14702,22 @@ class LeishenBot:
         text = str(raw or "").strip()
         if view == "main":
             t = text.translate(_DOUYU_FULLWIDTH)
-            if t not in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+            if self._binding(wxid):
+                choices = {"1": "pause", "2": "recover", "3": "remark",
+                           "4": "unbind", "5": "auto"}
+            else:
+                choices = {"1": "login", "2": "bind"}
+            if t not in choices:
                 return False
-            if t == "1":
-                self._send(talker, self._render_account(wxid))
-            elif t in ("2", "3", "4"):
-                self._do_action(ctx, {"2": "refresh", "3": "pause", "4": "recover"}[t])
-            elif t == "5":
+            action = choices[t]
+            if action in ("pause", "recover"):
+                self._do_action(ctx, action)
+            elif action == "remark":
                 state["view"] = "remark"
                 self._store_menu(state, wxid, talker)
                 self._send(talker, "请回复新备注（回复 0 返回菜单）：")
                 return True
-            elif t == "6":
+            elif action == "bind":
                 items = self._bind_available(ctx)
                 if not items:
                     self._send(talker, "暂无可绑定的雷神账号。请先发 /雷神登录 登录雷神账号，或先在雷神管理页添加账号。")
@@ -14680,19 +14726,17 @@ class LeishenBot:
                     self._store_menu(state, wxid, talker)
                     self._cmd_bind(ctx, [])
                 return True
-            elif t == "7":
+            elif action == "login":
                 state["view"] = "login_phone"
                 self._store_menu(state, wxid, talker)
                 self._send(talker, "请回复手机号 [备注]（备注可留空；回复 0 取消）：")
                 return True
-            elif t == "8":
+            elif action == "unbind":
                 self._cmd_unbind(ctx, [])
                 self._clear_menu(wxid, talker)
                 return True
-            elif t == "9":
+            elif action == "auto":
                 self._cmd_auto(ctx, [])
-                self._store_menu(state, wxid, talker)
-                return True
             self._store_menu(state, wxid, talker)
             return True
 
