@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.67"
+    plugin_version = "3.23.68"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14544,6 +14544,7 @@ class LeishenBot:
                 "3. 改备注",
                 "4. 解绑",
                 "5. 自动暂停开关",
+                "6. 修改自动暂停时间",
             ]
         else:
             items = [
@@ -14641,7 +14642,7 @@ class LeishenBot:
             first = str(args[0]).strip()
             if self._binding(wxid):
                 numbered = {"1": "pause", "2": "recover", "3": "remark",
-                            "4": "unbind", "5": "auto"}
+                            "4": "unbind", "5": "auto", "6": "auto_time"}
             else:
                 numbered = {"1": "login", "2": "bind"}
             if first in numbered:
@@ -14682,6 +14683,12 @@ class LeishenBot:
                 self._clear_menu(wxid, talker)
             elif action == "auto":
                 self._cmd_auto(ctx, args)
+            elif action == "auto_time":
+                if not args:
+                    self._store_menu({"view": "auto_time"}, wxid, talker)
+                    self._send(talker, "请回复自动暂停时间 HH:MM（例如 03:00；回复 0 返回菜单）：")
+                else:
+                    self._cmd_auto(ctx, args)
         except _LeishenError as exc:
             logger.warning(f"[Leishen] 命令失败：{exc!r}")
             self._send(talker, f"雷神操作失败：{exc.message}")
@@ -14704,7 +14711,7 @@ class LeishenBot:
             t = text.translate(_DOUYU_FULLWIDTH)
             if self._binding(wxid):
                 choices = {"1": "pause", "2": "recover", "3": "remark",
-                           "4": "unbind", "5": "auto"}
+                           "4": "unbind", "5": "auto", "6": "auto_time"}
             else:
                 choices = {"1": "login", "2": "bind"}
             if t not in choices:
@@ -14737,6 +14744,26 @@ class LeishenBot:
                 return True
             elif action == "auto":
                 self._cmd_auto(ctx, [])
+            elif action == "auto_time":
+                state["view"] = "auto_time"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, "请回复自动暂停时间 HH:MM（例如 03:00；回复 0 返回菜单）：")
+                return True
+            self._store_menu(state, wxid, talker)
+            return True
+
+        if view == "auto_time":
+            if text == "0":
+                state["view"] = "main"
+                self._store_menu(state, wxid, talker)
+                self._send(talker, self._menu_text(wxid))
+                return True
+            value = text.translate(_DOUYU_FULLWIDTH)
+            if not re.fullmatch(r"\d{1,2}:\d{2}", value):
+                self._send(talker, "时间格式应为 HH:MM，例如 03:00；回复 0 返回菜单。")
+                return True
+            self._cmd_auto(ctx, [value])
+            state["view"] = "main"
             self._store_menu(state, wxid, talker)
             return True
 

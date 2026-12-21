@@ -224,3 +224,12 @@ def test_leishen_auto_pause_toggle_and_time():
     bot.handle_command(_payload("/雷神自动 关 03:15"), "/雷神自动 关 03:15")
     assert "自动暂停：已关闭" in _last(plugin) and "03:15" in _last(plugin)
     assert bot._accounts_ref[0]["auto_pause"]["time"] == "03:15"
+    # 菜单 6：只改时间，保留关闭状态
+    bot.handle_command(_payload("/雷神"), "/雷神")
+    assert "6. 修改自动暂停时间" in _last(plugin)
+    bot.handle_command(_payload("6"), "6")
+    assert "自动暂停时间" in _last(plugin)
+    bot.handle_command(_payload("04:20"), "04:20")
+    assert "04:20" in _last(plugin)
+    assert bot._accounts_ref[0]["auto_pause"]["time"] == "04:20"
+    assert bot._accounts_ref[0]["auto_pause"]["enabled"] is False
