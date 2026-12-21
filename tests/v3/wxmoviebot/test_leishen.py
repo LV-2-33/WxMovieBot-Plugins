@@ -122,7 +122,7 @@ def test_leishen_login_image_captcha_sms_and_only_owner_can_continue():
     def login_start(phone, remark=""):
         captured["phone"] = phone
         captured["remark"] = remark
-        return {"session_id": "sid-1", "image_path": "/api/integration/login/captcha/sid-1.png"}
+        return {"session_id": "sid-1", "sent": True}
 
     def login_captcha(session_id, code):
         captured["captcha"] = (session_id, code)
@@ -144,27 +144,24 @@ def test_leishen_login_image_captcha_sms_and_only_owner_can_continue():
     bot.handle_command(_payload("13800138000 新号备注", wxid="wxid_a",
                                 talker="123@chatroom", sender="wxid_a"),
                        "13800138000 新号备注")
-    assert plugin.images and plugin.images[-1][1].endswith("/api/integration/login/captcha/sid-1.png")
-    assert "图形验证码" in _last(plugin)
+    assert "后台已完成极验并发送短信" in _last(plugin) and "短信验证码" in _last(plugin)
+    assert not plugin.images
     assert "13800138000" not in _last(plugin)
 
-    # 另一个群成员输入验证码，不应被这个登录会话消费，也不应收到回复
+    # 另一个群成员输入短信验证码，不应被这个登录会话消费，也不应收到回复
     before = len(plugin.replies)
-    handled = bot.handle_command(_payload("1234", wxid="wxid_b", talker="123@chatroom",
-                                          sender="wxid_b"), "1234")
+    handled = bot.handle_command(_payload("5678", wxid="wxid_b", talker="123@chatroom",
+                                          sender="wxid_b"), "5678")
     assert handled is False
     assert len(plugin.replies) == before
-    assert "captcha" not in captured
+    assert "sms" not in captured
 
-    # 发起人继续输入图形验证码，再输入短信验证码
-    bot.handle_command(_payload("1234", wxid="wxid_a", talker="123@chatroom",
-                                sender="wxid_a"), "1234")
-    assert "图形验证码已通过" in _last(plugin) and "短信已发送" in _last(plugin)
+    # 发起人输入短信验证码
     bot.handle_command(_payload("5678", wxid="wxid_a", talker="123@chatroom",
                                 sender="wxid_a"), "5678")
     assert "已登录并绑定雷神账号：新号备注" in _last(plugin)
     assert captured == {"phone": "13800138000", "remark": "新号备注",
-                        "captcha": ("sid-1", "1234"), "sms": ("sid-1", "5678")}
+                        "sms": ("sid-1", "5678")}
     assert bot._binding("wxid_a")["remark"] == "新号备注"
     assert "13800138000" not in _last(plugin)
 

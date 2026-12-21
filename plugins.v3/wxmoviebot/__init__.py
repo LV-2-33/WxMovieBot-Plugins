@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.64"
+    plugin_version = "3.23.65"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14840,21 +14840,12 @@ class LeishenBot:
         except _LeishenError as exc:
             raise _LeishenError(str(exc.message).replace(phone, "该账号")) from exc
         sid = str(data.get("session_id") or "").strip()
-        image_path = str(data.get("image_path") or "").strip()
-        if not sid or not image_path:
-            raise _LeishenError("登录服务未返回图形验证码")
-        state = {"view": "login_captcha", "login_sid": sid,
+        if not sid:
+            raise _LeishenError("登录服务未返回登录会话")
+        state = {"view": "login_sms", "login_sid": sid,
                  "login_remark": remark}
         self._store_menu(state, ctx["wxid"], talker)
-        image_url = image_path if image_path.startswith("http") else self._url() + image_path
-        try:
-            self.plugin.enqueue_image_for_wechat(talker, image_url)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[Leishen] 发送图形验证码图片失败：{exc!r}")
-            self._send(talker, "图形验证码图片发送失败，请重新发 /雷神登录。")
-            self._clear_menu(ctx["wxid"], talker)
-            return
-        self._send(talker, "请输入图片中的图形验证码（回复 0 取消）：")
+        self._send(talker, "✅ 后台已完成极验并发送短信，请输入短信验证码（回复 0 取消）：")
 
     def _confirm_login_captcha(self, ctx: Dict[str, Any], state: Dict[str, Any], code: str) -> None:
         sid = str(state.get("login_sid") or "")
