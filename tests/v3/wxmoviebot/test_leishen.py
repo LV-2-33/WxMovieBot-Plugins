@@ -198,3 +198,29 @@ def test_leishen_menu_numbers_work_without_repeating_prefix():
     bot._store_menu({"view": "remark"}, "wxid_a", "wxid_a")
     bot.handle_command(_payload("0"), "0")
     assert "1. 我的账号" in _last(plugin)
+
+
+def test_leishen_auto_pause_toggle_and_time():
+    bot, plugin = _make_bot()
+    bot.handle_command(_payload("/雷神绑定 1 主号"), "/雷神绑定 1 主号")
+
+    def set_auto(account_id, enabled=None, time_text=""):
+        for item in bot._accounts_ref:
+            if item["account_id"] == account_id:
+                auto = item.setdefault("auto_pause", {"enabled": False, "time": "02:00"})
+                if enabled is not None:
+                    auto["enabled"] = bool(enabled)
+                if time_text:
+                    auto["time"] = time_text
+                return {"account": copy.deepcopy(item)}
+        raise AssertionError("account missing")
+
+    bot.set_auto = set_auto
+    bot.handle_command(_payload("/雷神"), "/雷神")
+    assert "9. 自动暂停开关" in _last(plugin)
+    bot.handle_command(_payload("9"), "9")
+    assert "自动暂停：已开启" in _last(plugin)
+    assert bot._accounts_ref[0]["auto_pause"]["enabled"] is True
+    bot.handle_command(_payload("/雷神自动 关 03:15"), "/雷神自动 关 03:15")
+    assert "自动暂停：已关闭" in _last(plugin) and "03:15" in _last(plugin)
+    assert bot._accounts_ref[0]["auto_pause"]["time"] == "03:15"

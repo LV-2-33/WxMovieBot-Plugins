@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.65"
+    plugin_version = "3.23.66"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14368,6 +14368,17 @@ class LeishenBot:
             "POST", f"/api/integration/accounts/{quoted}/remark",
             body={"remark": str(remark or "")[:40]})
 
+    def set_auto(self, account_id: str, enabled: Optional[bool] = None,
+                 time_text: str = "") -> Dict[str, Any]:
+        quoted = urllib.parse.quote(str(account_id or ""), safe="")
+        body: Dict[str, Any] = {}
+        if enabled is not None:
+            body["enabled"] = bool(enabled)
+        if time_text:
+            body["time"] = str(time_text)
+        return self._request(
+            "POST", f"/api/integration/accounts/{quoted}/auto", body=body, timeout=30)
+
     def login_start(self, phone: str, remark: str = "") -> Dict[str, Any]:
         return self._request(
             "POST", "/api/integration/login/start",
@@ -14499,9 +14510,10 @@ class LeishenBot:
             "6. 绑定已有账号",
             "7. 登录",
             "8. 解绑",
+            "9. 自动暂停开关",
             "",
             "回复序号操作，/取消 退出",
-            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神备注 新备注 /雷神绑定 /雷神登录",
+            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神自动 /雷神备注 新备注 /雷神绑定 /雷神登录",
         ])
 
     # ---- 命令 ----
@@ -14532,7 +14544,7 @@ class LeishenBot:
             "/雷神账号": "account", "/雷神状态": "account",
             "/雷神刷新": "refresh", "/雷神暂停": "pause", "/雷神恢复": "recover",
             "/雷神备注": "remark", "/雷神绑定": "bind",
-            "/雷神登录": "login", "/雷神添加": "login", "/雷神解绑": "unbind",
+            "/雷神登录": "login", "/雷神添加": "login", "/雷神自动": "auto", "/雷神解绑": "unbind",
         }
         if head in mapping:
             return mapping[head], parts[1:]
@@ -14588,7 +14600,8 @@ class LeishenBot:
         if action == "menu" and args:
             first = str(args[0]).strip()
             numbered = {"1": "account", "2": "refresh", "3": "pause", "4": "recover",
-                        "5": "remark", "6": "bind", "7": "login", "8": "unbind"}
+                        "5": "remark", "6": "bind", "7": "login", "8": "unbind",
+                        "9": "auto"}
             if first in numbered:
                 action = numbered[first]
                 args = args[1:]
@@ -14625,6 +14638,8 @@ class LeishenBot:
             elif action == "unbind":
                 self._cmd_unbind(ctx, args)
                 self._clear_menu(wxid, talker)
+            elif action == "auto":
+                self._cmd_auto(ctx, args)
         except _LeishenError as exc:
             logger.warning(f"[Leishen] 命令失败：{exc!r}")
             self._send(talker, f"雷神操作失败：{exc.message}")
@@ -14645,7 +14660,7 @@ class LeishenBot:
         text = str(raw or "").strip()
         if view == "main":
             t = text.translate(_DOUYU_FULLWIDTH)
-            if t not in {"1", "2", "3", "4", "5", "6", "7", "8"}:
+            if t not in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
                 return False
             if t == "1":
                 self._send(talker, self._render_account(wxid))
@@ -14673,6 +14688,10 @@ class LeishenBot:
             elif t == "8":
                 self._cmd_unbind(ctx, [])
                 self._clear_menu(wxid, talker)
+                return True
+            elif t == "9":
+                self._cmd_auto(ctx, [])
+                self._store_menu(state, wxid, talker)
                 return True
             self._store_menu(state, wxid, talker)
             return True
@@ -14879,6 +14898,54 @@ class LeishenBot:
         self._bind(ctx["wxid"], ctx["talker"], acct, remark)
         self._clear_menu(ctx["wxid"], ctx["talker"])
         self._send(ctx["talker"], f"✅ 已登录并绑定雷神账号：{self._label(remark)}")
+
+    def _cmd_auto(self, ctx: Dict[str, Any], args: List[str]) -> None:
+        talker = ctx["talker"]
+        rec = self._binding(ctx["wxid"])
+        if not rec:
+            self._send(talker, "还没有绑定雷神账号，请先发 /雷神登录。")
+            return
+        aid = str(rec.get("account_id") or "")
+        acct = {}
+        try:
+            acct = next((item for item in self.accounts()
+                         if str(item.get("account_id") or "") == aid), {}) or {}
+        except _LeishenError as exc:
+            self._send(talker, f"读取雷神账号失败：{exc.message}")
+            return
+        auto = acct.get("auto_pause") if isinstance(acct.get("auto_pause"), dict) else {}
+        current_enabled = bool(auto.get("enabled"))
+        time_text = str(auto.get("time") or "02:00")
+        want_enabled: Optional[bool] = None
+        set_time = ""
+        if args:
+            for arg in args:
+                value = str(arg or "").strip().translate(_DOUYU_FULLWIDTH)
+                if value in ("开", "开启", "on", "ON", "1"):
+                    want_enabled = True
+                elif value in ("关", "关闭", "off", "OFF", "0"):
+                    want_enabled = False
+                elif re.fullmatch(r"\d{1,2}:\d{2}", value):
+                    set_time = value
+                else:
+                    self._send(talker, "用法：/雷神自动 [开|关] [HH:MM]")
+                    return
+            if want_enabled is None and not set_time:
+                want_enabled = not current_enabled
+        else:
+            want_enabled = not current_enabled
+        data = self.set_auto(aid, want_enabled, set_time)
+        changed = data.get("account") if isinstance(data.get("account"), dict) else {}
+        new_auto = changed.get("auto_pause") if isinstance(changed.get("auto_pause"), dict) else {}
+        final_enabled = bool(new_auto.get("enabled")) if new_auto else bool(want_enabled if want_enabled is not None else current_enabled)
+        final_time = str(new_auto.get("time") or set_time or time_text)
+        lines = [
+            f"自动暂停：{'已开启' if final_enabled else '已关闭'}",
+            f"时间：{final_time}",
+        ]
+        if changed.get("next_run"):
+            lines.append(f"下次：{changed.get('next_run')}")
+        self._send(talker, "\n".join(lines))
 
     def _cmd_unbind(self, ctx: Dict[str, Any], args: List[str]) -> None:
         talker = ctx["talker"]
