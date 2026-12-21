@@ -2928,7 +2928,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.63"
+    plugin_version = "3.23.64"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -14256,6 +14256,8 @@ class LeishenBot:
         key = (str(wxid or ""), str(talker or ""))
         now = time.time()
         state["expires"] = now + self._MENU_TTL
+        state["owner_wxid"] = str(wxid or "")
+        state["owner_talker"] = str(talker or "")
         with self._menu_lock:
             if len(self._menus) > 500:
                 for k, v in list(self._menus.items()):
@@ -14366,11 +14368,23 @@ class LeishenBot:
             "POST", f"/api/integration/accounts/{quoted}/remark",
             body={"remark": str(remark or "")[:40]})
 
-    def add_account(self, phone: str, smscode: str, remark: str) -> Dict[str, Any]:
+    def login_start(self, phone: str, remark: str = "") -> Dict[str, Any]:
         return self._request(
-            "POST", "/api/integration/accounts/add",
-            body={"phone": phone, "smscode": smscode, "remark": str(remark or "")[:40]},
-            timeout=60)
+            "POST", "/api/integration/login/start",
+            body={"phone": phone, "remark": str(remark or "")[:40]},
+            timeout=30)
+
+    def login_captcha(self, session_id: str, code: str) -> Dict[str, Any]:
+        return self._request(
+            "POST", "/api/integration/login/captcha",
+            body={"session_id": session_id, "code": code},
+            timeout=90)
+
+    def login_sms(self, session_id: str, smscode: str) -> Dict[str, Any]:
+        return self._request(
+            "POST", "/api/integration/login/sms",
+            body={"session_id": session_id, "smscode": smscode},
+            timeout=90)
 
     # ---- 绑定表 ----
 
@@ -14449,7 +14463,7 @@ class LeishenBot:
     def _render_account(self, wxid: str, acct_override: Optional[Dict[str, Any]] = None) -> str:
         rec = self._binding(wxid)
         if not rec:
-            return "还没有绑定雷神账号，发 /雷神绑定 选择已有账号，或 /雷神添加 添加账号。"
+            return "还没有绑定雷神账号，发 /雷神绑定 选择已有账号，或 /雷神登录 登录账号。"
         acct = acct_override
         if acct is None:
             try:
@@ -14483,11 +14497,11 @@ class LeishenBot:
             "4. 恢复计时（会消耗时长）",
             "5. 改备注",
             "6. 绑定已有账号",
-            "7. 添加账号",
+            "7. 登录",
             "8. 解绑",
             "",
             "回复序号操作，/取消 退出",
-            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神备注 新备注 /雷神绑定 /雷神添加",
+            "也可直接发：/雷神账号 /雷神暂停 /雷神恢复 /雷神备注 新备注 /雷神绑定 /雷神登录",
         ])
 
     # ---- 命令 ----
@@ -14518,7 +14532,7 @@ class LeishenBot:
             "/雷神账号": "account", "/雷神状态": "account",
             "/雷神刷新": "refresh", "/雷神暂停": "pause", "/雷神恢复": "recover",
             "/雷神备注": "remark", "/雷神绑定": "bind",
-            "/雷神添加": "add", "/雷神解绑": "unbind",
+            "/雷神登录": "login", "/雷神添加": "login", "/雷神解绑": "unbind",
         }
         if head in mapping:
             return mapping[head], parts[1:]
@@ -14574,7 +14588,7 @@ class LeishenBot:
         if action == "menu" and args:
             first = str(args[0]).strip()
             numbered = {"1": "account", "2": "refresh", "3": "pause", "4": "recover",
-                        "5": "remark", "6": "bind", "7": "add", "8": "unbind"}
+                        "5": "remark", "6": "bind", "7": "login", "8": "unbind"}
             if first in numbered:
                 action = numbered[first]
                 args = args[1:]
@@ -14596,18 +14610,18 @@ class LeishenBot:
                 if not args:
                     items = self._bind_available(ctx)
                     if not items:
-                        self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+                        self._send(talker, "暂无可绑定的雷神账号。请先发 /雷神登录 登录雷神账号，或先在雷神管理页添加账号。")
                     else:
                         self._store_menu({"view": "bind_pick"}, wxid, talker)
                         self._cmd_bind(ctx, [])
                 else:
                     self._cmd_bind(ctx, args)
-            elif action == "add":
+            elif action == "login":
                 if not args:
-                    self._store_menu({"view": "add"}, wxid, talker)
-                    self._cmd_add(ctx, [])
+                    self._store_menu({"view": "login_phone"}, wxid, talker)
+                    self._send(talker, "请回复手机号 [备注]（备注可留空；回复 0 取消）：")
                 else:
-                    self._cmd_add(ctx, args)
+                    self._cmd_login(ctx, args)
             elif action == "unbind":
                 self._cmd_unbind(ctx, args)
                 self._clear_menu(wxid, talker)
@@ -14623,6 +14637,11 @@ class LeishenBot:
         view = str(state.get("view") or "main")
         wxid = ctx["wxid"]
         talker = ctx["talker"]
+        # 强制校验菜单归属，防止同群其他人的输入被这个会话错误消费（串台）
+        if str(state.get("owner_wxid") or "") not in ("", str(wxid)):
+            return False
+        if str(state.get("owner_talker") or "") not in ("", str(talker)):
+            return False
         text = str(raw or "").strip()
         if view == "main":
             t = text.translate(_DOUYU_FULLWIDTH)
@@ -14640,16 +14659,16 @@ class LeishenBot:
             elif t == "6":
                 items = self._bind_available(ctx)
                 if not items:
-                    self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+                    self._send(talker, "暂无可绑定的雷神账号。请先发 /雷神登录 登录雷神账号，或先在雷神管理页添加账号。")
                 else:
                     state["view"] = "bind_pick"
                     self._store_menu(state, wxid, talker)
                     self._cmd_bind(ctx, [])
                 return True
             elif t == "7":
-                state["view"] = "add"
+                state["view"] = "login_phone"
                 self._store_menu(state, wxid, talker)
-                self._cmd_add(ctx, [])
+                self._send(talker, "请回复手机号 [备注]（备注可留空；回复 0 取消）：")
                 return True
             elif t == "8":
                 self._cmd_unbind(ctx, [])
@@ -14684,19 +14703,38 @@ class LeishenBot:
             self._send(talker, "请回复序号 [备注]，或 0 返回菜单。")
             return True
 
-        if view == "add":
+        if view == "login_phone":
             if text == "0":
-                state["view"] = "main"
-                self._store_menu(state, wxid, talker)
-                self._send(talker, self._menu_text(wxid))
+                self._clear_menu(wxid, talker)
+                self._send(talker, "已取消雷神登录。")
                 return True
             args = text.split()
-            if len(args) >= 2:
-                self._cmd_add(ctx, args)
-                state["view"] = "main"
-                self._store_menu(state, wxid, talker)
+            if not args:
+                self._send(talker, "请回复手机号 [备注]（备注可留空；回复 0 取消）：")
                 return True
-            self._send(talker, "格式：手机号 验证码 [备注]；或回复 0 返回菜单。")
+            self._cmd_login(ctx, args)
+            return True
+
+        if view == "login_captcha":
+            if text == "0":
+                self._clear_menu(wxid, talker)
+                self._send(talker, "已取消雷神登录。")
+                return True
+            try:
+                self._confirm_login_captcha(ctx, state, text)
+            except _LeishenError as exc:
+                self._send(talker, f"图形验证失败：{exc.message}")
+            return True
+
+        if view == "login_sms":
+            if text == "0":
+                self._clear_menu(wxid, talker)
+                self._send(talker, "已取消雷神登录。")
+                return True
+            try:
+                self._finish_login(ctx, state, text)
+            except _LeishenError as exc:
+                self._send(talker, f"短信登录失败：{exc.message}")
             return True
 
         self._clear_menu(wxid, talker)
@@ -14756,7 +14794,7 @@ class LeishenBot:
             return
         items = self._bind_available(ctx)
         if not items:
-            self._send(talker, "暂无可绑定的雷神账号。请先在雷神管理页添加账号，再回来绑定。")
+            self._send(talker, "暂无可绑定的雷神账号。请先发 /雷神登录 登录雷神账号，或先在雷神管理页添加账号。")
             return
         if not args:
             lines = ["请选择要绑定的雷神账号：", ""]
@@ -14783,42 +14821,73 @@ class LeishenBot:
         self._bind(ctx["wxid"], talker, acct, remark or str(acct.get("remark") or ""))
         self._send(talker, f"✅ 已绑定雷神账号：{self._label(acct.get('remark'))}")
 
-    def _cmd_add(self, ctx: Dict[str, Any], args: List[str]) -> None:
+    def _cmd_login(self, ctx: Dict[str, Any], args: List[str]) -> None:
         talker = ctx["talker"]
         if self._binding(ctx["wxid"]):
-            self._send(talker, "当前微信已绑定雷神账号，如需增加请先 /雷神解绑；一个微信只绑定一个雷神账号。")
+            self._send(talker, "当前微信已绑定雷神账号，如需换号请先 /雷神解绑；一个微信只绑定一个雷神账号。")
             return
-        if len(args) < 2:
-            self._send(talker, "\n".join([
-                "添加雷神账号需要短信验证码。",
-                "请先在雷神管理页完成图形验证并发送短信验证码，然后发送：",
-                "/雷神添加 手机号 验证码 [备注]",
-                "备注可留空，绑定后也能用 /雷神备注 修改。",
-            ]))
+        if len(args) < 1:
+            self._store_menu({"view": "login_phone"}, ctx["wxid"], talker)
+            self._send(talker, "请回复手机号 [备注]（备注可留空；回复 0 取消）：")
             return
-        phone, smscode = str(args[0]), str(args[1])
-        remark = " ".join(str(a) for a in args[2:]).strip()[:40]
+        phone = str(args[0] or "").strip()
+        remark = " ".join(str(a) for a in args[1:]).strip()[:40]
+        if not re.fullmatch(r"1\d{10}", phone):
+            self._send(talker, "手机号格式错误，请重新输入 11 位手机号（回复 0 取消）：")
+            return
         try:
-            data = self.add_account(phone, smscode, remark)
+            data = self.login_start(phone, remark)
         except _LeishenError as exc:
-            raise _LeishenError(exc.message.replace(phone, "该账号")) from exc
+            raise _LeishenError(str(exc.message).replace(phone, "该账号")) from exc
+        sid = str(data.get("session_id") or "").strip()
+        image_path = str(data.get("image_path") or "").strip()
+        if not sid or not image_path:
+            raise _LeishenError("登录服务未返回图形验证码")
+        state = {"view": "login_captcha", "login_sid": sid,
+                 "login_remark": remark}
+        self._store_menu(state, ctx["wxid"], talker)
+        image_url = image_path if image_path.startswith("http") else self._url() + image_path
+        try:
+            self.plugin.enqueue_image_for_wechat(talker, image_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[Leishen] 发送图形验证码图片失败：{exc!r}")
+            self._send(talker, "图形验证码图片发送失败，请重新发 /雷神登录。")
+            self._clear_menu(ctx["wxid"], talker)
+            return
+        self._send(talker, "请输入图片中的图形验证码（回复 0 取消）：")
+
+    def _confirm_login_captcha(self, ctx: Dict[str, Any], state: Dict[str, Any], code: str) -> None:
+        sid = str(state.get("login_sid") or "")
+        if not sid:
+            raise _LeishenError("登录会话已失效，请重新发 /雷神登录")
+        self.login_captcha(sid, str(code or "").strip())
+        state["view"] = "login_sms"
+        self._store_menu(state, ctx["wxid"], ctx["talker"])
+        self._send(ctx["talker"], "✅ 图形验证码已通过，短信已发送，请输入短信验证码（回复 0 取消）：")
+
+    def _finish_login(self, ctx: Dict[str, Any], state: Dict[str, Any], smscode: str) -> None:
+        sid = str(state.get("login_sid") or "")
+        if not sid:
+            raise _LeishenError("登录会话已失效，请重新发 /雷神登录")
+        data = self.login_sms(sid, str(smscode or "").strip())
         acct = data.get("account") if isinstance(data.get("account"), dict) else {}
         aid = str(acct.get("account_id") or "")
         if not aid:
-            raise _LeishenError("雷神服务未返回账号信息")
+            raise _LeishenError("登录失败：未返回雷神账号")
         owner = self._bound_owner(aid)
-        if owner:
+        if owner and owner != ctx["wxid"]:
             raise _LeishenError("该雷神账号已被其他微信绑定")
-        final_remark = remark or str(acct.get("remark") or "").strip() or "雷神账号"
+        remark = str(state.get("login_remark") or acct.get("remark") or "").strip()[:40] or "雷神账号"
         if not acct.get("remark"):
             try:
-                updated = self.set_remark(aid, final_remark)
+                updated = self.set_remark(aid, remark)
                 if isinstance(updated.get("account"), dict):
                     acct.update(updated["account"])
             except _LeishenError:
                 pass
-        self._bind(ctx["wxid"], talker, acct, final_remark)
-        self._send(talker, f"✅ 已添加并绑定雷神账号：{self._label(final_remark)}")
+        self._bind(ctx["wxid"], ctx["talker"], acct, remark)
+        self._clear_menu(ctx["wxid"], ctx["talker"])
+        self._send(ctx["talker"], f"✅ 已登录并绑定雷神账号：{self._label(remark)}")
 
     def _cmd_unbind(self, ctx: Dict[str, Any], args: List[str]) -> None:
         talker = ctx["talker"]

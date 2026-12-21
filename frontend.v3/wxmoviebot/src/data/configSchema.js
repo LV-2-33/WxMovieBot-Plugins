@@ -983,7 +983,7 @@ export const fields = {
   },
   "leishen_enabled": {
     "type": "switch",
-    "label": "启用雷神加速器命令（/雷神 /雷神绑定 /雷神添加 /雷神备注）"
+    "label": "启用雷神加速器命令（/雷神 /雷神绑定 /雷神登录 /雷神备注）"
   },
   "leishen_url": {
     "type": "text",

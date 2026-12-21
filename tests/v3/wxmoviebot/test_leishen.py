@@ -14,6 +14,7 @@ class FakePlugin:
     def __init__(self):
         self.data = {}
         self.replies = []
+        self.images = []
 
     def get_data(self, key):
         return copy.deepcopy(self.data.get(key))
@@ -23,6 +24,9 @@ class FakePlugin:
 
     def enqueue_for_wechat(self, talker, text):
         self.replies.append((talker, text))
+
+    def enqueue_image_for_wechat(self, talker, image):
+        self.images.append((talker, image))
 
     def is_admin_talker(self, talker, sender):
         return sender == "wxid_admin" or talker == "wxid_admin"
@@ -111,23 +115,58 @@ def test_leishen_binding_cannot_steal_account_owned_by_other_wxid():
         assert "已被其他微信绑定" in str(exc)
 
 
-def test_leishen_add_shows_only_remark_and_never_echoes_phone():
+def test_leishen_login_image_captcha_sms_and_only_owner_can_continue():
     bot, plugin = _make_bot()
     captured = {}
 
-    def add_account(phone, smscode, remark):
-        captured.update(phone=phone, smscode=smscode, remark=remark)
-        return {"account": {"account_id": "ls_new", "remark": remark, "pause_status": 1,
+    def login_start(phone, remark=""):
+        captured["phone"] = phone
+        captured["remark"] = remark
+        return {"session_id": "sid-1", "image_path": "/api/integration/login/captcha/sid-1.png"}
+
+    def login_captcha(session_id, code):
+        captured["captcha"] = (session_id, code)
+        return {"sent": True}
+
+    def login_sms(session_id, smscode):
+        captured["sms"] = (session_id, smscode)
+        return {"account": {"account_id": "ls_new", "remark": "新号备注", "pause_status": 1,
                             "expired_time": "10小时"}}
 
-    bot.add_account = add_account
-    bot.handle_command(_payload("/雷神添加 13800138000 1234 新号备注"),
-                       "/雷神添加 13800138000 1234 新号备注")
-    reply = _last(plugin)
-    assert "已添加并绑定雷神账号：新号备注" in reply
-    assert "13800138000" not in reply
-    assert captured == {"phone": "13800138000", "smscode": "1234", "remark": "新号备注"}
+    bot.login_start = login_start
+    bot.login_captcha = login_captcha
+    bot.login_sms = login_sms
+
+    # /雷神登录 只对发起人建立会话
+    bot.handle_command(_payload("/雷神登录", wxid="wxid_a", talker="123@chatroom",
+                                sender="wxid_a"), "/雷神登录")
+    assert "手机号" in _last(plugin)
+    bot.handle_command(_payload("13800138000 新号备注", wxid="wxid_a",
+                                talker="123@chatroom", sender="wxid_a"),
+                       "13800138000 新号备注")
+    assert plugin.images and plugin.images[-1][1].endswith("/api/integration/login/captcha/sid-1.png")
+    assert "图形验证码" in _last(plugin)
+    assert "13800138000" not in _last(plugin)
+
+    # 另一个群成员输入验证码，不应被这个登录会话消费，也不应收到回复
+    before = len(plugin.replies)
+    handled = bot.handle_command(_payload("1234", wxid="wxid_b", talker="123@chatroom",
+                                          sender="wxid_b"), "1234")
+    assert handled is False
+    assert len(plugin.replies) == before
+    assert "captcha" not in captured
+
+    # 发起人继续输入图形验证码，再输入短信验证码
+    bot.handle_command(_payload("1234", wxid="wxid_a", talker="123@chatroom",
+                                sender="wxid_a"), "1234")
+    assert "图形验证码已通过" in _last(plugin) and "短信已发送" in _last(plugin)
+    bot.handle_command(_payload("5678", wxid="wxid_a", talker="123@chatroom",
+                                sender="wxid_a"), "5678")
+    assert "已登录并绑定雷神账号：新号备注" in _last(plugin)
+    assert captured == {"phone": "13800138000", "remark": "新号备注",
+                        "captcha": ("sid-1", "1234"), "sms": ("sid-1", "5678")}
     assert bot._binding("wxid_a")["remark"] == "新号备注"
+    assert "13800138000" not in _last(plugin)
 
 
 def test_leishen_group_menu_isolated_by_sender():
