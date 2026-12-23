@@ -1279,13 +1279,14 @@ class WxBridgeModule(_ModuleBase):
             return None
 
         # 手动用机器人微信账号发的私聊消息：不按普通用户消息处理，
-        # 只允许上面的分享链接解析；群聊则继续按 @/引用 门槛处理。
+        # 只允许上面的分享链接解析和 / 开头的命令；群聊则继续按 @/引用 门槛处理。
         _manual_self = str(payload.get("isSelf") or "0").strip().lower() in ("1", "true") \
             or bool(flags.get("selfSent"))
         _is_group = bool(payload.get("isGroup")) or str(talker or "").endswith("@chatroom")
-        if _manual_self and not flags.get("botEcho") and not _is_group:
+        _is_slash_command = str(content or "").lstrip().replace("／", "/").startswith("/")
+        if _manual_self and not flags.get("botEcho") and not _is_group and not _is_slash_command:
             logger.info(
-                f"机器人账号手动发出的私聊消息，忽略：talker={talker} "
+                f"机器人账号手动发出的私聊普通消息，忽略：talker={talker} "
                 f"content={content[:40]!r}"
             )
             return None
@@ -2942,7 +2943,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.70"
+    plugin_version = "3.23.71"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
