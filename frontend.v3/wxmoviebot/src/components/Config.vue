@@ -179,7 +179,7 @@
       </div>
 
       <footer class="p115-window-footer p115-config-footer">
-        <div class="d-flex align-center gap-2 text-caption">
+        <div class="d-flex align-center gap-2 text-caption p115-config-footer-info">
           <span v-if="isDirty" class="p115-badge p115-badge--amber"><span class="p115-badge-dot" />{{ dirtyCount }} 项已修改</span>
           <span v-else class="p115-badge p115-badge--blue"><span class="p115-badge-dot" />配置已同步</span>
           <span class="p115-config-footer-hint">保存后自动重载并同步参数</span>
@@ -721,8 +721,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 @media (max-width: 599px) {
   .p115-config-footer {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
+  }
+
+  .p115-config-footer-info {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+    flex-wrap: nowrap;
   }
 
   .p115-config-footer > .p115-btn,
@@ -732,6 +740,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   }
 
   .p115-config-actions {
+    flex: 1 1 100%;
+    width: 100%;
+    justify-content: flex-end;
     flex-wrap: nowrap;
     gap: 6px;
   }
@@ -745,7 +756,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   max-width: 100%;
 }
 
-.p115-config-footer-hint { color: var(--p115-text-tertiary); }
+.p115-config-footer-info { min-width: 0; }
+.p115-config-footer-hint {
+  color: var(--p115-text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .p115-search-results { max-height: 50vh; overflow: auto; }
 .p115-search-hit { width: 100%; }
 .p115-settings-section .p115-bezel-core { overflow: visible; }
