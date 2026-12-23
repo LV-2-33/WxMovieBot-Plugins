@@ -976,7 +976,7 @@ _RE_WECHAT_TALKER = re.compile(
 # 微信桥（WxBridge）契约
 _MAX_BRIDGE_CMDS = 50
 # 长轮询：默认 hold 25 秒，最长 30；每 0.2 秒醒一次看版本，每 0.5 秒从存储重读一次（跨 worker 一致）
-_POLL_WAIT_DEFAULT = 25
+_POLL_WAIT_DEFAULT = 5
 _POLL_WAIT_MAX = 30
 _POLL_TICK = 0.2
 _POLL_DISK_EVERY = 1.0
@@ -1257,6 +1257,17 @@ class WxBridgeModule(_ModuleBase):
         # 勾了「入站忽略」对应项才丢；细节见 ingress_reason()。
         flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
 
+        # ---- 模块白名单/反选：在分享解析和文件回执之前执行，
+        # 避免“白名单外”会话仍触发这两种前置处理。
+        if plugin.bridge_unlisted_blocked(flags):
+            plugin.note_ingress_skip("unlisted")
+            logger.info(
+                f"模块白名单未放行，忽略：talker={talker} "
+                f"type={payload.get('type')} isSelf={payload.get('isSelf')} "
+                f"content={content[:40]!r}"
+            )
+            return None
+
         # ---- 收到文件（appmsg <type>6</type>）：回执一句，让用户能引用它下发转发任务
         if (not payload.get("isSelf")) and not str(content or "").lstrip().startswith("/"):
             _finfo = _appmsg_file_info(content)
@@ -1386,11 +1397,13 @@ class WxBridgeModule(_ModuleBase):
         is_admin = plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
         if plugin.is_admin_intent(content) and not is_admin:
             plugin._admin_blocked += 1
-            self._reply(talker, plugin._admin_block_reply)
+            if plugin.admin_block_reply_enabled():
+                self._reply(talker, plugin._admin_block_reply)
             return None
         if not is_admin and plugin.member_command_blocked(content):
             plugin._admin_blocked += 1
-            self._reply(talker, plugin._admin_block_reply)
+            if plugin.admin_block_reply_enabled():
+                self._reply(talker, plugin._admin_block_reply)
             return None
 
         # ---- 管理员：清空所有记忆（MP 侧会话 + 插件缓存）
@@ -1438,7 +1451,8 @@ class WxBridgeModule(_ModuleBase):
             if (plugin.is_admin_intent(content) or plugin.member_command_blocked(content)) \
                     and not plugin.is_admin_talker(talker, str(payload.get("sender") or "")):
                 plugin._admin_blocked += 1
-                self._reply(talker, plugin._admin_block_reply)
+                if plugin.admin_block_reply_enabled():
+                    self._reply(talker, plugin._admin_block_reply)
                 return None
             _is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
             logger.info(f"WxBridge 入站命令 {content!r} -> MoviePilot")
@@ -2943,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.87"
+    plugin_version = "3.23.88"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3004,6 +3018,15 @@ class WxMovieBot(_PluginBase):
     # 通知落点
     _notify_enabled: bool = False
     _notify_talkers: List[str] = ["filehelper"]
+    _notify_talkers_exclude: bool = False
+    _admin_talkers_exclude: bool = False
+    _ignore_wxids_exclude: bool = False
+    _share_parse_groups_exclude: bool = False
+    _bridge_whitelist: str = ""
+    _bridge_whitelist_exclude: bool = False
+    _qqfarm_group_exclude: bool = False
+    _douyu_command_targets_exclude: bool = False
+    _leishen_command_targets_exclude: bool = False
     # 允许推到微信的通知类型（枚举名，空 = 全部）
     _notify_types: List[str] = []
     # 管理员专属：走单独 AI 通道（"" = 与普通相同；openai / web）
@@ -3015,6 +3038,7 @@ class WxMovieBot(_PluginBase):
     _last_quote: Dict[str, Dict[str, Any]] = {}
     # 收到的文件（管理员发文件 → 回执「收到《名》文件」→ 用户引用回执下发转发任务）
     _received_files: Dict[str, Dict[str, Any]] = {}
+    _file_receipt_reply: bool = True
     _active_quoted_file: Dict[str, str] = {}
     _active_quoted_file_xml: Dict[str, str] = {}
     _active_quoted_msg_xml: Dict[str, str] = {}
@@ -3167,12 +3191,17 @@ class WxMovieBot(_PluginBase):
         self._notify_talkers = valid_targets if valid_targets else (
             ["filehelper"] if not raw_targets else []
         )
+        self._notify_talkers_exclude = self._as_bool(cfg.get("notify_talker_exclude"), False)
         self._notify_types = self._as_types(cfg.get("notify_types"))
         # 管理员专属 AI 通道 / 管理员单独通知
         _aac = str(cfg.get("admin_ai_channel") or "").strip().lower()
         self._admin_ai_channel = _aac if _aac in ("openai", "web") else ""
         self._admin_notify_enabled = self._as_bool(cfg.get("admin_notify_enabled"), False)
         self._admin_notify_types = self._as_types(cfg.get("admin_notify_types"))
+        # 模块白名单（兼容字段）；排除模式由服务端反转 unlisted 标志
+        self._bridge_whitelist = str(cfg.get("bridge_whitelist") or "").strip()
+        self._bridge_whitelist_exclude = self._as_bool(
+            cfg.get("bridge_whitelist_exclude"), False)
         # 分享口令解析：抖音 / B站 分享链接 → 标题 + 视频
         self._room_names = {}
         self._share_parse = self._as_bool(cfg.get("share_parse"), True)
@@ -3180,6 +3209,8 @@ class WxMovieBot(_PluginBase):
         self._share_quote = self._as_bool(cfg.get("share_quote"), True)
         self._share_parse_groups = [t for t in self._as_types(cfg.get("share_parse_groups"))
                                     if _RE_WECHAT_TALKER.match(t)]
+        self._share_parse_groups_exclude = self._as_bool(
+            cfg.get("share_parse_groups_exclude"), False)
         self._share_seen = {}
         self._media_reports = {}
         self._notify_strip_link = self._as_bool(cfg.get("notify_strip_link"), True)
@@ -3220,12 +3251,15 @@ class WxMovieBot(_PluginBase):
         self._admin_block_reply = str(
             cfg.get("admin_block_reply") or "这个操作需要管理员在 MoviePilot 网页端执行。"
         )
+        self._admin_block_reply_enabled = self._as_bool(
+            cfg.get("admin_block_reply_enabled"), True)
         self._admin_blocked = 0
         self._last_answer_at: Dict[str, float] = {}
         self._admin_talkers = [
             x.strip() for x in str(cfg.get("admin_talkers") or "").replace("，", ",").split(",")
             if x.strip()
         ]
+        self._admin_talkers_exclude = self._as_bool(cfg.get("admin_talkers_exclude"), False)
         # 忽略名单：配置项 ignore_wxids（逗号/换行/空格分隔）+ 群命令保存的运行时名单
         def _parse_ignore(raw: Any) -> List[str]:
             if isinstance(raw, (list, tuple, set)):
@@ -3242,6 +3276,7 @@ class WxMovieBot(_PluginBase):
         _ig_saved_raw = self.get_data("ignore_wxids")
         _ig_saved = _parse_ignore(_ig_saved_raw) if _ig_saved_raw is not None else []
         self._ignore_wxids = set(_ig_cfg) | set(_ig_saved)
+        self._ignore_wxids_exclude = self._as_bool(cfg.get("ignore_wxids_exclude"), False)
         _ign = self.get_data("ignore_names")
         self._ignore_names = dict(_ign) if isinstance(_ign, dict) else {}
         logger.info(f"{self.plugin_name} 忽略名单：{sorted(self._ignore_wxids)}")
@@ -3343,6 +3378,7 @@ class WxMovieBot(_PluginBase):
             or ""
         )
         self._fixed_voice_rules = self._parse_fixed_rules(self._fixed_voice_replies_raw)
+        self._file_receipt_reply = self._as_bool(cfg.get("file_receipt_reply"), True)
         self._fixed_voice_last = ""
         try:
             _gc = cfg.get("group_cooldown")
@@ -3431,6 +3467,7 @@ class WxMovieBot(_PluginBase):
         self._qqfarm_admin_username = str(cfg.get("qqfarm_admin_username") or "").strip()
         self._qqfarm_admin_password = str(cfg.get("qqfarm_admin_password") or "")
         self._qqfarm_group = str(cfg.get("qqfarm_group") or "").strip()
+        self._qqfarm_group_exclude = self._as_bool(cfg.get("qqfarm_group_exclude"), False)
         old_qf = getattr(self, "_qqfarm", None)
         if old_qf is not None:
             try:
@@ -3449,6 +3486,8 @@ class WxMovieBot(_PluginBase):
             cfg.get("douyu_url") or "http://192.168.10.2:51417").strip().rstrip("/")
         self._douyu_integration_token = str(cfg.get("douyu_integration_token") or "").strip()
         self._douyu_command_targets = str(cfg.get("douyu_command_targets") or "").strip()
+        self._douyu_command_targets_exclude = self._as_bool(
+            cfg.get("douyu_command_targets_exclude"), False)
         old_douyu = getattr(self, "_douyu", None)
         if old_douyu is not None:
             try:
@@ -3466,6 +3505,8 @@ class WxMovieBot(_PluginBase):
         self._leishen_url = str(cfg.get("leishen_url") or "http://192.168.10.2:19089").strip().rstrip("/")
         self._leishen_integration_token = str(cfg.get("leishen_integration_token") or "").strip()
         self._leishen_command_targets = str(cfg.get("leishen_command_targets") or "").strip()
+        self._leishen_command_targets_exclude = self._as_bool(
+            cfg.get("leishen_command_targets_exclude"), False)
         self._leishen = None
         try:
             self._leishen = LeishenBot(self)
@@ -3709,7 +3750,26 @@ class WxMovieBot(_PluginBase):
 
     def notify_talkers(self) -> List[str]:
         """广播通知的落点（可多个）。"""
-        return list(self._notify_talkers)
+        targets = list(self._notify_talkers)
+        if not getattr(self, "_notify_talkers_exclude", False) or not targets:
+            return targets
+        excluded = set(targets)
+        candidates: List[str] = ["filehelper"]
+        try:
+            for room in self._chat_cached_rooms(200):
+                rid = str(room.get("id") or "").strip()
+                if rid:
+                    candidates.append(rid)
+        except Exception:  # noqa: BLE001
+            pass
+        for item in (getattr(self, "_admin_talkers", None) or []):
+            if item and item not in candidates:
+                candidates.append(item)
+        out: List[str] = []
+        for item in candidates:
+            if item not in excluded and item not in out:
+                out.append(item)
+        return out
 
     def notify_talker(self) -> str:
         """兼容旧调用：返回第一个落点。"""
@@ -3738,6 +3798,16 @@ class WxMovieBot(_PluginBase):
         if value is None:
             return False
         return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+    def bridge_unlisted_blocked(self, flags: Any) -> bool:
+        """模块白名单（unlisted）是否应在入站前置阶段拦截；支持反选。"""
+        try:
+            unlisted = self._flag(flags, "unlisted")
+            if getattr(self, "_bridge_whitelist_exclude", False) and self._bridge_whitelist:
+                unlisted = not unlisted
+            return bool("unlisted" in (self._ingress_skip or []) and unlisted)
+        except Exception:  # noqa: BLE001
+            return False
 
     def ingress_reason(self, payload: Optional[Dict[str, Any]], flags: Any) -> str:
         """
@@ -3784,7 +3854,7 @@ class WxMovieBot(_PluginBase):
             ) and not is_quote
             if non_text:
                 return "nontext"
-        if "unlisted" in skip and self._flag(flags, "unlisted"):
+        if self.bridge_unlisted_blocked(flags):
             return "unlisted"
         if "throttled" in skip and self._flag(flags, "throttled"):
             return "throttled"
@@ -3898,7 +3968,10 @@ class WxMovieBot(_PluginBase):
         if not groups:
             return True
         target = str(talker or "").strip()
-        return any(target == g or target.startswith(g) for g in groups)
+        matched = any(target == g or target.startswith(g) for g in groups)
+        if getattr(self, "_share_parse_groups_exclude", False):
+            return not matched
+        return matched
 
     def share_parse_hit(self, talker: str, content: str,
                         payload: Optional[Dict[str, Any]] = None) -> bool:
@@ -6100,6 +6173,56 @@ class WxMovieBot(_PluginBase):
             answer = _RE_SQL.sub("", answer).strip()
         return answer
 
+    def _fetch_history_sql(self, talker: str, limit: int = 20, wait: int = 5,
+                           offset: int = 0, since_ms: int = 0) -> List[Dict[str, Any]]:
+        """直接 SQL 读会话历史，避免再走一轮 history 命令再补原始内容。"""
+        target = str(talker or "").strip()
+        if not target:
+            return []
+        try:
+            lim = max(1, min(int(limit or 20), 200))
+            off = max(0, int(offset or 0))
+            since = max(0, int(since_ms or 0))
+        except (TypeError, ValueError):
+            lim, off, since = 20, 0, 0
+        where = " WHERE talker='" + target.replace("'", "''") + "'"
+        if since > 0:
+            where += " AND createTime>=" + str(since)
+        sql = ("SELECT msgId, type, isSend, createTime, content FROM message"
+               + where + " ORDER BY createTime DESC LIMIT " + str(lim)
+               + " OFFSET " + str(off))
+        try:
+            resp = self.run_sql_sync(sql, wait=wait) or {}
+            result = resp.get("result") if isinstance(resp, dict) else None
+            rows = (result or {}).get("rows") if isinstance(result, dict) else None
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} SQL 读聊天记录失败：{error!r}")
+            rows = None
+        out: List[Dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                continue
+            try:
+                mid = int(str(row[0]))
+            except (TypeError, ValueError):
+                continue
+            try:
+                mtype = int(str(row[1]))
+            except (TypeError, ValueError):
+                mtype = 0
+            is_send = str(row[2]).strip().lower() in ("1", "true")
+            try:
+                ctime = int(float(str(row[3] or 0)))
+            except (TypeError, ValueError):
+                ctime = 0
+            out.append({
+                "msgId": mid, "type": mtype, "isSend": is_send,
+                "createTime": ctime,
+                "content": str(row[4] if row[4] is not None else ""),
+                "rawContent": str(row[4] if row[4] is not None else ""),
+            })
+        return out
+
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
                            offset: int = 0, since_ms: int = 0,
                            until_ms: int = 0, sender: str = "") -> List[Dict[str, Any]]:
@@ -6128,6 +6251,29 @@ class WxMovieBot(_PluginBase):
                 return list(hit.get("messages") or [])
         return []
 
+    def _chat_prefetch_image(self, talker: str, payload: Dict[str, Any]) -> None:
+        """新图片消息入站时立刻让手机模块准备预览图，避免聊天窗口首次打开才排队下载。"""
+        try:
+            target = str(talker or "").strip()
+            if not target:
+                return
+            mtype = int(str((payload or {}).get("type") or 0).strip())
+            if (mtype & 0xFFFF) != 3:
+                return
+            mid = int(str((payload or {}).get("msgId") or 0).strip())
+            if mid <= 0:
+                return
+            key = f"{target}#{mid}"
+            cache = self._chat_media_cache_load()
+            if str(cache.get(key) or ""):
+                return
+            import json as _json
+            body = _json.dumps({"msgId": mid, "kind": "image"}, ensure_ascii=False, separators=(",", ":"))
+            queued = self._bridge_enqueue(target, body, kind="media_get") or {}
+            logger.info(f"{self.plugin_name} 图片预取排队：{target} msgId={mid} id={queued.get('id')}")
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 图片预取忽略：{error!r}")
+
     def handle_incoming_file(self, talker: str, payload: Dict[str, Any],
                              info: Dict[str, str]) -> None:
         """管理员发文件 → 回一句「收到《名》文件」，记下文件信息供引用后转发。"""
@@ -6147,6 +6293,10 @@ class WxMovieBot(_PluginBase):
             self.save_data("received_files", dict(self._received_files))
         except Exception:  # noqa: BLE001
             pass
+        if not getattr(self, "_file_receipt_reply", True):
+            logger.info(f"{self.plugin_name} 收到文件：{talker} 《{name}》 {size}B "
+                        f"msgId={self._received_files[talker]['msgId']} 已保存（未发回执）")
+            return
         reply = f"收到「{name}」文件。引用这条回复，再说要发到哪个群，我就转发过去。"
         cid = self.enqueue_for_wechat(talker, reply)
         logger.info(f"{self.plugin_name} 收到文件：{talker} 《{name}》 {size}B "
@@ -6853,7 +7003,8 @@ class WxMovieBot(_PluginBase):
             stats = saved.get("stats")
             state["stats"] = dict(stats) if isinstance(stats, dict) else {}
             sqlr = saved.get("sqlResults")
-            state["sqlResults"] = dict(sqlr) if isinstance(sqlr, dict) else {}
+            sql_items = list((dict(sqlr) if isinstance(sqlr, dict) else {}).items())[-8:]
+            state["sqlResults"] = dict(sql_items)
             selfmsgs = saved.get("selfMsgs")
             state["selfMsgs"] = (
                 [m for m in selfmsgs if isinstance(m, dict)][:30]
@@ -7088,8 +7239,15 @@ class WxMovieBot(_PluginBase):
         if not self._admin_talkers:
             return True
         who = [x for x in (talker or "", sender or "") if x]
-        return any(t and any(t == x or x.endswith(t) for x in who)
-                   for t in self._admin_talkers)
+        matched = any(t and any(t == x or x.endswith(t) for x in who)
+                      for t in self._admin_talkers)
+        if getattr(self, "_admin_talkers_exclude", False):
+            return not matched
+        return matched
+
+    def admin_block_reply_enabled(self) -> bool:
+        """非管理员被拦截时是否回执；关闭后仍拦截操作，只是不发提示。"""
+        return bool(getattr(self, "_admin_block_reply_enabled", True))
 
     # ---- Emby 账号命令 ----
 
@@ -7107,7 +7265,13 @@ class WxMovieBot(_PluginBase):
 
     def is_ignored_sender(self, sender: str) -> bool:
         who = str(sender or "").strip()
-        return bool(who and who in (getattr(self, "_ignore_wxids", set()) or set()))
+        configured = getattr(self, "_ignore_wxids", set()) or set()
+        if not configured:
+            return False
+        matched = bool(who and who in configured)
+        if getattr(self, "_ignore_wxids_exclude", False):
+            return not matched
+        return matched
 
     def _save_ignore_list(self) -> None:
         try:
@@ -8010,7 +8174,7 @@ class WxMovieBot(_PluginBase):
             # 手机侧行为参数：由插件统一下发，避免依赖 LSPosed 远程 prefs / root
             cfg = self._plugin_config or {}
             payload["channel"] = str(cfg.get("bridge_channel") or "poll")
-            payload["pollWait"] = int(cfg.get("bridge_poll_wait") or 25)
+            payload["pollWait"] = int(cfg.get("bridge_poll_wait") or 5)
             payload["imgWaitMs"] = int(cfg.get("bridge_img_wait_ms") or 5000)
             payload["imgGapMs"] = int(cfg.get("bridge_img_gap_ms") or 1000)
             payload["forwardAll"] = self._as_bool(cfg.get("bridge_forward_all"), True)
@@ -8244,6 +8408,11 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
         talker = str(data.get("talker") or "").strip()
+        # 图片消息入站立即预取预览图（与机器人回复/历史查询并行），聊天窗口直接命中缓存。
+        try:
+            self._chat_prefetch_image(talker, data)
+        except Exception:  # noqa: BLE001
+            pass
         sem = self._inbox_sem or threading.Semaphore(_INBOX_CONCURRENCY)
         if not sem.acquire(timeout=8):
             logger.warning(f"{self.plugin_name} 并发已满，回忙提示：{talker}")
@@ -8609,6 +8778,18 @@ class WxMovieBot(_PluginBase):
             lim = max(1, min(int(limit or 50), 200))
         except (TypeError, ValueError):
             lim = 50
+        # 短 TTL 会话缓存：控制台轮询频繁时不要每次都下发 SQL，避免占满手机桥队列。
+        try:
+            raw_cache = self.get_data(self._CHAT_ROOMS_CACHE_KEY)
+            if isinstance(raw_cache, dict) and raw_cache.get("rooms"):
+                cache_ts = int(raw_cache.get("ts") or 0)
+                if cache_ts and time.time() - cache_ts <= 5:
+                    cached_now = self._chat_cached_rooms(lim)
+                    if cached_now:
+                        data_now = {"rooms": cached_now, "count": len(cached_now)}
+                        return {"success": True, **data_now, "message": "", "data": data_now}
+        except Exception:  # noqa: BLE001
+            pass
         message = ""
         rows: List[Any] = []
         try:
@@ -8810,7 +8991,7 @@ class WxMovieBot(_PluginBase):
         message = ""
         msgs: List[Any] = []
         try:
-            msgs = self.fetch_history_sync(
+            msgs = self._fetch_history_sql(
                 target, lim, wait=wait_sec, offset=off, since_ms=since_ms) or []
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 读聊天记录异常：{error!r}")
@@ -8828,6 +9009,79 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        # SQL 历史本身已带原始 content：直接填充 raw 缓存，后续不再重复查原始消息。
+        _pre_raw_by_id: Dict[int, str] = {}
+        try:
+            raw_cache = getattr(self, "_chat_raw_cache", None)
+            if not isinstance(raw_cache, dict):
+                raw_cache = {}
+                self._chat_raw_cache = raw_cache
+            for _m in adapted:
+                _mid = str(_m.get("msgId") or "")
+                if not _mid.isdigit():
+                    continue
+                _raw = str(_m.get("rawContent") if _m.get("rawContent") is not None
+                           else _m.get("content") or "")
+                if _raw:
+                    _pre_raw_by_id[int(_mid)] = _raw
+                    _hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", _raw)
+                    raw_cache[f"{target}#{_mid}"] = {
+                        "sender": _hit.group(1) if _hit else "",
+                        "avatar": str(_m.get("avatar") or ""),
+                        "raw": _raw,
+                    }
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 一次批量 SQL 拿当前页所有消息的原始 content + 发送者头像，
+        # 后续群成员/表情/引用解析都复用，避免 3~5 次顺序 SQL 各等一轮手机轮询。
+        try:
+            if adapted:
+                _pre_ids: List[int] = []
+                for _m in adapted:
+                    _mid = str(_m.get("msgId") or "")
+                    if _mid.isdigit():
+                        _pre_ids.append(int(_mid))
+                if _pre_ids:
+                    raw_cache = getattr(self, "_chat_raw_cache", None)
+                    if not isinstance(raw_cache, dict):
+                        raw_cache = {}
+                        self._chat_raw_cache = raw_cache
+                    _missing_ids = [mid for mid in sorted(set(_pre_ids))
+                                    if f"{target}#{mid}" not in raw_cache]
+                    if _missing_ids:
+                        raw_sql = (
+                            "SELECT m.msgId, m.content, "
+                            "COALESCE(NULLIF(i.reserved1,''), NULLIF(i.reserved2,''), '') AS avatar "
+                            "FROM message m LEFT JOIN img_flag i ON i.username = "
+                            "CASE WHEN m.content LIKE 'wxid_%:%' "
+                            "THEN substr(m.content,1,instr(m.content,':')-1) ELSE '' END "
+                            "WHERE m.msgId IN ("
+                            + ",".join(str(x) for x in _missing_ids[:500]) + ") LIMIT 500")
+                        resp = self.run_sql_sync(raw_sql, wait=2) or {}
+                        result = resp.get("result") if isinstance(resp, dict) else None
+                        rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                        for row in rows or []:
+                            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                                continue
+                            try:
+                                rid = int(str(row[0]))
+                            except (TypeError, ValueError):
+                                continue
+                            raw_text = str(row[1] or "")
+                            hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", raw_text)
+                            raw_cache[f"{target}#{rid}"] = {
+                                "sender": hit.group(1) if hit else "",
+                                "avatar": str(row[2] or "") if len(row) > 2 else "",
+                                "raw": raw_text,
+                            }
+                    for mid in sorted(set(_pre_ids)):
+                        info = raw_cache.get(f"{target}#{mid}") or {}
+                        if isinstance(info, dict) and info.get("raw"):
+                            _pre_raw_by_id[mid] = str(info.get("raw") or "")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 批量补消息原始内容失败：{error!r}")
+
         # 自定义表情（type=47）在模块 history 里常被压成「[表情]」，从 DB 补原始 XML 取 CDN 地址
         emoji_ids = []
         for m in adapted:
@@ -8841,6 +9095,25 @@ class WxMovieBot(_PluginBase):
                 ecache = {}
                 self._chat_emoji_cache = ecache
             miss = [mid for mid in sorted(set(emoji_ids)) if str(mid) not in ecache]
+            for mid in list(miss):
+                exml = html.unescape(_pre_raw_by_id.get(mid) or "")
+                if "<emoji" not in exml.lower():
+                    continue
+                em = re.search(r'cdnurl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
+                url = html.unescape(em.group(1)).strip() if em else ""
+                url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
+                hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
+                md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', exml, re.I)
+                ecache[str(mid)] = {
+                    "emoji_url": url,
+                    "emoji_md5": md5m.group(1).lower() if md5m else "",
+                    "emoji_width": int(wm.group(1)) if wm else 0,
+                    "emoji_height": int(hm.group(1)) if hm else 0,
+                }
+                miss.remove(mid)
             if miss:
                 try:
                     esql = ("SELECT msgId, content FROM message WHERE msgId IN ("
@@ -9011,18 +9284,26 @@ class WxMovieBot(_PluginBase):
                     if mid.isdigit():
                         qids.append(int(mid))
                 if qids:
-                    qsql = ("SELECT msgId, content FROM message WHERE msgId IN ("
-                            + ",".join(str(x) for x in sorted(set(qids))[:200]) + ") /*full*/ LIMIT 200")
-                    qresp = self.run_sql_sync(qsql, wait=2) or {}
-                    qres = qresp.get("result") if isinstance(qresp, dict) else None
-                    qrows = (qres or {}).get("rows") if isinstance(qres, dict) else None
                     raw_by_id: Dict[int, str] = {}
-                    for row in qrows or []:
-                        if isinstance(row, (list, tuple)) and len(row) >= 2:
-                            try:
-                                raw_by_id[int(str(row[0]))] = str(row[1] or "")
-                            except (TypeError, ValueError):
-                                continue
+                    _qmissing = []
+                    for qid in sorted(set(qids))[:200]:
+                        _hit = _pre_raw_by_id.get(qid)
+                        if _hit:
+                            raw_by_id[qid] = _hit
+                        else:
+                            _qmissing.append(qid)
+                    if _qmissing:
+                        qsql = ("SELECT msgId, content FROM message WHERE msgId IN ("
+                                + ",".join(str(x) for x in _qmissing) + ") /*full*/ LIMIT 200")
+                        qresp = self.run_sql_sync(qsql, wait=2) or {}
+                        qres = qresp.get("result") if isinstance(qresp, dict) else None
+                        qrows = (qres or {}).get("rows") if isinstance(qres, dict) else None
+                        for row in qrows or []:
+                            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                                try:
+                                    raw_by_id[int(str(row[0]))] = str(row[1] or "")
+                                except (TypeError, ValueError):
+                                    continue
                     svr_to_local: Dict[str, Any] = {}
                     svrids = []
                     parsed_quotes: Dict[int, Dict[str, Any]] = {}
@@ -10170,24 +10451,28 @@ class WxMovieBot(_PluginBase):
         logger.info(f"{self.plugin_name} 发言统计回报 room={target} 人数={len(senders)}")
         return {"success": True}
 
+    @staticmethod
+    def _shared_data_key(bucket: str, key: str) -> str:
+        import hashlib as _h
+        digest = _h.sha1((str(bucket) + "|" + str(key)).encode("utf-8")).hexdigest()[:24]
+        return f"wxbridge_shared_{bucket}_{digest}"
+
     def _shared_put(self, bucket: str, key: str, value: Dict[str, Any]) -> None:
-        """多 worker 共享：把回报结果落到桥状态文件里（内存缓存会落到别的进程）。"""
+        """多 worker 共享：每个缓存单独存插件数据，绝不塞进 wxbridge 热状态。
+
+        以前 historyCache / historyById 会跟着整个 wxbridge 状态一起写库，
+        一次 500 条历史会把几十万到数 MB JSON 反复写进 Postgres，
+        导致轮询、SQL 回报、历史回执全部被拖到几秒。
+        """
         try:
-            with self._lock():
-                state = self._bridge_state()
-                table = state.get(bucket) or {}
-                table[key] = value
-                if len(table) > 20:
-                    for old in list(table)[:-20]:
-                        table.pop(old, None)
-                state[bucket] = table
-                self._save_bridge()
+            self.save_data(self._shared_data_key(bucket, key), dict(value or {}))
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 共享缓存写入失败：{error!r}")
 
     def _shared_get(self, bucket: str, key: str) -> Dict[str, Any]:
         try:
-            return dict((self._bridge_state().get(bucket) or {}).get(key) or {})
+            hit = self.get_data(self._shared_data_key(bucket, key))
+            return dict(hit) if isinstance(hit, dict) else {}
         except Exception:  # noqa: BLE001
             return {}
 
@@ -10224,8 +10509,8 @@ class WxMovieBot(_PluginBase):
             results = state.get("sqlResults") or {}
             results[key] = {"sql": sql, "result": data.get("result") or {},
                             "ts": int(time.time())}
-            if len(results) > 50:
-                for old_key in list(results)[:-50]:
+            if len(results) > 8:
+                for old_key in list(results)[:-8]:
                     results.pop(old_key, None)
             state["sqlResults"] = results
             self._save_bridge()
@@ -10260,10 +10545,19 @@ class WxMovieBot(_PluginBase):
                       .get(key, {}) or {}).get("ts") or 0)
         try:
             payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
-            self._bridge_enqueue("sql", payload, kind="sql")
+            queued = self._bridge_enqueue("sql", payload, kind="sql") or {}
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} SQL 下发失败：{error!r}")
             return {}
+        # 出站去重命中时：同一 SQL 已有结果就直接复用；否则等已经在队列里的那条，
+        # 不能因为没再入队就空等到超时（控制台每 3 秒查会话列表时尤其明显）。
+        if isinstance(queued, dict) and queued.get("deduped"):
+            try:
+                cached_hit = (self._poll_fresh_state().get("sqlResults") or {}).get(key)
+                if cached_hit:
+                    return cached_hit
+            except Exception:  # noqa: BLE001
+                pass
         deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
         while time.monotonic() < deadline:
             time.sleep(0.3)
@@ -10846,6 +11140,7 @@ class WxMovieBot(_PluginBase):
             "group_cooldown": 8,
             "fixed_replies": "",
             "fixed_voice_replies": "",
+            "file_receipt_reply": True,
             "progress_on_tool": True,
             "progress_recall": True,
             "progress_tool_to_wechat": True,
@@ -10853,7 +11148,7 @@ class WxMovieBot(_PluginBase):
             "ai_refusal_retry": True,
             "ai_refusal_retry_mode": "two_stage",
             "bridge_channel": "poll",
-            "bridge_poll_wait": 25,
+            "bridge_poll_wait": 5,
             "bridge_img_wait_ms": 5000,
             "bridge_img_gap_ms": 1000,
             "bridge_forward_all": True,
@@ -10896,6 +11191,7 @@ class WxMovieBot(_PluginBase):
             "notify_enabled": False,
             "ai_server_session": True,
             "notify_talker": "filehelper",
+            "notify_talker_exclude": False,
             "notify_types": [],
             "admin_ai_channel": "",
             "admin_notify_enabled": False,
@@ -10909,14 +11205,18 @@ class WxMovieBot(_PluginBase):
             "suppress_ai_action_result": True,
             "notice_dedupe_seconds": 30,
             "admin_talkers": "",
+            "admin_talkers_exclude": False,
             "ignore_wxids": "",
+            "ignore_wxids_exclude": False,
             "member_ai": True,
             "member_blocked_commands": "",
             "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
+            "admin_block_reply_enabled": True,
             "turn_lock_wait": 180,
             "bridge_enabled": True,
             "bridge_auto_reply": True,
             "bridge_whitelist": "",
+            "bridge_whitelist_exclude": False,
             "emby_enabled": True,
             "emby_template_user_id": "",
             "emby_password_len": _EMBY_PW_DEFAULT,
@@ -10929,18 +11229,22 @@ class WxMovieBot(_PluginBase):
             "qqfarm_admin_username": "",
             "qqfarm_admin_password": "",
             "qqfarm_group": "",
+            "qqfarm_group_exclude": False,
             "douyu_enabled": False,
             "douyu_url": "http://192.168.10.2:51417",
             "douyu_integration_token": "",
             "douyu_command_targets": "",
+            "douyu_command_targets_exclude": False,
             "leishen_enabled": False,
             "leishen_url": "http://192.168.10.2:19089",
             "leishen_integration_token": "",
             "leishen_command_targets": "",
+            "leishen_command_targets_exclude": False,
             "share_parse": True,
             "share_parse_cover": False,
             "share_quote": True,
             "share_parse_groups": "",
+            "share_parse_groups_exclude": False,
         }
 
 
@@ -11240,7 +11544,13 @@ class QqFarmSignup:
         return [x for x in re.split(r"[,，;；\s]+", self._group()) if x]
 
     def _in_group(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_qqfarm_group_exclude", False):
+            return not matched
+        return matched
 
     def _send(self, talker: str, text: str) -> None:
         text = str(text or "")
@@ -11989,7 +12299,13 @@ class DouyuBot:
         return out
 
     def _in_targets(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_douyu_command_targets_exclude", False):
+            return not matched
+        return matched
 
     def _send(self, talker: str, text: str) -> None:
         talker = str(talker or "").strip()
@@ -14307,7 +14623,13 @@ class LeishenBot:
         return out
 
     def _in_targets(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_leishen_command_targets_exclude", False):
+            return not matched
+        return matched
 
     @staticmethod
     def _hide_phones(text: str) -> str:
