@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.89"
+    plugin_version = "3.23.90"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9155,6 +9155,19 @@ class WxMovieBot(_PluginBase):
                         m["emoji_url"] = self._chat_emoji_proxy_url(
                             target, m.get("msgId"), m.get("emoji_md5") or "")
 
+        # 表情：无论 emoji_url 是预解析还是缓存命中，都统一改走服务端代理，
+        # 避免浏览器直接访问微信 CDN 被跨域/防盗链拦截。
+        for m in adapted:
+            if m.get("kind") == "emoji":
+                mid = str(m.get("msgId") or "")
+                hit = (getattr(self, "_chat_emoji_cache", None) or {}).get(mid) or {}
+                if isinstance(hit, dict):
+                    m.update(hit)
+                if str(m.get("emoji_url") or "").startswith("http"):
+                    m["emoji_remote_url"] = str(m.get("emoji_url") or "")
+                    m["emoji_url"] = self._chat_emoji_proxy_url(
+                        target, m.get("msgId"), m.get("emoji_md5") or "")
+
         # 群聊：一次 SQL 同时补回原始发送者 wxid 与头像（img_flag），并缓存避免重复查询。
         if target.endswith("@chatroom"):
             incoming_ids = []
@@ -9202,6 +9215,7 @@ class WxMovieBot(_PluginBase):
                 hit_names = (getattr(self, "_roomnames", None) or {}).get(target) or {}
                 if isinstance(hit_names, dict) and isinstance(hit_names.get("names"), dict):
                     names_map = hit_names["names"]
+                _avatar_cache = self._chat_avatar_cache_load()
                 for m in adapted:
                     if _chat_as_bool(m.get("isSend")):
                         continue
@@ -9211,6 +9225,8 @@ class WxMovieBot(_PluginBase):
                         continue
                     wxid = str(info.get("sender") or "")
                     avatar = str(info.get("avatar") or "")
+                    if not avatar and wxid:
+                        avatar = str(_avatar_cache.get(wxid) or "")
                     if wxid and not m.get("sender"):
                         m["sender"] = wxid
                     if wxid:
