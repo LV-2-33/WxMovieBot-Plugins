@@ -83,7 +83,12 @@
                     <v-switch v-if="field.type === 'switch'" v-model="config[field.key]" color="success" density="compact" hide-details inset />
                     <v-select v-else-if="field.type === 'select'" v-model="config[field.key]" :items="field.items" :multiple="field.multiple" :chips="field.chips" :clearable="field.chips" density="compact" variant="outlined" hide-details />
                     <v-textarea v-else-if="field.type === 'textarea'" v-model="config[field.key]" :rows="field.rows || 3" :placeholder="field.placeholder || ''" auto-grow clearable variant="outlined" hide-details />
-                    <TalkerSelector v-else-if="field.talkerSelector" :model-value="config[field.key] == null ? '' : String(config[field.key])" :rooms="talkerRooms" :loading="talkerRoomsLoading" :single="!!field.singleTalker" @update:model-value="updateTalkerField(field.key, $event)" @refresh="loadTalkerRooms(true)" />
+                    <div v-else-if="field.talkerSelector" class="p115-talker-wrap">
+                      <TalkerSelector :model-value="config[field.key] == null ? '' : String(config[field.key])" :rooms="talkerRooms" :loading="talkerRoomsLoading" :single="!!field.singleTalker" @update:model-value="updateTalkerField(field.key, $event)" @refresh="loadTalkerRooms(true)" />
+                      <div v-if="!field.singleTalker" class="p115-talker-mode">
+                        <v-switch v-model="config[field.key + '_exclude']" color="success" density="compact" hide-details inset label="所选会话不生效（反选）" />
+                      </div>
+                    </div>
                     <v-text-field v-else v-model="config[field.key]" :type="field.password ? 'password' : 'text'" :placeholder="field.placeholder || ''" density="compact" variant="outlined" hide-details clearable />
                   </AppleSettingsRow>
                 </template>
@@ -757,6 +762,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 }
 
 .p115-config-footer-info { min-width: 0; }
+.p115-talker-wrap { width: 100%; min-width: 0; }
+.p115-talker-mode { margin-top: -2px; }
+.p115-talker-mode .v-switch { min-height: 28px; }
 .p115-config-footer-hint {
   color: var(--p115-text-tertiary);
   white-space: nowrap;

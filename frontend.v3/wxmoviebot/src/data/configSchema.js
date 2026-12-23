@@ -1158,5 +1158,13 @@ export const defaults = {
   "share_parse": true,
   "share_parse_cover": false,
   "share_quote": true,
-  "share_parse_groups": ""
+  "share_parse_groups": "",
+  "bridge_whitelist_exclude": false,
+  "notify_talker_exclude": false,
+  "admin_talkers_exclude": false,
+  "ignore_wxids_exclude": false,
+  "qqfarm_group_exclude": false,
+  "douyu_command_targets_exclude": false,
+  "leishen_command_targets_exclude": false,
+  "share_parse_groups_exclude": false
 };

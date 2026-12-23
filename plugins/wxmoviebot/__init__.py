@@ -2943,7 +2943,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.74"
+    plugin_version = "3.23.75"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3004,6 +3004,15 @@ class WxMovieBot(_PluginBase):
     # 通知落点
     _notify_enabled: bool = False
     _notify_talkers: List[str] = ["filehelper"]
+    _notify_talkers_exclude: bool = False
+    _admin_talkers_exclude: bool = False
+    _ignore_wxids_exclude: bool = False
+    _share_parse_groups_exclude: bool = False
+    _bridge_whitelist: str = ""
+    _bridge_whitelist_exclude: bool = False
+    _qqfarm_group_exclude: bool = False
+    _douyu_command_targets_exclude: bool = False
+    _leishen_command_targets_exclude: bool = False
     # 允许推到微信的通知类型（枚举名，空 = 全部）
     _notify_types: List[str] = []
     # 管理员专属：走单独 AI 通道（"" = 与普通相同；openai / web）
@@ -3167,12 +3176,17 @@ class WxMovieBot(_PluginBase):
         self._notify_talkers = valid_targets if valid_targets else (
             ["filehelper"] if not raw_targets else []
         )
+        self._notify_talkers_exclude = self._as_bool(cfg.get("notify_talker_exclude"), False)
         self._notify_types = self._as_types(cfg.get("notify_types"))
         # 管理员专属 AI 通道 / 管理员单独通知
         _aac = str(cfg.get("admin_ai_channel") or "").strip().lower()
         self._admin_ai_channel = _aac if _aac in ("openai", "web") else ""
         self._admin_notify_enabled = self._as_bool(cfg.get("admin_notify_enabled"), False)
         self._admin_notify_types = self._as_types(cfg.get("admin_notify_types"))
+        # 模块白名单（兼容字段）；排除模式由服务端反转 unlisted 标志
+        self._bridge_whitelist = str(cfg.get("bridge_whitelist") or "").strip()
+        self._bridge_whitelist_exclude = self._as_bool(
+            cfg.get("bridge_whitelist_exclude"), False)
         # 分享口令解析：抖音 / B站 分享链接 → 标题 + 视频
         self._room_names = {}
         self._share_parse = self._as_bool(cfg.get("share_parse"), True)
@@ -3180,6 +3194,8 @@ class WxMovieBot(_PluginBase):
         self._share_quote = self._as_bool(cfg.get("share_quote"), True)
         self._share_parse_groups = [t for t in self._as_types(cfg.get("share_parse_groups"))
                                     if _RE_WECHAT_TALKER.match(t)]
+        self._share_parse_groups_exclude = self._as_bool(
+            cfg.get("share_parse_groups_exclude"), False)
         self._share_seen = {}
         self._media_reports = {}
         self._notify_strip_link = self._as_bool(cfg.get("notify_strip_link"), True)
@@ -3226,6 +3242,7 @@ class WxMovieBot(_PluginBase):
             x.strip() for x in str(cfg.get("admin_talkers") or "").replace("，", ",").split(",")
             if x.strip()
         ]
+        self._admin_talkers_exclude = self._as_bool(cfg.get("admin_talkers_exclude"), False)
         # 忽略名单：配置项 ignore_wxids（逗号/换行/空格分隔）+ 群命令保存的运行时名单
         def _parse_ignore(raw: Any) -> List[str]:
             if isinstance(raw, (list, tuple, set)):
@@ -3242,6 +3259,7 @@ class WxMovieBot(_PluginBase):
         _ig_saved_raw = self.get_data("ignore_wxids")
         _ig_saved = _parse_ignore(_ig_saved_raw) if _ig_saved_raw is not None else []
         self._ignore_wxids = set(_ig_cfg) | set(_ig_saved)
+        self._ignore_wxids_exclude = self._as_bool(cfg.get("ignore_wxids_exclude"), False)
         _ign = self.get_data("ignore_names")
         self._ignore_names = dict(_ign) if isinstance(_ign, dict) else {}
         logger.info(f"{self.plugin_name} 忽略名单：{sorted(self._ignore_wxids)}")
@@ -3431,6 +3449,7 @@ class WxMovieBot(_PluginBase):
         self._qqfarm_admin_username = str(cfg.get("qqfarm_admin_username") or "").strip()
         self._qqfarm_admin_password = str(cfg.get("qqfarm_admin_password") or "")
         self._qqfarm_group = str(cfg.get("qqfarm_group") or "").strip()
+        self._qqfarm_group_exclude = self._as_bool(cfg.get("qqfarm_group_exclude"), False)
         old_qf = getattr(self, "_qqfarm", None)
         if old_qf is not None:
             try:
@@ -3449,6 +3468,8 @@ class WxMovieBot(_PluginBase):
             cfg.get("douyu_url") or "http://192.168.10.2:51417").strip().rstrip("/")
         self._douyu_integration_token = str(cfg.get("douyu_integration_token") or "").strip()
         self._douyu_command_targets = str(cfg.get("douyu_command_targets") or "").strip()
+        self._douyu_command_targets_exclude = self._as_bool(
+            cfg.get("douyu_command_targets_exclude"), False)
         old_douyu = getattr(self, "_douyu", None)
         if old_douyu is not None:
             try:
@@ -3466,6 +3487,8 @@ class WxMovieBot(_PluginBase):
         self._leishen_url = str(cfg.get("leishen_url") or "http://192.168.10.2:19089").strip().rstrip("/")
         self._leishen_integration_token = str(cfg.get("leishen_integration_token") or "").strip()
         self._leishen_command_targets = str(cfg.get("leishen_command_targets") or "").strip()
+        self._leishen_command_targets_exclude = self._as_bool(
+            cfg.get("leishen_command_targets_exclude"), False)
         self._leishen = None
         try:
             self._leishen = LeishenBot(self)
@@ -3709,7 +3732,26 @@ class WxMovieBot(_PluginBase):
 
     def notify_talkers(self) -> List[str]:
         """广播通知的落点（可多个）。"""
-        return list(self._notify_talkers)
+        targets = list(self._notify_talkers)
+        if not getattr(self, "_notify_talkers_exclude", False) or not targets:
+            return targets
+        excluded = set(targets)
+        candidates: List[str] = ["filehelper"]
+        try:
+            for room in self._chat_cached_rooms(200):
+                rid = str(room.get("id") or "").strip()
+                if rid:
+                    candidates.append(rid)
+        except Exception:  # noqa: BLE001
+            pass
+        for item in (getattr(self, "_admin_talkers", None) or []):
+            if item and item not in candidates:
+                candidates.append(item)
+        out: List[str] = []
+        for item in candidates:
+            if item not in excluded and item not in out:
+                out.append(item)
+        return out
 
     def notify_talker(self) -> str:
         """兼容旧调用：返回第一个落点。"""
@@ -3784,7 +3826,12 @@ class WxMovieBot(_PluginBase):
             ) and not is_quote
             if non_text:
                 return "nontext"
-        if "unlisted" in skip and self._flag(flags, "unlisted"):
+        unlisted = self._flag(flags, "unlisted")
+        # 模块白名单的“排除所选”模式：模块仍上报 unlisted（不在白名单），
+        # 非空白名单时在服务端反转。空名单保持全部放行。
+        if getattr(self, "_bridge_whitelist_exclude", False) and self._bridge_whitelist:
+            unlisted = not unlisted
+        if "unlisted" in skip and unlisted:
             return "unlisted"
         if "throttled" in skip and self._flag(flags, "throttled"):
             return "throttled"
@@ -3898,7 +3945,10 @@ class WxMovieBot(_PluginBase):
         if not groups:
             return True
         target = str(talker or "").strip()
-        return any(target == g or target.startswith(g) for g in groups)
+        matched = any(target == g or target.startswith(g) for g in groups)
+        if getattr(self, "_share_parse_groups_exclude", False):
+            return not matched
+        return matched
 
     def share_parse_hit(self, talker: str, content: str,
                         payload: Optional[Dict[str, Any]] = None) -> bool:
@@ -7088,8 +7138,11 @@ class WxMovieBot(_PluginBase):
         if not self._admin_talkers:
             return True
         who = [x for x in (talker or "", sender or "") if x]
-        return any(t and any(t == x or x.endswith(t) for x in who)
-                   for t in self._admin_talkers)
+        matched = any(t and any(t == x or x.endswith(t) for x in who)
+                      for t in self._admin_talkers)
+        if getattr(self, "_admin_talkers_exclude", False):
+            return not matched
+        return matched
 
     # ---- Emby 账号命令 ----
 
@@ -7107,7 +7160,13 @@ class WxMovieBot(_PluginBase):
 
     def is_ignored_sender(self, sender: str) -> bool:
         who = str(sender or "").strip()
-        return bool(who and who in (getattr(self, "_ignore_wxids", set()) or set()))
+        configured = getattr(self, "_ignore_wxids", set()) or set()
+        if not configured:
+            return False
+        matched = bool(who and who in configured)
+        if getattr(self, "_ignore_wxids_exclude", False):
+            return not matched
+        return matched
 
     def _save_ignore_list(self) -> None:
         try:
@@ -10896,6 +10955,7 @@ class WxMovieBot(_PluginBase):
             "notify_enabled": False,
             "ai_server_session": True,
             "notify_talker": "filehelper",
+            "notify_talker_exclude": False,
             "notify_types": [],
             "admin_ai_channel": "",
             "admin_notify_enabled": False,
@@ -10909,7 +10969,9 @@ class WxMovieBot(_PluginBase):
             "suppress_ai_action_result": True,
             "notice_dedupe_seconds": 30,
             "admin_talkers": "",
+            "admin_talkers_exclude": False,
             "ignore_wxids": "",
+            "ignore_wxids_exclude": False,
             "member_ai": True,
             "member_blocked_commands": "",
             "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
@@ -10917,6 +10979,7 @@ class WxMovieBot(_PluginBase):
             "bridge_enabled": True,
             "bridge_auto_reply": True,
             "bridge_whitelist": "",
+            "bridge_whitelist_exclude": False,
             "emby_enabled": True,
             "emby_template_user_id": "",
             "emby_password_len": _EMBY_PW_DEFAULT,
@@ -10929,18 +10992,22 @@ class WxMovieBot(_PluginBase):
             "qqfarm_admin_username": "",
             "qqfarm_admin_password": "",
             "qqfarm_group": "",
+            "qqfarm_group_exclude": False,
             "douyu_enabled": False,
             "douyu_url": "http://192.168.10.2:51417",
             "douyu_integration_token": "",
             "douyu_command_targets": "",
+            "douyu_command_targets_exclude": False,
             "leishen_enabled": False,
             "leishen_url": "http://192.168.10.2:19089",
             "leishen_integration_token": "",
             "leishen_command_targets": "",
+            "leishen_command_targets_exclude": False,
             "share_parse": True,
             "share_parse_cover": False,
             "share_quote": True,
             "share_parse_groups": "",
+            "share_parse_groups_exclude": False,
         }
 
 
@@ -11240,7 +11307,13 @@ class QqFarmSignup:
         return [x for x in re.split(r"[,，;；\s]+", self._group()) if x]
 
     def _in_group(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_qqfarm_group_exclude", False):
+            return not matched
+        return matched
 
     def _send(self, talker: str, text: str) -> None:
         text = str(text or "")
@@ -11989,7 +12062,13 @@ class DouyuBot:
         return out
 
     def _in_targets(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_douyu_command_targets_exclude", False):
+            return not matched
+        return matched
 
     def _send(self, talker: str, text: str) -> None:
         talker = str(talker or "").strip()
@@ -14307,7 +14386,13 @@ class LeishenBot:
         return out
 
     def _in_targets(self, talker: str) -> bool:
-        return str(talker or "").strip() in self._targets()
+        targets = self._targets()
+        if not targets:
+            return False
+        matched = str(talker or "").strip() in targets
+        if self._cfg("_leishen_command_targets_exclude", False):
+            return not matched
+        return matched
 
     @staticmethod
     def _hide_phones(text: str) -> str:
