@@ -669,9 +669,10 @@ def test_parser_still_sends_other_slash_commands_to_host():
     assert msg is not None and msg.text == "/sh 星际"
 
 
-def test_parser_self_message_never_creates_account():
+def test_parser_self_bot_echo_never_creates_account():
     _, module, signup, fake = _with_fake()
-    _parse(module, _payload(talker="wxid_a", isSelf=1, content="/注册 张三"))
+    _parse(module, _payload(talker="wxid_a", isSelf=1,
+                            flags={"botEcho": True}, content="/注册 张三"))
     assert not fake.created
 
 

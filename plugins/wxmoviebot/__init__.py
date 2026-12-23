@@ -1270,8 +1270,10 @@ class WxBridgeModule(_ModuleBase):
 
         # ---- 分享口令（抖音 / B站 / 快手）优先处理
         # 分享卡片是 type=49 的 appmsg（正文是 XML），按「非文本」策略会在下面被直接吞掉，
-        # 所以放在 ingress_reason 之前；只做最基本的自我保护（自己发的 / 机器人回声 / 斜杠命令）。
-        if (not payload.get("isSelf")) and (not flags.get("botEcho")) \
+        # 所以放在 ingress_reason 之前；只做最基本的自我保护（机器人回声 / 斜杠命令）。
+        # 人工从机器人自己的微信发出的分享链接也允许解析（isSelf=1 但 botEcho=false），
+        # 后续的 ingress_reason 仍会把普通自己消息丢掉，不会进入 AI/命令。
+        if (not flags.get("botEcho")) \
                 and not str(content or "").lstrip().startswith("/") \
                 and plugin.share_parse_hit(talker, content, payload):
             return None
@@ -2928,7 +2930,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.68"
+    plugin_version = "3.23.69"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3743,9 +3745,8 @@ class WxMovieBot(_PluginBase):
         # ---- 硬拦截（先判，和 ingress_skip 无关）
         if self._flag(flags, "botEcho"):
             return "echo"
-        if raw_self in ("1", "true") or self._flag(flags, "selfSent"):
-            return "self"
-
+        # 用户手动用机器人微信发出的消息（isSelf=1 且 botEcho=false）按普通用户消息处理，
+        # 交给后面的群聊 @/引用判断与命令/AI 流程；不再把 isSelf 硬丢弃。
         skip = self._ingress_skip
         if not skip:
             return ""

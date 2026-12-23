@@ -423,9 +423,9 @@ def test_parser_rejects_bad_token():
     assert _parse(module, _payload(), token="bad") is None
 
 
-def test_parser_drops_self_messages():
+def test_parser_drops_self_bot_echo_messages():
     _, module = _module()
-    assert _parse(module, _payload(isSelf=1)) is None
+    assert _parse(module, _payload(isSelf=1, flags={"botEcho": True})) is None
 
 
 def test_parser_group_with_at_passes():
@@ -685,7 +685,8 @@ def test_form_drops_ai_model_and_adds_notify_types():
 def test_ingress_reason_defaults():
     """模块全转发，服务器按 ingress_skip 决定忽略哪类；默认保留旧的不循环行为。"""
     plugin = _plugin()
-    assert plugin.ingress_reason({"type": 1, "isSelf": 1}, {}) == "self"
+    # 手动用机器人微信发出的消息按普通用户消息处理，不再按 isSelf 硬丢弃
+    assert plugin.ingress_reason({"type": 1, "isSelf": 1, "content": "你好"}, {}) == ""
     assert plugin.ingress_reason({"type": 1, "content": "/wx help"}, {}) == "command"
     assert plugin.ingress_reason({"type": 3, "content": ""}, {}) == "nontext"
     assert plugin.ingress_reason({"type": 1, "content": "hi"}, {"botEcho": True}) == "echo"
@@ -698,12 +699,12 @@ def test_ingress_reason_defaults():
     assert plugin.ingress_reason({"type": 1, "content": "你好"}, {}) == ""
 
 
-def test_ingress_skip_empty_still_hard_skips_echo_and_self():
-    """清单清空只放开「可配置项」；回读/自己发的仍是硬拦截，防 AI 复读自激。"""
+def test_ingress_skip_empty_still_hard_skips_bot_echo():
+    """清单清空只放开「可配置项」；机器人回读仍是硬拦截，防 AI 复读自激。"""
     plugin, module = _module(ingress_skip=[])
     plugin.ask_ai = lambda talker, content: "服务器决定处理"
 
-    # 回读 + isSelf：硬拦
+    # 机器人回读 + isSelf：硬拦
     assert _parse(module, _payload(content="我是回复",
                                    flags={"botEcho": True, "selfSent": True},
                                    isSelf=1)) is None
