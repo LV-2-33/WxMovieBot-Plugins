@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.85"
+    plugin_version = "3.23.86"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8959,6 +8959,56 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        # 一次批量 SQL 拿当前页所有消息的原始 content + 发送者头像，
+        # 后续群成员/表情/引用解析都复用，避免 3~5 次顺序 SQL 各等一轮手机轮询。
+        _pre_raw_by_id: Dict[int, str] = {}
+        try:
+            if adapted:
+                _pre_ids: List[int] = []
+                for _m in adapted:
+                    _mid = str(_m.get("msgId") or "")
+                    if _mid.isdigit():
+                        _pre_ids.append(int(_mid))
+                if _pre_ids:
+                    raw_cache = getattr(self, "_chat_raw_cache", None)
+                    if not isinstance(raw_cache, dict):
+                        raw_cache = {}
+                        self._chat_raw_cache = raw_cache
+                    _missing_ids = [mid for mid in sorted(set(_pre_ids))
+                                    if f"{target}#{mid}" not in raw_cache]
+                    if _missing_ids:
+                        raw_sql = (
+                            "SELECT m.msgId, m.content, "
+                            "COALESCE(NULLIF(i.reserved1,''), NULLIF(i.reserved2,''), '') AS avatar "
+                            "FROM message m LEFT JOIN img_flag i ON i.username = "
+                            "CASE WHEN m.content LIKE 'wxid_%:%' "
+                            "THEN substr(m.content,1,instr(m.content,':')-1) ELSE '' END "
+                            "WHERE m.msgId IN ("
+                            + ",".join(str(x) for x in _missing_ids[:500]) + ") LIMIT 500")
+                        resp = self.run_sql_sync(raw_sql, wait=2) or {}
+                        result = resp.get("result") if isinstance(resp, dict) else None
+                        rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                        for row in rows or []:
+                            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                                continue
+                            try:
+                                rid = int(str(row[0]))
+                            except (TypeError, ValueError):
+                                continue
+                            raw_text = str(row[1] or "")
+                            hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", raw_text)
+                            raw_cache[f"{target}#{rid}"] = {
+                                "sender": hit.group(1) if hit else "",
+                                "avatar": str(row[2] or "") if len(row) > 2 else "",
+                                "raw": raw_text,
+                            }
+                    for mid in sorted(set(_pre_ids)):
+                        info = raw_cache.get(f"{target}#{mid}") or {}
+                        if isinstance(info, dict) and info.get("raw"):
+                            _pre_raw_by_id[mid] = str(info.get("raw") or "")
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 批量补消息原始内容失败：{error!r}")
+
         # 自定义表情（type=47）在模块 history 里常被压成「[表情]」，从 DB 补原始 XML 取 CDN 地址
         emoji_ids = []
         for m in adapted:
@@ -8972,6 +9022,25 @@ class WxMovieBot(_PluginBase):
                 ecache = {}
                 self._chat_emoji_cache = ecache
             miss = [mid for mid in sorted(set(emoji_ids)) if str(mid) not in ecache]
+            for mid in list(miss):
+                exml = html.unescape(_pre_raw_by_id.get(mid) or "")
+                if "<emoji" not in exml.lower():
+                    continue
+                em = re.search(r'cdnurl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
+                    or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
+                url = html.unescape(em.group(1)).strip() if em else ""
+                url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
+                hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
+                md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', exml, re.I)
+                ecache[str(mid)] = {
+                    "emoji_url": url,
+                    "emoji_md5": md5m.group(1).lower() if md5m else "",
+                    "emoji_width": int(wm.group(1)) if wm else 0,
+                    "emoji_height": int(hm.group(1)) if hm else 0,
+                }
+                miss.remove(mid)
             if miss:
                 try:
                     esql = ("SELECT msgId, content FROM message WHERE msgId IN ("
@@ -9142,18 +9211,26 @@ class WxMovieBot(_PluginBase):
                     if mid.isdigit():
                         qids.append(int(mid))
                 if qids:
-                    qsql = ("SELECT msgId, content FROM message WHERE msgId IN ("
-                            + ",".join(str(x) for x in sorted(set(qids))[:200]) + ") /*full*/ LIMIT 200")
-                    qresp = self.run_sql_sync(qsql, wait=2) or {}
-                    qres = qresp.get("result") if isinstance(qresp, dict) else None
-                    qrows = (qres or {}).get("rows") if isinstance(qres, dict) else None
                     raw_by_id: Dict[int, str] = {}
-                    for row in qrows or []:
-                        if isinstance(row, (list, tuple)) and len(row) >= 2:
-                            try:
-                                raw_by_id[int(str(row[0]))] = str(row[1] or "")
-                            except (TypeError, ValueError):
-                                continue
+                    _qmissing = []
+                    for qid in sorted(set(qids))[:200]:
+                        _hit = _pre_raw_by_id.get(qid)
+                        if _hit:
+                            raw_by_id[qid] = _hit
+                        else:
+                            _qmissing.append(qid)
+                    if _qmissing:
+                        qsql = ("SELECT msgId, content FROM message WHERE msgId IN ("
+                                + ",".join(str(x) for x in _qmissing) + ") /*full*/ LIMIT 200")
+                        qresp = self.run_sql_sync(qsql, wait=2) or {}
+                        qres = qresp.get("result") if isinstance(qresp, dict) else None
+                        qrows = (qres or {}).get("rows") if isinstance(qres, dict) else None
+                        for row in qrows or []:
+                            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                                try:
+                                    raw_by_id[int(str(row[0]))] = str(row[1] or "")
+                                except (TypeError, ValueError):
+                                    continue
                     svr_to_local: Dict[str, Any] = {}
                     svrids = []
                     parsed_quotes: Dict[int, Dict[str, Any]] = {}
