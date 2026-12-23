@@ -182,6 +182,7 @@ export const categories = [
           "admin_talkers",
           "member_ai",
           "member_blocked_commands",
+          "admin_block_reply_enabled",
           "ingress_skip"
         ]
       },
@@ -614,6 +615,10 @@ export const fields = {
     "type": "text",
     "label": "非管理员被拦截时的回执文案",
     "placeholder": "这个操作需要管理员在 MoviePilot 网页端执行。"
+  },
+  "admin_block_reply_enabled": {
+    "type": "switch",
+    "label": "非管理员触发管理员命令时回复提示"
   },
   "bridge_drop_self": {
     "type": "switch",
@@ -1137,6 +1142,7 @@ export const defaults = {
   "member_ai": true,
   "member_blocked_commands": "",
   "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
+  "admin_block_reply_enabled": true,
   "turn_lock_wait": 180,
   "bridge_enabled": true,
   "bridge_auto_reply": true,

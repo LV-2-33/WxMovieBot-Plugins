@@ -1397,11 +1397,13 @@ class WxBridgeModule(_ModuleBase):
         is_admin = plugin.is_admin_talker(talker, str(payload.get("sender") or ""))
         if plugin.is_admin_intent(content) and not is_admin:
             plugin._admin_blocked += 1
-            self._reply(talker, plugin._admin_block_reply)
+            if plugin.admin_block_reply_enabled():
+                self._reply(talker, plugin._admin_block_reply)
             return None
         if not is_admin and plugin.member_command_blocked(content):
             plugin._admin_blocked += 1
-            self._reply(talker, plugin._admin_block_reply)
+            if plugin.admin_block_reply_enabled():
+                self._reply(talker, plugin._admin_block_reply)
             return None
 
         # ---- 管理员：清空所有记忆（MP 侧会话 + 插件缓存）
@@ -1449,7 +1451,8 @@ class WxBridgeModule(_ModuleBase):
             if (plugin.is_admin_intent(content) or plugin.member_command_blocked(content)) \
                     and not plugin.is_admin_talker(talker, str(payload.get("sender") or "")):
                 plugin._admin_blocked += 1
-                self._reply(talker, plugin._admin_block_reply)
+                if plugin.admin_block_reply_enabled():
+                    self._reply(talker, plugin._admin_block_reply)
                 return None
             _is_group = bool(payload.get("isGroup")) or str(talker).endswith("@chatroom")
             logger.info(f"WxBridge 入站命令 {content!r} -> MoviePilot")
@@ -2954,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.80"
+    plugin_version = "3.23.81"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3248,6 +3251,8 @@ class WxMovieBot(_PluginBase):
         self._admin_block_reply = str(
             cfg.get("admin_block_reply") or "这个操作需要管理员在 MoviePilot 网页端执行。"
         )
+        self._admin_block_reply_enabled = self._as_bool(
+            cfg.get("admin_block_reply_enabled"), True)
         self._admin_blocked = 0
         self._last_answer_at: Dict[str, float] = {}
         self._admin_talkers = [
@@ -7166,6 +7171,10 @@ class WxMovieBot(_PluginBase):
             return not matched
         return matched
 
+    def admin_block_reply_enabled(self) -> bool:
+        """非管理员被拦截时是否回执；关闭后仍拦截操作，只是不发提示。"""
+        return bool(getattr(self, "_admin_block_reply_enabled", True))
+
     # ---- Emby 账号命令 ----
 
     _AI_MEMORY_COMMANDS = (
@@ -10998,6 +11007,7 @@ class WxMovieBot(_PluginBase):
             "member_ai": True,
             "member_blocked_commands": "",
             "admin_block_reply": "这个操作需要管理员在 MoviePilot 网页端执行。",
+            "admin_block_reply_enabled": True,
             "turn_lock_wait": 180,
             "bridge_enabled": True,
             "bridge_auto_reply": True,
