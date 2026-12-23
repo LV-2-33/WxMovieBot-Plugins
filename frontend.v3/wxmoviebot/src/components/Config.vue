@@ -86,7 +86,8 @@
                     <div v-else-if="field.talkerSelector" class="p115-talker-wrap">
                       <TalkerSelector :model-value="config[field.key] == null ? '' : String(config[field.key])" :rooms="talkerRooms" :loading="talkerRoomsLoading" :single="!!field.singleTalker" @update:model-value="updateTalkerField(field.key, $event)" @refresh="loadTalkerRooms(true)" />
                       <div v-if="!field.singleTalker" class="p115-talker-mode">
-                        <v-switch v-model="config[field.key + '_exclude']" color="success" density="compact" hide-details inset label="所选会话不生效（反选）" />
+                        <v-switch v-model="config[field.key + '_exclude']" color="success" density="compact" hide-details inset class="p115-talker-exclude-switch" aria-label="所选会话不生效（反选）" />
+                        <span class="p115-talker-exclude-label">所选会话不生效（反选）</span>
                       </div>
                     </div>
                     <v-text-field v-else v-model="config[field.key]" :type="field.password ? 'password' : 'text'" :placeholder="field.placeholder || ''" density="compact" variant="outlined" hide-details clearable />
@@ -762,8 +763,34 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 .p115-config-footer-info { min-width: 0; }
 .p115-talker-wrap { width: 100%; min-width: 0; }
-.p115-talker-mode { margin-top: -2px; }
-.p115-talker-mode .v-switch { min-height: 28px; }
+.p115-talker-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: -2px;
+  padding-left: 2px;
+  min-height: 32px;
+}
+.p115-talker-exclude-switch {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+  margin: 0;
+}
+.p115-talker-exclude-switch .v-input__control,
+.p115-talker-exclude-switch .v-selection-control {
+  width: auto;
+  min-width: 0;
+}
+.p115-talker-exclude-switch .v-selection-control__wrapper {
+  margin-left: 0;
+}
+.p115-talker-exclude-label {
+  color: var(--p115-text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
 .p115-search-results { max-height: 50vh; overflow: auto; }
 .p115-search-hit { width: 100%; }
 .p115-settings-section .p115-bezel-core { overflow: visible; }
