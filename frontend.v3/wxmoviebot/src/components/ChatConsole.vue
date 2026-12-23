@@ -291,7 +291,8 @@
                     </div>
 
                     <!-- 语音 -->
-                    <div v-else-if="item.kind === 'voice'" class="wxchat-voice">
+                    <div v-else-if="item.kind === 'voice'" class="wxchat-voice" role="button" tabindex="0"
+                         title="点击播放语音" @click="playVoice(item)" @keydown.enter="playVoice(item)">
                       <span class="wxchat-voice-icon"><v-icon size="17" icon="mdi-volume-high" /></span>
                       <span class="wxchat-voice-dur">{{ item.duration ? item.duration + '″' : '语音' }}</span>
                       <span v-if="item.readable" class="wxchat-voice-text">{{ item.readable }}</span>
@@ -2465,19 +2466,51 @@ function copyMsgId(item) {
   copyText(value)
 }
 
-async function voiceToMp3(item) {
-  closeMessageMenu()
-  if (!item?.hasMsgId || !hasApiPost.value) { showToast('当前消息不支持转 MP3 或接口不可用', 'error'); return }
+let voiceAudio = null
+
+async function voiceMp3Url(item) {
+  if (!item?.hasMsgId || !hasApiGet.value) throw new Error('当前消息不支持语音转换')
   const roomId = activeRoomId.value
-  if (!roomId) return
+  if (!roomId) throw new Error('未选择会话')
+  const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_voice_mp3?room=${encodeURIComponent(roomId)}&msgId=${encodeURIComponent(item.msgId)}&wait=20`)
+  const payload = unwrapData(res)
+  const url = payload?.url || res?.url || ''
+  if (!url) throw new Error(payload?.message || res?.message || '手机模块暂未返回 MP3')
+  return url
+}
+
+async function playVoice(item) {
   try {
-    const res = await apiPost(`plugin/${PLUGIN_ID.value}/chat_send`, { talker: roomId, kind: 'voicemp3', msgId: item.msgId })
-    checkStatus(res)
-    showToast('已提交语音转 MP3，稍后文件会发到当前会话', 'success')
-    setTimeout(() => { if (activeRoomId.value === roomId) loadMessages({ silent: true }) }, 2500)
+    const url = await voiceMp3Url(item)
+    if (voiceAudio) {
+      try { voiceAudio.pause() } catch (e) { /* ignore */ }
+    }
+    voiceAudio = new Audio(url)
+    await voiceAudio.play()
+  } catch (e) {
+    showToast(`语音播放失败：${errMessage(e)}`, 'error')
+  }
+}
+
+async function downloadVoiceMp3(item) {
+  try {
+    const url = await voiceMp3Url(item)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `voice_${item.msgId}.mp3`
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    showToast('已开始下载语音 MP3', 'success')
   } catch (e) {
     showToast(`语音转 MP3 失败：${errMessage(e)}`, 'error')
   }
+}
+
+async function voiceToMp3(item) {
+  closeMessageMenu()
+  await downloadVoiceMp3(item)
 }
 
 function setQuote(item) {

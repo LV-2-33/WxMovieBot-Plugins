@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.93"
+    plugin_version = "3.23.94"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3987,6 +3987,11 @@ class WxMovieBot(_PluginBase):
             raw_text = str(content or "")
             if is_red_packet_content(raw_text) or "红包" in _share_card_title(raw_text):
                 logger.info(f"SHARE695 跳过：红包/支付消息 talker={talker}")
+                return False
+            # 文件 appmsg（<type>6</type>，例如发出的 MP3/文档）不是分享卡片；
+            # 文件 XML 里可能带来源引用/链接，绝不能再触发视频解析并回发当前会话。
+            if _appmsg_file_info(raw_text):
+                logger.info(f"SHARE695 跳过：文件消息不解析 talker={talker}")
                 return False
             # 只有普通文本（type=1）或 appmsg 卡片（低字节 49）才可能是分享
             try:
@@ -8510,6 +8515,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "apikey", "summary": "模块回传图片/视频预览"},
             {"path": "/chat_media", "endpoint": self.api_chat_media,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：懒加载消息图片/视频预览"},
+            {"path": "/chat_voice_mp3", "endpoint": self.api_chat_voice_mp3,
+             "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：语音消息转 MP3 播放/下载"},
             {"path": "/chat_emoji", "endpoint": self.api_chat_emoji,
              "methods": ["GET"], "auth": "apikey", "summary": "聊天控制台：代理加载自定义表情图片"},
             {"path": "/chat_video", "endpoint": self.api_chat_video,
@@ -9737,6 +9744,55 @@ class WxMovieBot(_PluginBase):
             from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="file not found")
 
+    def api_chat_voice_mp3(self, room: str = "", msgId: int = 0, wait: int = 20) -> Dict[str, Any]:
+        """GET /chat_voice_mp3：让手机把语音消息解码成 MP3 回传，供播放/下载。"""
+        target = str(room or "").strip()
+        try:
+            mid = int(str(msgId or 0))
+        except (TypeError, ValueError):
+            mid = 0
+        if not target or mid <= 0:
+            return {"success": False, "message": "缺少 room/msgId", "url": ""}
+        key = f"voice:{target}#{mid}"
+        cache = self._chat_media_cache_load()
+        url = str(cache.get(key) or "")
+        if url and self._chat_uploaded_file_exists(url):
+            return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
+        if url:
+            cache.pop(key, None)
+            try:
+                self._chat_media_cache = cache
+                self.save_data(self._CHAT_MEDIA_CACHE_KEY, cache)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            wait_sec = max(2, min(int(wait or 20), 25))
+        except (TypeError, ValueError):
+            wait_sec = 20
+        try:
+            import json as _json
+            self._bridge_enqueue(target, _json.dumps({"msgId": mid}, separators=(",", ":")), kind="voice_mp3")
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"下发语音转码失败：{error!r}", "url": ""}
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            try:
+                shared = self.get_data(self._CHAT_MEDIA_CACHE_KEY)
+                if isinstance(shared, dict):
+                    url = str(shared.get(key) or "")
+                    if url and self._chat_uploaded_file_exists(url):
+                        self._chat_media_cache = dict(shared)
+                        return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
+            except Exception:  # noqa: BLE001
+                pass
+            cache = self._chat_media_cache_load()
+            url = str(cache.get(key) or "")
+            if url and self._chat_uploaded_file_exists(url):
+                return {"success": True, "url": self._chat_public_media_url(url), "cached": False}
+        return {"success": True, "url": "", "pending": True,
+                "message": "手机模块正在把语音转成 MP3，请稍后重试"}
+
     _CHAT_MEDIA_CACHE_KEY = "chat_media_cache"
 
     def _chat_media_cache_load(self) -> Dict[str, str]:
@@ -9778,7 +9834,8 @@ class WxMovieBot(_PluginBase):
             key_hash = hashlib.sha1(f"{room}#{msg_id}#{kind}".encode("utf-8")).hexdigest()[:16]
             media_key = "media_" + key_hash
             mime = str(data.get("mime") or "image/jpeg").strip().lower()
-            ext = ".png" if "png" in mime else (".mp4" if "mp4" in mime else ".jpg")
+            ext = (".mp3" if ("mpeg" in mime or kind == "voice_mp3") else
+                   (".png" if "png" in mime else (".mp4" if "mp4" in mime else ".jpg")))
             upload_dir = getattr(self, "_CHAT_UPLOAD_DIR", "")
             if not upload_dir:
                 upload_dir = os.path.join(tempfile.gettempdir(), "wxmoviebot_chat_uploads")
@@ -9802,7 +9859,8 @@ class WxMovieBot(_PluginBase):
                 return {"success": False, "message": "缺少桥接回源地址"}
             token, _port = self._host_credential()
             from urllib.parse import quote as _quote
-            query = f"key={media_key}&name={_quote('preview' + ext)}&v={len(blob)}"
+            _upload_name = ("voice_" + str(msg_id) + ext) if kind == "voice_mp3" else ("preview" + ext)
+            query = f"key={media_key}&name={_quote(_upload_name)}&v={len(blob)}"
             if token:
                 query += f"&apikey={token}"
             url = f"{base}/api/v1/plugin/WxMovieBot/chat_file_get?{query}"
@@ -9825,7 +9883,7 @@ class WxMovieBot(_PluginBase):
                     pass
             else:
                 cache = self._chat_media_cache_load()
-                cache[f"{room}#{msg_id}"] = url
+                cache[("voice:" if kind == "voice_mp3" else "") + f"{room}#{msg_id}"] = url
                 if len(cache) > 800:
                     for old_key in list(cache.keys())[:200]:
                         cache.pop(old_key, None)
