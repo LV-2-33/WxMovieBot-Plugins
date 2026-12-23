@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.84"
+    plugin_version = "3.23.85"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6953,7 +6953,8 @@ class WxMovieBot(_PluginBase):
             stats = saved.get("stats")
             state["stats"] = dict(stats) if isinstance(stats, dict) else {}
             sqlr = saved.get("sqlResults")
-            state["sqlResults"] = dict(sqlr) if isinstance(sqlr, dict) else {}
+            sql_items = list((dict(sqlr) if isinstance(sqlr, dict) else {}).items())[-8:]
+            state["sqlResults"] = dict(sql_items)
             selfmsgs = saved.get("selfMsgs")
             state["selfMsgs"] = (
                 [m for m in selfmsgs if isinstance(m, dict)][:30]
@@ -10300,24 +10301,28 @@ class WxMovieBot(_PluginBase):
         logger.info(f"{self.plugin_name} 发言统计回报 room={target} 人数={len(senders)}")
         return {"success": True}
 
+    @staticmethod
+    def _shared_data_key(bucket: str, key: str) -> str:
+        import hashlib as _h
+        digest = _h.sha1((str(bucket) + "|" + str(key)).encode("utf-8")).hexdigest()[:24]
+        return f"wxbridge_shared_{bucket}_{digest}"
+
     def _shared_put(self, bucket: str, key: str, value: Dict[str, Any]) -> None:
-        """多 worker 共享：把回报结果落到桥状态文件里（内存缓存会落到别的进程）。"""
+        """多 worker 共享：每个缓存单独存插件数据，绝不塞进 wxbridge 热状态。
+
+        以前 historyCache / historyById 会跟着整个 wxbridge 状态一起写库，
+        一次 500 条历史会把几十万到数 MB JSON 反复写进 Postgres，
+        导致轮询、SQL 回报、历史回执全部被拖到几秒。
+        """
         try:
-            with self._lock():
-                state = self._bridge_state()
-                table = state.get(bucket) or {}
-                table[key] = value
-                if len(table) > 20:
-                    for old in list(table)[:-20]:
-                        table.pop(old, None)
-                state[bucket] = table
-                self._save_bridge()
+            self.save_data(self._shared_data_key(bucket, key), dict(value or {}))
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 共享缓存写入失败：{error!r}")
 
     def _shared_get(self, bucket: str, key: str) -> Dict[str, Any]:
         try:
-            return dict((self._bridge_state().get(bucket) or {}).get(key) or {})
+            hit = self.get_data(self._shared_data_key(bucket, key))
+            return dict(hit) if isinstance(hit, dict) else {}
         except Exception:  # noqa: BLE001
             return {}
 
@@ -10354,8 +10359,8 @@ class WxMovieBot(_PluginBase):
             results = state.get("sqlResults") or {}
             results[key] = {"sql": sql, "result": data.get("result") or {},
                             "ts": int(time.time())}
-            if len(results) > 50:
-                for old_key in list(results)[:-50]:
+            if len(results) > 8:
+                for old_key in list(results)[:-8]:
                     results.pop(old_key, None)
             state["sqlResults"] = results
             self._save_bridge()
