@@ -1257,6 +1257,17 @@ class WxBridgeModule(_ModuleBase):
         # 勾了「入站忽略」对应项才丢；细节见 ingress_reason()。
         flags = payload.get("flags") if isinstance(payload.get("flags"), dict) else {}
 
+        # ---- 模块白名单/反选：在分享解析和文件回执之前执行，
+        # 避免“白名单外”会话仍触发这两种前置处理。
+        if plugin.bridge_unlisted_blocked(flags):
+            plugin.note_ingress_skip("unlisted")
+            logger.info(
+                f"模块白名单未放行，忽略：talker={talker} "
+                f"type={payload.get('type')} isSelf={payload.get('isSelf')} "
+                f"content={content[:40]!r}"
+            )
+            return None
+
         # ---- 收到文件（appmsg <type>6</type>）：回执一句，让用户能引用它下发转发任务
         if (not payload.get("isSelf")) and not str(content or "").lstrip().startswith("/"):
             _finfo = _appmsg_file_info(content)
@@ -2943,7 +2954,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.78"
+    plugin_version = "3.23.79"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3781,6 +3792,16 @@ class WxMovieBot(_PluginBase):
             return False
         return str(value).strip().lower() in ("1", "true", "yes", "on")
 
+    def bridge_unlisted_blocked(self, flags: Any) -> bool:
+        """模块白名单（unlisted）是否应在入站前置阶段拦截；支持反选。"""
+        try:
+            unlisted = self._flag(flags, "unlisted")
+            if getattr(self, "_bridge_whitelist_exclude", False) and self._bridge_whitelist:
+                unlisted = not unlisted
+            return bool("unlisted" in (self._ingress_skip or []) and unlisted)
+        except Exception:  # noqa: BLE001
+            return False
+
     def ingress_reason(self, payload: Optional[Dict[str, Any]], flags: Any) -> str:
         """
         服务器侧入站判断：这条要不要忽略？返回命中的策略键，"" = 继续往下走（命令 / AI）。
@@ -3826,12 +3847,7 @@ class WxMovieBot(_PluginBase):
             ) and not is_quote
             if non_text:
                 return "nontext"
-        unlisted = self._flag(flags, "unlisted")
-        # 模块白名单的“排除所选”模式：模块仍上报 unlisted（不在白名单），
-        # 非空白名单时在服务端反转。空名单保持全部放行。
-        if getattr(self, "_bridge_whitelist_exclude", False) and self._bridge_whitelist:
-            unlisted = not unlisted
-        if "unlisted" in skip and unlisted:
+        if self.bridge_unlisted_blocked(flags):
             return "unlisted"
         if "throttled" in skip and self._flag(flags, "throttled"):
             return "throttled"

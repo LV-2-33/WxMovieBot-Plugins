@@ -86,8 +86,8 @@
                     <div v-else-if="field.talkerSelector" class="p115-talker-wrap">
                       <TalkerSelector :model-value="config[field.key] == null ? '' : String(config[field.key])" :rooms="talkerRooms" :loading="talkerRoomsLoading" :single="!!field.singleTalker" @update:model-value="updateTalkerField(field.key, $event)" @refresh="loadTalkerRooms(true)" />
                       <div v-if="!field.singleTalker" class="p115-talker-mode">
-                        <v-switch v-model="config[field.key + '_exclude']" color="success" density="compact" hide-details inset class="p115-talker-exclude-switch" aria-label="所选会话不生效（反选）" />
                         <span class="p115-talker-exclude-label">所选会话不生效（反选）</span>
+                        <v-switch v-model="config[field.key + '_exclude']" color="success" density="compact" hide-details inset class="p115-talker-exclude-switch" aria-label="所选会话不生效（反选）" />
                       </div>
                     </div>
                     <v-text-field v-else v-model="config[field.key]" :type="field.password ? 'password' : 'text'" :placeholder="field.placeholder || ''" density="compact" variant="outlined" hide-details clearable />
@@ -766,10 +766,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 .p115-talker-mode {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: -2px;
-  padding-left: 2px;
-  min-height: 32px;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  margin-top: 2px;
+  padding: 0 2px;
+  min-height: 34px;
 }
 .p115-talker-exclude-switch {
   flex: 0 0 auto;
@@ -786,10 +788,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   margin-left: 0;
 }
 .p115-talker-exclude-label {
+  flex: 1 1 auto;
+  min-width: 0;
   color: var(--p115-text-secondary);
   font-size: 0.8rem;
   line-height: 1.2;
   white-space: nowrap;
+  text-align: left;
 }
 .p115-search-results { max-height: 50vh; overflow: auto; }
 .p115-search-hit { width: 100%; }
