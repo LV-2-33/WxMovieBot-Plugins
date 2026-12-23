@@ -152,14 +152,10 @@ export const categories = [
     "color": "#0ea5e9",
     "groups": [
       {
-        "key": "固定回复与分享解析",
+        "key": "固定回复",
         "fields": [
           "fixed_replies",
-          "fixed_voice_replies",
-          "share_parse",
-          "share_parse_cover",
-          "share_quote",
-          "share_parse_groups"
+          "fixed_voice_replies"
         ]
       },
       {
@@ -260,6 +256,23 @@ export const categories = [
           "emby_rotate_minutes",
           "emby_group_allow",
           "emby_login_url"
+        ]
+      }
+    ]
+  },
+  {
+    "key": "share",
+    "label": "分享解析",
+    "icon": "mdi-share-variant-outline",
+    "color": "#14b8a6",
+    "groups": [
+      {
+        "key": "分享口令解析",
+        "fields": [
+          "share_parse",
+          "share_parse_cover",
+          "share_quote",
+          "share_parse_groups"
         ]
       }
     ]
@@ -1021,7 +1034,7 @@ export const fields = {
   "share_parse_groups": {
     "type": "text",
     "talkerSelector": true,
-    "label": "只在哪些群生效（wxid@chatroom，逗号分隔；留空=所有群/私聊）",
+    "label": "分享解析生效会话（留空=所有群/私聊）",
     "placeholder": "12345678@chatroom"
   }
 };
