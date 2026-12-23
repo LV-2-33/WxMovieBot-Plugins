@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.91"
+    plugin_version = "3.23.92"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8920,7 +8920,7 @@ class WxMovieBot(_PluginBase):
                     or re.search(r'externurl\s*=\s*"([^"]+)"', emoji_xml, re.I)
                 if em:
                     emoji_url = html.unescape(em.group(1)).strip()
-                    emoji_url = emoji_url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                    emoji_url = emoji_url.replace("https*#*//", "https://").replace("https*#*:", "https:").replace("http*#*//", "http://").replace("http*#*:", "http:")
                 wm = re.search(r'width\s*=\s*"?(\d+)"?', emoji_xml, re.I)
                 hm = re.search(r'height\s*=\s*"?(\d+)"?', emoji_xml, re.I)
                 emoji_width = int(wm.group(1)) if wm else 0
@@ -9103,7 +9103,7 @@ class WxMovieBot(_PluginBase):
                     or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
                     or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
                 url = html.unescape(em.group(1)).strip() if em else ""
-                url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                url = url.replace("https*#*//", "https://").replace("https*#*:", "https:").replace("http*#*//", "http://").replace("http*#*:", "http:")
                 wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
                 hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
                 md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', exml, re.I)
@@ -9132,7 +9132,7 @@ class WxMovieBot(_PluginBase):
                         url = ""
                         if em:
                             url = html.unescape(em.group(1)).strip()
-                            url = url.replace("http*#*//", "http://").replace("http*#*:", "http:")
+                            url = url.replace("https*#*//", "https://").replace("https*#*:", "https:").replace("http*#*//", "http://").replace("http*#*:", "http:")
                         wm = re.search(r'width\s*=\s*"?(\d+)"?', exml, re.I)
                         hm = re.search(r'height\s*=\s*"?(\d+)"?', exml, re.I)
                         md5m = re.search(r'\bmd5\s*=\s*"([0-9A-Fa-f]{16,64})"', exml, re.I)
@@ -9828,7 +9828,7 @@ class WxMovieBot(_PluginBase):
                     or re.search(r'thumburl\s*=\s*"([^"]+)"', exml, re.I) \
                     or re.search(r'externurl\s*=\s*"([^"]+)"', exml, re.I)
                 if em:
-                    url = html.unescape(em.group(1)).strip().replace("http*#*//", "http://").replace("http*#*:", "http:")
+                    url = html.unescape(em.group(1)).strip().replace("https*#*//", "https://").replace("https*#*:", "https:").replace("http*#*//", "http://").replace("http*#*:", "http:")
                     cache[str(msg_id)] = {"emoji_remote_url": url}
                     return url
         except Exception as error:  # noqa: BLE001

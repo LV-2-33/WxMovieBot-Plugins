@@ -1447,6 +1447,10 @@ async function loadRooms(silent = false) {
     const normalized = list.map((r, i) => normalizeRoom(r, i)).filter(Boolean)
     normalized.sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0) || a._idx - b._idx)
     rooms.value = normalized
+    // 房间头像接口重新给了 URL 时清掉旧失败标记，避免一次失败永久只显示首字。
+    for (const r of normalized) {
+      if (r.avatar) failedAvatars.delete('room:' + r.id)
+    }
     writeStoredJson(ROOMS_STORAGE_KEY, normalized.slice(0, 80))
     if (!activeRoomId.value) {
       const savedActive = String(readStoredJson(ACTIVE_ROOM_STORAGE_KEY) || '')
