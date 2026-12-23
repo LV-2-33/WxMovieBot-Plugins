@@ -13,15 +13,19 @@
     <div class="talker-tools">
       <div class="talker-search-wrap">
         <v-icon size="15" icon="mdi-magnify" class="talker-search-icon" />
-        <input v-model="query" type="text" class="talker-input" :placeholder="single ? '搜索群名 / 昵称 / ID' : '搜索群名 / 昵称 / ID（可多选）'" />
+        <input v-model="query" type="text" class="talker-input" :placeholder="single ? '搜索群名 / 昵称 / ID' : '搜索群名 / 昵称 / ID（可多选）'" @focus="expanded = true" />
         <button v-if="query" type="button" class="talker-clear" title="清空搜索" @click="query = ''">×</button>
       </div>
       <button type="button" class="talker-refresh" :disabled="loading" title="重新读取会话列表" @click="$emit('refresh')">
         <v-icon size="14" icon="mdi-refresh" />
       </button>
+      <button type="button" class="talker-toggle" :aria-expanded="expanded" title="展开或收起会话列表" @click="expanded = !expanded">
+        <v-icon size="14" :icon="expanded ? 'mdi-chevron-up' : 'mdi-chevron-down'" />
+        <span>{{ expanded ? '收起' : '展开' }}</span>
+      </button>
     </div>
 
-    <div class="talker-list" :class="{ 'talker-list--open': showList }">
+    <div v-if="showList" class="talker-list">
       <div v-if="loading" class="talker-list-hint">正在读取会话列表…</div>
       <template v-else>
         <div v-if="!filteredRooms.length" class="talker-list-hint">没有匹配的会话；可在下方手动粘贴 ID。</div>
@@ -58,6 +62,7 @@ const emit = defineEmits(['update:modelValue', 'refresh'])
 
 const query = ref('')
 const manual = ref('')
+const expanded = ref(false)
 
 const SEP = /[\s,，;；]+/
 
@@ -125,7 +130,7 @@ const filteredRooms = computed(() => {
   )).slice(0, 80)
 })
 
-const showList = computed(() => props.loading || filteredRooms.value.length > 0 || Boolean(query.value.trim()))
+const showList = computed(() => expanded.value)
 
 function isSelected(id) {
   return tokens.value.includes(id)
@@ -319,6 +324,7 @@ function addManual() {
 }
 
 .talker-refresh,
+.talker-toggle,
 .talker-add-btn {
   appearance: none;
   border: 1px solid var(--p115-border-hairline);
@@ -336,6 +342,7 @@ function addManual() {
 }
 
 .talker-refresh:hover,
+.talker-toggle:hover,
 .talker-add-btn:hover {
   border-color: var(--p115-border-accent);
   color: var(--p115-text-primary);
