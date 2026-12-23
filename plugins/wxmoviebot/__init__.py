@@ -976,7 +976,7 @@ _RE_WECHAT_TALKER = re.compile(
 # 微信桥（WxBridge）契约
 _MAX_BRIDGE_CMDS = 50
 # 长轮询：默认 hold 25 秒，最长 30；每 0.2 秒醒一次看版本，每 0.5 秒从存储重读一次（跨 worker 一致）
-_POLL_WAIT_DEFAULT = 25
+_POLL_WAIT_DEFAULT = 5
 _POLL_WAIT_MAX = 30
 _POLL_TICK = 0.2
 _POLL_DISK_EVERY = 1.0
@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.82"
+    plugin_version = "3.23.83"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8100,7 +8100,7 @@ class WxMovieBot(_PluginBase):
             # 手机侧行为参数：由插件统一下发，避免依赖 LSPosed 远程 prefs / root
             cfg = self._plugin_config or {}
             payload["channel"] = str(cfg.get("bridge_channel") or "poll")
-            payload["pollWait"] = int(cfg.get("bridge_poll_wait") or 25)
+            payload["pollWait"] = int(cfg.get("bridge_poll_wait") or 5)
             payload["imgWaitMs"] = int(cfg.get("bridge_img_wait_ms") or 5000)
             payload["imgGapMs"] = int(cfg.get("bridge_img_gap_ms") or 1000)
             payload["forwardAll"] = self._as_bool(cfg.get("bridge_forward_all"), True)
@@ -8699,6 +8699,18 @@ class WxMovieBot(_PluginBase):
             lim = max(1, min(int(limit or 50), 200))
         except (TypeError, ValueError):
             lim = 50
+        # 短 TTL 会话缓存：控制台轮询频繁时不要每次都下发 SQL，避免占满手机桥队列。
+        try:
+            raw_cache = self.get_data(self._CHAT_ROOMS_CACHE_KEY)
+            if isinstance(raw_cache, dict) and raw_cache.get("rooms"):
+                cache_ts = int(raw_cache.get("ts") or 0)
+                if cache_ts and time.time() - cache_ts <= 5:
+                    cached_now = self._chat_cached_rooms(lim)
+                    if cached_now:
+                        data_now = {"rooms": cached_now, "count": len(cached_now)}
+                        return {"success": True, **data_now, "message": "", "data": data_now}
+        except Exception:  # noqa: BLE001
+            pass
         message = ""
         rows: List[Any] = []
         try:
@@ -10350,10 +10362,19 @@ class WxMovieBot(_PluginBase):
                       .get(key, {}) or {}).get("ts") or 0)
         try:
             payload = "sql#" + _b64.b64encode(text.encode("utf-8")).decode("ascii")
-            self._bridge_enqueue("sql", payload, kind="sql")
+            queued = self._bridge_enqueue("sql", payload, kind="sql") or {}
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} SQL 下发失败：{error!r}")
             return {}
+        # 出站去重命中时：同一 SQL 已有结果就直接复用；否则等已经在队列里的那条，
+        # 不能因为没再入队就空等到超时（控制台每 3 秒查会话列表时尤其明显）。
+        if isinstance(queued, dict) and queued.get("deduped"):
+            try:
+                cached_hit = (self._poll_fresh_state().get("sqlResults") or {}).get(key)
+                if cached_hit:
+                    return cached_hit
+            except Exception:  # noqa: BLE001
+                pass
         deadline = time.monotonic() + max(1, min(int(wait or 10), 25))
         while time.monotonic() < deadline:
             time.sleep(0.3)
@@ -10944,7 +10965,7 @@ class WxMovieBot(_PluginBase):
             "ai_refusal_retry": True,
             "ai_refusal_retry_mode": "two_stage",
             "bridge_channel": "poll",
-            "bridge_poll_wait": 25,
+            "bridge_poll_wait": 5,
             "bridge_img_wait_ms": 5000,
             "bridge_img_gap_ms": 1000,
             "bridge_forward_all": True,

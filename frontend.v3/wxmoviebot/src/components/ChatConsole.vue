@@ -1677,7 +1677,7 @@ async function pollNewMessages() {
 
 function startMessagePolling() {
   if (pollTimer) return
-  pollTimer = setInterval(pollNewMessages, 3000)
+  pollTimer = setInterval(pollNewMessages, 5000)
 }
 
 async function pollRooms() {
@@ -1695,7 +1695,7 @@ async function pollRooms() {
 
 function startRoomsPolling() {
   if (roomsTimer) return
-  roomsTimer = setInterval(pollRooms, 3000)
+  roomsTimer = setInterval(pollRooms, 15000)
 }
 
 async function hydrateAvatars(roomId, list) {

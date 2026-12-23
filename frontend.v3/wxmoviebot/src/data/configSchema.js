@@ -1076,7 +1076,7 @@ export const defaults = {
   "ai_refusal_retry": true,
   "ai_refusal_retry_mode": "two_stage",
   "bridge_channel": "poll",
-  "bridge_poll_wait": 25,
+  "bridge_poll_wait": 5,
   "bridge_img_wait_ms": 5000,
   "bridge_img_gap_ms": 1000,
   "bridge_forward_all": true,
