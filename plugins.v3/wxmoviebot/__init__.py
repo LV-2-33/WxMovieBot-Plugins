@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.94"
+    plugin_version = "3.23.95"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9771,7 +9771,8 @@ class WxMovieBot(_PluginBase):
             wait_sec = 20
         try:
             import json as _json
-            self._bridge_enqueue(target, _json.dumps({"msgId": mid}, separators=(",", ":")), kind="voice_mp3")
+            self._bridge_enqueue(target, _json.dumps({"msgId": mid}, separators=(",", ":")),
+                                 kind="voice_mp3", msg_id=mid)
         except Exception as error:  # noqa: BLE001
             return {"success": False, "message": f"下发语音转码失败：{error!r}", "url": ""}
         deadline = time.monotonic() + wait_sec
