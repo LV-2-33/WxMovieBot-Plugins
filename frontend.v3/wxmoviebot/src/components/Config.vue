@@ -182,7 +182,7 @@
         <div class="d-flex align-center gap-2 text-caption">
           <span v-if="isDirty" class="p115-badge p115-badge--amber"><span class="p115-badge-dot" />{{ dirtyCount }} 项已修改</span>
           <span v-else class="p115-badge p115-badge--blue"><span class="p115-badge-dot" />配置已同步</span>
-          <span class="p115-config-footer-hint">保存后插件会重载并把手机模块参数下发到 WxBridge</span>
+          <span class="p115-config-footer-hint">保存后自动重载并同步参数</span>
         </div>
         <div class="p115-config-actions">
           <button type="button" class="p115-btn p115-btn--subtle" :disabled="!isDirty || saveLoading" @click="resetToLoaded">
