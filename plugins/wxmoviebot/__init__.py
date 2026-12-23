@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.86"
+    plugin_version = "3.23.87"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6173,6 +6173,56 @@ class WxMovieBot(_PluginBase):
             answer = _RE_SQL.sub("", answer).strip()
         return answer
 
+    def _fetch_history_sql(self, talker: str, limit: int = 20, wait: int = 5,
+                           offset: int = 0, since_ms: int = 0) -> List[Dict[str, Any]]:
+        """直接 SQL 读会话历史，避免再走一轮 history 命令再补原始内容。"""
+        target = str(talker or "").strip()
+        if not target:
+            return []
+        try:
+            lim = max(1, min(int(limit or 20), 200))
+            off = max(0, int(offset or 0))
+            since = max(0, int(since_ms or 0))
+        except (TypeError, ValueError):
+            lim, off, since = 20, 0, 0
+        where = " WHERE talker='" + target.replace("'", "''") + "'"
+        if since > 0:
+            where += " AND createTime>=" + str(since)
+        sql = ("SELECT msgId, type, isSend, createTime, content FROM message"
+               + where + " ORDER BY createTime DESC LIMIT " + str(lim)
+               + " OFFSET " + str(off))
+        try:
+            resp = self.run_sql_sync(sql, wait=wait) or {}
+            result = resp.get("result") if isinstance(resp, dict) else None
+            rows = (result or {}).get("rows") if isinstance(result, dict) else None
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} SQL 读聊天记录失败：{error!r}")
+            rows = None
+        out: List[Dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                continue
+            try:
+                mid = int(str(row[0]))
+            except (TypeError, ValueError):
+                continue
+            try:
+                mtype = int(str(row[1]))
+            except (TypeError, ValueError):
+                mtype = 0
+            is_send = str(row[2]).strip().lower() in ("1", "true")
+            try:
+                ctime = int(float(str(row[3] or 0)))
+            except (TypeError, ValueError):
+                ctime = 0
+            out.append({
+                "msgId": mid, "type": mtype, "isSend": is_send,
+                "createTime": ctime,
+                "content": str(row[4] if row[4] is not None else ""),
+                "rawContent": str(row[4] if row[4] is not None else ""),
+            })
+        return out
+
     def fetch_history_sync(self, talker: str, limit: int = 20, wait: int = 8,
                            offset: int = 0, since_ms: int = 0,
                            until_ms: int = 0, sender: str = "") -> List[Dict[str, Any]]:
@@ -8941,7 +8991,7 @@ class WxMovieBot(_PluginBase):
         message = ""
         msgs: List[Any] = []
         try:
-            msgs = self.fetch_history_sync(
+            msgs = self._fetch_history_sql(
                 target, lim, wait=wait_sec, offset=off, since_ms=since_ms) or []
         except Exception as error:  # noqa: BLE001
             logger.warning(f"{self.plugin_name} 读聊天记录异常：{error!r}")
@@ -8959,9 +9009,32 @@ class WxMovieBot(_PluginBase):
                 adapted.append(self._chat_adapt_message(target, item))
             except Exception as error:  # noqa: BLE001
                 logger.warning(f"{self.plugin_name} 适配历史消息失败：{error!r}")
+        # SQL 历史本身已带原始 content：直接填充 raw 缓存，后续不再重复查原始消息。
+        _pre_raw_by_id: Dict[int, str] = {}
+        try:
+            raw_cache = getattr(self, "_chat_raw_cache", None)
+            if not isinstance(raw_cache, dict):
+                raw_cache = {}
+                self._chat_raw_cache = raw_cache
+            for _m in adapted:
+                _mid = str(_m.get("msgId") or "")
+                if not _mid.isdigit():
+                    continue
+                _raw = str(_m.get("rawContent") if _m.get("rawContent") is not None
+                           else _m.get("content") or "")
+                if _raw:
+                    _pre_raw_by_id[int(_mid)] = _raw
+                    _hit = re.match(r"^\s*(wxid_[0-9A-Za-z_\-]+)\s*[:：]", _raw)
+                    raw_cache[f"{target}#{_mid}"] = {
+                        "sender": _hit.group(1) if _hit else "",
+                        "avatar": str(_m.get("avatar") or ""),
+                        "raw": _raw,
+                    }
+        except Exception:  # noqa: BLE001
+            pass
+
         # 一次批量 SQL 拿当前页所有消息的原始 content + 发送者头像，
         # 后续群成员/表情/引用解析都复用，避免 3~5 次顺序 SQL 各等一轮手机轮询。
-        _pre_raw_by_id: Dict[int, str] = {}
         try:
             if adapted:
                 _pre_ids: List[int] = []
