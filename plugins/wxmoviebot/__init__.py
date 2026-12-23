@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.83"
+    plugin_version = "3.23.84"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6201,6 +6201,29 @@ class WxMovieBot(_PluginBase):
                 return list(hit.get("messages") or [])
         return []
 
+    def _chat_prefetch_image(self, talker: str, payload: Dict[str, Any]) -> None:
+        """新图片消息入站时立刻让手机模块准备预览图，避免聊天窗口首次打开才排队下载。"""
+        try:
+            target = str(talker or "").strip()
+            if not target:
+                return
+            mtype = int(str((payload or {}).get("type") or 0).strip())
+            if (mtype & 0xFFFF) != 3:
+                return
+            mid = int(str((payload or {}).get("msgId") or 0).strip())
+            if mid <= 0:
+                return
+            key = f"{target}#{mid}"
+            cache = self._chat_media_cache_load()
+            if str(cache.get(key) or ""):
+                return
+            import json as _json
+            body = _json.dumps({"msgId": mid, "kind": "image"}, ensure_ascii=False, separators=(",", ":"))
+            queued = self._bridge_enqueue(target, body, kind="media_get") or {}
+            logger.info(f"{self.plugin_name} 图片预取排队：{target} msgId={mid} id={queued.get('id')}")
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"{self.plugin_name} 图片预取忽略：{error!r}")
+
     def handle_incoming_file(self, talker: str, payload: Dict[str, Any],
                              info: Dict[str, str]) -> None:
         """管理员发文件 → 回一句「收到《名》文件」，记下文件信息供引用后转发。"""
@@ -8334,6 +8357,11 @@ class WxMovieBot(_PluginBase):
         except Exception:  # noqa: BLE001
             pass
         talker = str(data.get("talker") or "").strip()
+        # 图片消息入站立即预取预览图（与机器人回复/历史查询并行），聊天窗口直接命中缓存。
+        try:
+            self._chat_prefetch_image(talker, data)
+        except Exception:  # noqa: BLE001
+            pass
         sem = self._inbox_sem or threading.Semaphore(_INBOX_CONCURRENCY)
         if not sem.acquire(timeout=8):
             logger.warning(f"{self.plugin_name} 并发已满，回忙提示：{talker}")
