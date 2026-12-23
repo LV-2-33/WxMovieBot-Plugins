@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.90"
+    plugin_version = "3.23.91"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -9769,6 +9769,21 @@ class WxMovieBot(_PluginBase):
             logger.warning(f"{self.plugin_name} 媒体预览回传失败：{error!r}")
             return {"success": False, "message": str(error)}
 
+    def _chat_uploaded_file_exists(self, url: Any) -> bool:
+        """检查本地 chat_file_get 缓存文件是否还在；插件重启/临时目录清理后会变 404。"""
+        raw = str(url or "")
+        if "chat_file_get?" not in raw:
+            return True
+        try:
+            from urllib.parse import urlparse, parse_qs
+            import glob
+            key = str((parse_qs(urlparse(raw).query).get("key") or [""])[0])
+            if not key or not re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", key):
+                return False
+            return bool(glob.glob(os.path.join(self._CHAT_UPLOAD_DIR, key + "__*")))
+        except Exception:  # noqa: BLE001
+            return True
+
     @staticmethod
     def _chat_public_media_url(url: Any) -> str:
         """浏览器使用同源相对 URL，避免 MoviePilot 为 HTTPS 时 http://绝对地址被混合内容拦截。"""
@@ -10212,6 +10227,14 @@ class WxMovieBot(_PluginBase):
             return {"success": False, "message": "wxid 不合法", "url": ""}
         cache = self._chat_avatar_cache_load()
         url = str(cache.get(target) or "")
+        if url and not self._chat_uploaded_file_exists(url):
+            cache.pop(target, None)
+            try:
+                self._chat_avatar_cache = cache
+                self.save_data(self._CHAT_AVATAR_CACHE_KEY, cache)
+            except Exception:  # noqa: BLE001
+                pass
+            url = ""
         if url:
             return {"success": True, "url": self._chat_public_media_url(url), "cached": True}
         url = self._chat_avatar_from_db(target)
