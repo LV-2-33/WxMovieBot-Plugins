@@ -725,14 +725,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 @media (max-width: 599px) {
   .p115-config-footer {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 6px;
   }
 
   .p115-config-footer-info {
-    flex: 1 1 100%;
-    width: 100%;
+    flex: 1 1 auto;
+    width: auto;
     min-width: 0;
     flex-wrap: nowrap;
   }
@@ -744,8 +744,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
   }
 
   .p115-config-actions {
-    flex: 1 1 100%;
-    width: 100%;
+    flex: 0 0 auto;
+    width: auto;
     justify-content: flex-end;
     flex-wrap: nowrap;
     gap: 6px;
@@ -764,12 +764,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 .p115-talker-wrap { width: 100%; min-width: 0; }
 .p115-talker-mode { margin-top: -2px; }
 .p115-talker-mode .v-switch { min-height: 28px; }
-.p115-config-footer-hint {
-  color: var(--p115-text-tertiary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .p115-search-results { max-height: 50vh; overflow: auto; }
 .p115-search-hit { width: 100%; }
 .p115-settings-section .p115-bezel-core { overflow: visible; }
