@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.92"
+    plugin_version = "3.23.93"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -8520,6 +8520,8 @@ class WxMovieBot(_PluginBase):
              "methods": ["POST"], "auth": "apikey", "summary": "模块流式上传视频文件"},
             {"path": "/chat_avatar", "endpoint": self.api_chat_avatar,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：头像 URL（含手机本地头像兜底）"},
+            {"path": "/chat_avatar_img", "endpoint": self.api_chat_avatar_img,
+             "methods": ["GET"], "auth": "apikey", "summary": "聊天控制台：会话头像代理（绕过 QQ 头像防盗链/跨域限制）"},
             {"path": "/chat_contact", "endpoint": self.api_chat_contact,
              "methods": ["GET"], "auth": "bear", "summary": "聊天控制台：联系人资料（wxid/昵称/备注/微信号/头像）"},
             {"path": "/wxbridge/sql_report", "endpoint": self.api_wxbridge_sql_report,
@@ -8631,6 +8633,72 @@ class WxMovieBot(_PluginBase):
             return {"msgId": msg_id}
         return None
 
+    def _chat_room_avatar_proxy_url(self, room: str) -> str:
+        from urllib.parse import quote as _quote
+        url = ("/api/v1/plugin/WxMovieBot/chat_avatar_img?room="
+               + _quote(str(room or ""), safe=""))
+        try:
+            token, _port = self._host_credential()
+            if token:
+                url += "&apikey=" + _quote(str(token), safe="")
+        except Exception:  # noqa: BLE001
+            pass
+        return url
+
+    def api_chat_avatar_img(self, room: str = ""):
+        """代理会话列表头像，避免浏览器直接访问 wx.qlogo 被防盗链/跨域拦截。"""
+        try:
+            from fastapi.responses import Response
+            import urllib.request
+            target = str(room or "").strip()
+            if not target:
+                return Response(status_code=404)
+            url = ""
+            try:
+                for item in self._chat_cached_rooms(200):
+                    if str(item.get("id") or "") == target:
+                        url = str(item.get("avatar") or "")
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            if not url or url.startswith("/api/"):
+                try:
+                    safe = target.replace("'", "''")
+                    q = ("SELECT COALESCE(NULLIF(reserved1,''), NULLIF(reserved2,''), '') "
+                         "FROM img_flag WHERE username='" + safe + "' LIMIT 1")
+                    resp = self.run_sql_sync(q, wait=4) or {}
+                    result = resp.get("result") if isinstance(resp, dict) else None
+                    rows = (result or {}).get("rows") if isinstance(result, dict) else None
+                    if rows and isinstance(rows[0], (list, tuple)) and rows[0]:
+                        url = str(rows[0][0] or "")
+                except Exception:  # noqa: BLE001
+                    pass
+            if not url.startswith("http"):
+                return Response(status_code=404)
+            cache = getattr(self, "_chat_room_avatar_bytes", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._chat_room_avatar_bytes = cache
+            hit = cache.get(target)
+            if isinstance(hit, tuple) and hit and hit[0]:
+                data, ctype = hit
+            else:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0", "Accept": "image/*,*/*;q=0.8",
+                    "Referer": "https://wx.qq.com/"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read(8 * 1024 * 1024 + 1)
+                    ctype = str(resp.headers.get("Content-Type") or "").split(";")[0]
+                if len(data) > 8 * 1024 * 1024:
+                    return Response(status_code=413)
+                cache[target] = (data, ctype or "image/jpeg")
+            return Response(content=data, media_type=ctype or "image/jpeg",
+                            headers={"Cache-Control": "public, max-age=86400"})
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"{self.plugin_name} 会话头像代理失败 room={room}: {error!r}")
+            from fastapi.responses import Response
+            return Response(status_code=404)
+
     def _chat_room_from_row(self, row: Any) -> Optional[Dict[str, Any]]:
         avatar = ""
         if isinstance(row, dict):
@@ -8683,6 +8751,8 @@ class WxMovieBot(_PluginBase):
             msg_type_n = int(float(str(msg_type or 0).strip()))
         except (TypeError, ValueError):
             msg_type_n = 0
+        if str(avatar or "").startswith("http"):
+            avatar = self._chat_room_avatar_proxy_url(rid)
         return {
             "id": rid,
             "name": clean_name,
