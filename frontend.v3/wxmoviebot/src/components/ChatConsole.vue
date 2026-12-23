@@ -1720,8 +1720,15 @@ async function hydrateAvatars(roomId, list) {
       const res = await apiGet(`plugin/${PLUGIN_ID.value}/chat_avatar?wxid=${encodeURIComponent(wxid)}&wait=8`)
       const data = unwrapData(res)
       const url = data?.url || res?.url || ''
-      if (url) avatarUrls[wxid] = url
-      else failedAvatars.add('av:' + wxid)
+      if (url) {
+        avatarUrls[wxid] = url
+        failedAvatars.delete('av:' + wxid)
+      } else if (data?.pending || res?.pending) {
+        // 手机模块暂时没返回头像，不要永久拉黑；稍后重试。
+        setTimeout(() => { hydrateAvatars(roomId, list) }, 1500)
+      } else {
+        failedAvatars.add('av:' + wxid)
+      }
     } catch (e) {
       failedAvatars.add('av:' + wxid)
     }

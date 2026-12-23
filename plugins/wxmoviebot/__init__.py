@@ -2957,7 +2957,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.88"
+    plugin_version = "3.23.89"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -6190,7 +6190,7 @@ class WxMovieBot(_PluginBase):
             where += " AND createTime>=" + str(since)
         sql = ("SELECT msgId, type, isSend, createTime, content FROM message"
                + where + " ORDER BY createTime DESC LIMIT " + str(lim)
-               + " OFFSET " + str(off))
+               + " OFFSET " + str(off) + " /*full*/")
         try:
             resp = self.run_sql_sync(sql, wait=wait) or {}
             result = resp.get("result") if isinstance(resp, dict) else None
@@ -9057,7 +9057,7 @@ class WxMovieBot(_PluginBase):
                             "CASE WHEN m.content LIKE 'wxid_%:%' "
                             "THEN substr(m.content,1,instr(m.content,':')-1) ELSE '' END "
                             "WHERE m.msgId IN ("
-                            + ",".join(str(x) for x in _missing_ids[:500]) + ") LIMIT 500")
+                            + ",".join(str(x) for x in _missing_ids[:500]) + ") LIMIT 500 /*full*/")
                         resp = self.run_sql_sync(raw_sql, wait=2) or {}
                         result = resp.get("result") if isinstance(resp, dict) else None
                         rows = (result or {}).get("rows") if isinstance(result, dict) else None
@@ -9178,7 +9178,7 @@ class WxMovieBot(_PluginBase):
                         "CASE WHEN m.content LIKE 'wxid_%:%' "
                         "THEN substr(m.content,1,instr(m.content,':')-1) ELSE '' END "
                         "WHERE m.talker='" + target.replace("'", "''") + "' AND m.msgId IN ("
-                        + ",".join(str(x) for x in missing) + ") LIMIT 500")
+                        + ",".join(str(x) for x in missing) + ") LIMIT 500 /*full*/")
                     try:
                         resp = self.run_sql_sync(raw_sql, wait=2) or {}
                         result = resp.get("result") if isinstance(resp, dict) else None
