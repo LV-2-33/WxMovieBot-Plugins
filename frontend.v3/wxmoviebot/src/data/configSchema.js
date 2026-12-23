@@ -155,7 +155,8 @@ export const categories = [
         "key": "固定回复",
         "fields": [
           "fixed_replies",
-          "fixed_voice_replies"
+          "fixed_voice_replies",
+          "file_receipt_reply"
         ]
       },
       {
@@ -433,6 +434,10 @@ export const fields = {
     "type": "textarea",
     "label": "关键词语音自动回复（一行一条：关键词 => 语音本地路径/URL；re:正则 => ...）",
     "rows": 5
+  },
+  "file_receipt_reply": {
+    "type": "switch",
+    "label": "收到文件自动回复回执"
   },
   "progress_on_tool": {
     "type": "switch",
@@ -1058,6 +1063,7 @@ export const defaults = {
   "group_cooldown": 8,
   "fixed_replies": "",
   "fixed_voice_replies": "",
+  "file_receipt_reply": true,
   "progress_on_tool": true,
   "progress_recall": true,
   "progress_tool_to_wechat": true,

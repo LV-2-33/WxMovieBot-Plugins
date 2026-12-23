@@ -2954,7 +2954,7 @@ class WxMovieBot(_PluginBase):
     plugin_name = "微信影视助手"
     plugin_desc = "把微信桥接成 MoviePilot 的正式消息渠道：原生媒体/种子列表、命令、通知、AI 优先对话、Emby 开号与一次性密码。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.23.79"
+    plugin_version = "3.23.80"
     plugin_author = "YG"
     author_url = "https://github.com/LV-2-33"
     plugin_config_prefix = "wxmoviebot_"
@@ -3035,6 +3035,7 @@ class WxMovieBot(_PluginBase):
     _last_quote: Dict[str, Dict[str, Any]] = {}
     # 收到的文件（管理员发文件 → 回执「收到《名》文件」→ 用户引用回执下发转发任务）
     _received_files: Dict[str, Dict[str, Any]] = {}
+    _file_receipt_reply: bool = True
     _active_quoted_file: Dict[str, str] = {}
     _active_quoted_file_xml: Dict[str, str] = {}
     _active_quoted_msg_xml: Dict[str, str] = {}
@@ -3372,6 +3373,7 @@ class WxMovieBot(_PluginBase):
             or ""
         )
         self._fixed_voice_rules = self._parse_fixed_rules(self._fixed_voice_replies_raw)
+        self._file_receipt_reply = self._as_bool(cfg.get("file_receipt_reply"), True)
         self._fixed_voice_last = ""
         try:
             _gc = cfg.get("group_cooldown")
@@ -6213,6 +6215,10 @@ class WxMovieBot(_PluginBase):
             self.save_data("received_files", dict(self._received_files))
         except Exception:  # noqa: BLE001
             pass
+        if not getattr(self, "_file_receipt_reply", True):
+            logger.info(f"{self.plugin_name} 收到文件：{talker} 《{name}》 {size}B "
+                        f"msgId={self._received_files[talker]['msgId']} 已保存（未发回执）")
+            return
         reply = f"收到「{name}」文件。引用这条回复，再说要发到哪个群，我就转发过去。"
         cid = self.enqueue_for_wechat(talker, reply)
         logger.info(f"{self.plugin_name} 收到文件：{talker} 《{name}》 {size}B "
@@ -10921,6 +10927,7 @@ class WxMovieBot(_PluginBase):
             "group_cooldown": 8,
             "fixed_replies": "",
             "fixed_voice_replies": "",
+            "file_receipt_reply": True,
             "progress_on_tool": True,
             "progress_recall": True,
             "progress_tool_to_wechat": True,
